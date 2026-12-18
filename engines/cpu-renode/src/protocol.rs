@@ -564,8 +564,9 @@ impl Client {
     }
 
     /// Mirror every GPIO event received into `m` too (ADR-017 D4); the
-    /// only push is in `server_request`, and `restore_events` does not
-    /// push.
+    /// only push is in `server_request`, which [`Client::run_for`] and
+    /// [`Client::next_held`] both use (so both Renode drives feed it), and
+    /// `restore_events` does not push.
     pub fn set_mirror(&mut self, m: Option<std::sync::Arc<std::sync::Mutex<crate::CpuInspect>>>) {
         self.mirror = m;
     }

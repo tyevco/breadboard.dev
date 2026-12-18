@@ -44,8 +44,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bb_cpu_renode::{
-    find_renode, held_eligible, BadAck, Drive, Fault, GrantFacts, HeldFacts, HeldRefusal,
-    HeldStats, PinDirection, PinSpec, RenodeConfig, RenodeEngine, Verify,
+    find_renode, held_eligible, pending_edges, BadAck, CpuInspect, Drive, Fault, GrantFacts,
+    HeldFacts, HeldRefusal, HeldStats, PendingEdge, PinDirection, PinSpec, RenodeConfig,
+    RenodeEngine, Verify,
 };
 use bbcore::{
     Direction, Engine, EngineError, Event, EventSink, Level, LogRecord, PinSignal, PinSignals,
@@ -168,10 +169,85 @@ fn warning_set(log: &Path) -> Vec<String> {
 }
 
 /// A [`RenodeEngine`] under the kernel, reporting its held counters at the
-/// end of the run. Every method delegates.
+/// end of the run. Every method delegates. With `inspect` it also checks
+/// the grant mirror ([`MirrorCheck`]).
 struct Probe {
     e: RenodeEngine,
     stats: Arc<Mutex<Option<HeldStats>>>,
+    mirror: Option<MirrorCheck>,
+}
+
+/// ADR-017 D4 in either drive: right after each advance, before the kernel
+/// reads the engine's trace, the grant mirror covers exactly that grant and
+/// its pending edges are the transitions the engine then reports for it.
+struct MirrorCheck {
+    m: Arc<Mutex<CpuInspect>>,
+    names: Vec<String>,
+    quantum_ns: u64,
+    /// The grant start, and the pending edges read after its advance.
+    from: Time,
+    pending: Option<Vec<PendingEdge>>,
+    out: Arc<Mutex<MirrorStats>>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct MirrorStats {
+    /// Grants checked, and the pending edges among them.
+    grants: u64,
+    edges: u64,
+    /// The first disagreement, if any.
+    mismatch: Option<String>,
+}
+
+impl MirrorCheck {
+    fn after_advance(&mut self, t: Time) {
+        let v = self.m.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let want = Some((self.from.as_fs() / 1_000_000, t.as_fs() / 1_000_000));
+        if v.grant_ns != want {
+            self.fail(format!("mirror grant {:?}, expected {want:?}", v.grant_ns));
+        }
+        if self.pending.is_some() {
+            self.fail(format!(
+                "({}, {t}]: the last trace was never read",
+                self.from
+            ));
+        }
+        self.pending = Some(pending_edges(&v, self.quantum_ns));
+        self.from = t;
+    }
+
+    fn after_trace(&mut self, trace: &[Transition]) {
+        let Some(pending) = self.pending.take() else {
+            return; // the kernel's initial read, before any advance
+        };
+        let reported: Vec<(String, Time, Level)> = trace
+            .iter()
+            .map(|tr| match tr.signal {
+                PinSignal::Digital { level, .. } => (tr.pin.clone(), tr.t, level),
+                ref s => panic!("{}: an analog transition {s:?}", tr.pin),
+            })
+            .collect();
+        let mirrored: Vec<(String, Time, Level)> = pending
+            .iter()
+            .map(|p| (self.names[p.pin].clone(), p.t, p.level))
+            .collect();
+        let mut o = self.out.lock().unwrap();
+        o.grants += 1;
+        o.edges += mirrored.len() as u64;
+        if mirrored != reported && o.mismatch.is_none() {
+            o.mismatch = Some(format!(
+                "grant ending {}: pending {mirrored:?}, reported {reported:?}",
+                self.from
+            ));
+        }
+    }
+
+    fn fail(&self, msg: String) {
+        let mut o = self.out.lock().unwrap();
+        if o.mismatch.is_none() {
+            o.mismatch = Some(msg);
+        }
+    }
 }
 
 impl Engine for Probe {
@@ -182,7 +258,11 @@ impl Engine for Probe {
         self.e.next_safe_time(now)
     }
     fn advance_to(&mut self, t: Time) -> Result<(), EngineError> {
-        self.e.advance_to(t)
+        self.e.advance_to(t)?;
+        if let Some(m) = &mut self.mirror {
+            m.after_advance(t);
+        }
+        Ok(())
     }
     fn read_outputs(&mut self) -> Result<PinSignals, EngineError> {
         self.e.read_outputs()
@@ -191,7 +271,11 @@ impl Engine for Probe {
         self.e.apply_inputs(inputs)
     }
     fn read_output_trace(&mut self) -> Result<Option<Vec<Transition>>, EngineError> {
-        self.e.read_output_trace()
+        let tr = self.e.read_output_trace()?;
+        if let Some(m) = &mut self.mirror {
+            m.after_trace(tr.as_deref().unwrap_or_default());
+        }
+        Ok(tr)
     }
     fn apply_input_trace(
         &mut self,
@@ -228,6 +312,9 @@ impl Engine for Probe {
         self.e.can_stop_early()
     }
     fn advance_until(&mut self, t: Time, watch: &[String]) -> Result<Time, EngineError> {
+        // Not called in a one-cell run (lookahead off); a mirror check
+        // would need the stop time.
+        assert!(self.mirror.is_none(), "advance_until with a mirror check");
         self.e.advance_until(t, watch)
     }
     fn end_of_run(&mut self) -> Result<(), EngineError> {
@@ -287,6 +374,8 @@ struct Run {
     /// The whole event stream, `grant` records included.
     events: Vec<u8>,
     held: Option<HeldStats>,
+    /// With `cfg.inspect`: the grant mirror's check ([`MirrorCheck`]).
+    mirror: Option<MirrorStats>,
     wall_s: f64,
 }
 
@@ -312,6 +401,20 @@ fn run(cfg: &RenodeConfig, t_end: Time, drive: Option<(&str, &[(Time, Level)])>)
     let engine = RenodeEngine::start(cfg).expect("start renode");
     assert_eq!(engine.drive(), cfg.drive);
     let stats = Arc::new(Mutex::new(None));
+    let mirror_out = Arc::new(Mutex::new(MirrorStats::default()));
+    let mirror = engine.cpu_inspect().map(|m| MirrorCheck {
+        m,
+        names: engine.pin_names(),
+        quantum_ns: engine.quantum_ns(),
+        from: Time::ZERO,
+        pending: None,
+        out: mirror_out.clone(),
+    });
+    assert_eq!(
+        mirror.is_some(),
+        cfg.inspect,
+        "cpu_inspect() with inspect only"
+    );
     let mut sched = Scheduler::new(SchedulerConfig {
         max_quantum: L,
         loop_quantum: None,
@@ -324,6 +427,7 @@ fn run(cfg: &RenodeConfig, t_end: Time, drive: Option<(&str, &[(Time, Level)])>)
         .add_engine(Box::new(Probe {
             e: engine,
             stats: stats.clone(),
+            mirror,
         }))
         .unwrap();
     for p in &cfg.pins {
@@ -352,9 +456,11 @@ fn run(cfg: &RenodeConfig, t_end: Time, drive: Option<(&str, &[(Time, Level)])>)
     assert_eq!(summary.grants, t_end.as_fs() / L.as_fs(), "one-cell grants");
     drop(sched);
     let held = *stats.lock().unwrap();
+    let mirror = cfg.inspect.then(|| mirror_out.lock().unwrap().clone());
     Run {
         events: sink.into_inner(),
         held,
+        mirror,
         wall_s,
     }
 }
@@ -460,6 +566,13 @@ fn held_equals_run_for_at_every_k() {
 /// reconnect at every chunk start (after cells 50, 100, ..., 250), the
 /// inputs at cells 101 and 201 on a fresh connection and the one at cell
 /// 250 just before a reconnect.
+///
+/// ADR-017 D4 in both drives: with `inspect` (the board inspector's grant
+/// mirror), the `RUN_FOR` drive and the held drive at K = 50 give the same
+/// event stream, and after every advance the mirror covers that grant and
+/// its pending edges are the transitions the engine then reports, PA6's
+/// three among them. (`--inspect` needs `--gdb`, which keeps a run on the
+/// `RUN_FOR` drive; the mirror's feed does not depend on the drive.)
 #[test]
 fn held_inputs_equal_run_for() {
     let Some(r) = renode() else { return };
@@ -488,12 +601,16 @@ fn held_inputs_equal_run_for() {
     // the cross-check's reads per cell), so every chunk start after the
     // first reconnects.
     reconnecting.ec_messages_per_connection = 100;
+    let mut inspecting = cfg.clone();
+    inspecting.inspect = true;
     let cases = [
         ("run-for", cfg.clone(), 0),
         ("K=1000", held(&cfg, t_end, 1000), 1000),
         ("K=50", held(&cfg, t_end, 50), 50),
         ("K=1", held(&cfg, t_end, 1), 1),
         ("K=50 reconnecting", reconnecting, 50),
+        ("run-for inspect", inspecting.clone(), 0),
+        ("K=50 inspect", held(&inspecting, t_end, 50), 50),
     ];
     let runs: Vec<Run> = std::thread::scope(|s| {
         let h: Vec<_> = cases
@@ -509,13 +626,24 @@ fn held_inputs_equal_run_for() {
         .collect();
     eprintln!("exti_pulse PA6 edges: {pa6:?}");
     assert_eq!(pa6.len(), 3, "one ISR toggle per pulse: {pa6:?}");
-    for ((name, _, k), r) in cases[1..].iter().zip(&runs[1..]) {
-        eprintln!("exti_pulse {name}: held {:?}", r.held);
+    for ((name, c, k), r) in cases[1..].iter().zip(&runs[1..]) {
+        eprintln!(
+            "exti_pulse {name}: held {:?}, mirror {:?}",
+            r.held, r.mirror
+        );
         assert!(
             r.events == runs[0].events,
             "{name}: the event stream differs"
         );
-        check_held(&format!("exti_pulse {name}"), r, t_end, *k);
+        if c.drive == Drive::Held {
+            check_held(&format!("exti_pulse {name}"), r, t_end, *k);
+        }
+        assert_eq!(r.mirror.is_some(), c.inspect, "{name}");
+        if let Some(m) = &r.mirror {
+            assert_eq!(m.mismatch, None, "{name}: the grant mirror");
+            assert_eq!(m.grants, t_end.as_fs() / L.as_fs(), "{name}: every grant");
+            assert_eq!(m.edges, 3, "{name}: PA6's edges, each pending once");
+        }
     }
     let rc = runs[4].held.unwrap();
     assert_eq!(

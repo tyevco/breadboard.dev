@@ -2139,6 +2139,15 @@ fn arbitrate(
 /// received in it (ADR-017 D4). Written only on the kernel thread: reset at
 /// the start of each advance, and one event pushed per GPIO event the
 /// External Control client receives ([`protocol::Client::set_mirror`]).
+///
+/// Both Renode drives feed it (ADR-003 Amendment 13): the reset is in
+/// `advance_inner`, which both run, and the push is in the client's
+/// `server_request`, which answers the GPIO events that arrive during a
+/// `RUN_FOR` ([`protocol::Client::run_for`]) and during a held chunk
+/// ([`protocol::Client::next_held`]) alike. Its reader, the board
+/// inspector, needs `--gdb`, which keeps a run on the `RUN_FOR` drive, so
+/// in a `bb run` it is only read there; `tests/held.rs` checks it in both
+/// drives.
 #[derive(Clone, Debug, Default)]
 pub struct CpuInspect {
     /// Incremented on every change below (a consistency key, D10; it is
@@ -5048,7 +5057,12 @@ impl RenodeEngine {
         let target_ns = t.as_fs() / FS_PER_NS;
         // ADR-017 D4: the grant mirror starts over: this grant, the pins'
         // GPIO levels and PWM ownership at its start, and the events it
-        // begins with (carried, then received between the grants).
+        // begins with (carried, then received between the grants). The
+        // same in the held drive (ADR-003 Amendment 13), whose advance is
+        // one cell: the cell's events reach the mirror from `next_held` as
+        // they do from `run_for`, and the events stamped at a chunk's end
+        // that arrive after its last hold arrive in the next advance, after
+        // this reset, stamped at its start, as carried events are.
         if let Some(m) = &self.inspect {
             m.lock().unwrap_or_else(|e| e.into_inner()).reset(
                 (start_ns, target_ns),

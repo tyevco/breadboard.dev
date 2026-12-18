@@ -466,6 +466,19 @@ fn select_drive(
     }
 }
 
+/// `--gdb` and `--inspect` on the CPU engine's configuration. `--inspect`
+/// needs `--gdb`, and `--gdb` keeps the `RUN_FOR` drive (ADR-003 Amendment
+/// 13), so an inspected run always runs on it: [`select_drive`] refuses
+/// `held` and `auto` picks `run-for` through `--gdb`'s clause.
+fn set_debug(rcfg: &mut RenodeConfig, a: &RunArgs) {
+    rcfg.gdb = a.gdb.map(|port| bb_cpu_renode::gdb::GdbConfig {
+        port,
+        wait: a.gdb_wait,
+    });
+    // ADR-017 D3, D4: the stop view and the grant mirror, for --inspect.
+    rcfg.inspect = a.inspect.is_some();
+}
+
 /// Registration order of the two engines (`--engine-order`). It must not
 /// change any output (ADR-003 D3); the option exists for that gate.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -1347,12 +1360,7 @@ fn run(a: RunArgs) -> Result<(), String> {
     } else {
         None
     };
-    rcfg.gdb = a.gdb.map(|port| bb_cpu_renode::gdb::GdbConfig {
-        port,
-        wait: a.gdb_wait,
-    });
-    // ADR-017 D3, D4: the stop view and the grant mirror, for --inspect.
-    rcfg.inspect = a.inspect.is_some();
+    set_debug(&mut rcfg, &a);
     // The STM32F072's ADC: Breadboard's model on its overlay (ADR-005 D6:
     // bbAdc, BbStm32Timer TRGO; pushes keyed by code12 and delivered as
     // timed inputs). Renode's stock platform (`--adc-model stock`) was
@@ -3364,5 +3372,61 @@ mod tests {
         // The usage names the option; the URL line (`bb run: inspector:
         // http://...`) is printed by `run`, never in the usage.
         assert!(!USAGE.contains("inspector: http") && USAGE.contains("[--inspect <port>]"));
+    }
+
+    /// ADR-017 D1 with the held drive (ADR-003 Amendment 13): `--inspect`
+    /// needs `--gdb`, which keeps the `RUN_FOR` drive, so on a one-cell run
+    /// that could otherwise run held, `--renode-drive held` is refused
+    /// through `--gdb`'s clause and `auto` picks `run-for` and says why;
+    /// the same run without `--gdb` and `--inspect` runs held.
+    #[test]
+    fn inspect_runs_on_the_run_for_drive() {
+        let l = Time::from_us(10);
+        let one_cell = GrantFacts {
+            lattice: l,
+            max_quantum: l,
+            cyclic: false,
+            lookahead: false,
+            loop_quantum: None,
+        };
+        let facts = |extra: &str, choice: &str| {
+            let v: Vec<String> = format!("--for 1ms --out out --max-quantum 10us {extra}")
+                .split(' ')
+                .chain(["--renode-drive", choice])
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            let a = parse_args(&v).unwrap();
+            let mut rcfg = RenodeConfig::stm32f103(PathBuf::from("renode"), PathBuf::from("f.elf"));
+            set_debug(&mut rcfg, &a);
+            (a.renode_drive, rcfg.held_facts(Some(one_cell)))
+        };
+        for extra in [
+            "--gdb 0 --inspect 0",
+            "--gdb 3333 --inspect 3334 --gdb-wait off",
+        ] {
+            let (choice, f) = facts(extra, "held");
+            assert!(f.gdb, "{extra}: --gdb reaches the predicate");
+            let e = select_drive(choice, &f).unwrap_err();
+            assert!(
+                e.starts_with("--renode-drive held: ")
+                    && e.contains("--gdb")
+                    && e.contains("--renode-drive run-for"),
+                "{extra}: {e}"
+            );
+            let (choice, f) = facts(extra, "auto");
+            let (d, note) = select_drive(choice, &f).unwrap();
+            assert_eq!(d, RenodeDrive::RunFor, "{extra}");
+            assert!(note.is_some_and(|n| n.contains("--gdb")), "{extra}");
+            let (choice, f) = facts(extra, "run-for");
+            assert_eq!(
+                select_drive(choice, &f).unwrap(),
+                (RenodeDrive::RunFor, None)
+            );
+        }
+        // The control: the same one-cell run without them may run held.
+        let (choice, f) = facts("", "held");
+        assert!(!f.gdb);
+        assert_eq!(select_drive(choice, &f).unwrap(), (RenodeDrive::Held, None));
     }
 }

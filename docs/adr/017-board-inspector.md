@@ -7,7 +7,8 @@
   analog outputs to a debug run, D6 adds a defaulted method to the
   kernel's `NetSampler` trait, and D10 opens a new local listener. Each of
   them must be shown not to change a result before it is built.
-  Implemented with the departures of Amendment 1. Seven questions keep
+  Implemented with the departures of Amendment 1, and merged with held
+  step 1 as Amendment 2 records. Seven questions keep
   their defaults. Question 3's default changes: `make inspect-api` (G4)
   runs in the nightly tier, not in `make test`, until it is measured on
   the baseline host (approver decision 3).
@@ -258,7 +259,8 @@ option and record why.
 
   With the held Renode drive (branch `p2/held`, once merged) the refusal
   comes through `--gdb`, which already refuses that drive; the
-  integrator adds a unit test for it after the merge.
+  integrator adds a unit test for it after the merge. *(Amendment 2:
+  `tests::inspect_runs_on_the_run_for_drive` in `cli/src/main.rs`.)*
 - **A refusal after elaboration**, before any engine starts: when the
   node values the run would save exceed `INSPECT_SAVE_MAX_MB` (2048 MB)
   by the estimate of D5. The message names the node count, `--for` and
@@ -306,10 +308,10 @@ what it decided. It is built only with `RenodeConfig::inspect` (set by
 `--inspect`); without it the brain neither publishes nor sends any packet
 it does not send today, so `--gdb` alone is unchanged.
 
-Line numbers in this section and in D4 are at 3be30cf. The held-drive
-branch (`p2/held`) edits the same files, so after it merges the
-integrator re-anchors every citation by function name before the
-amendment (review note 1.19).
+This section and D4 cite the code by function name. *(Amendment 2: they
+cited line numbers at 3be30cf until `p2/held`, which edits the same
+files, merged; the integrator then re-anchored every citation by
+function name, as review note 1.19 asks.)*
 
 **The type** (`engines/cpu-renode/src/gdb.rs`, beside `GdbStatus`):
 
@@ -390,10 +392,10 @@ pub enum WatchKind { Write, Read, Access }
 pub type SharedStopView = std::sync::Arc<std::sync::Mutex<StopView>>;
 ```
 
-**How it is shared.** `GdbProxy::start` creates it next to `status`
-(`gdb.rs:328-333`) and gives the brain a clone; `GdbProxy::stop_view()`
-and `RenodeEngine::gdb_stop_view()` hand it out like `gdb_status()`
-(`lib.rs:2648-2651`). The CLI takes it before the engine moves into the
+**How it is shared.** `GdbProxy::start` creates it next to `status` and
+gives the brain a clone; `GdbProxy::stop_view()` and
+`RenodeEngine::gdb_stop_view()` hand it out like
+`RenodeEngine::gdb_status()`. The CLI takes it before the engine moves into the
 scheduler. The brain publishes with lock, mutate, `seq += 1` (only if a
 field changed), unlock; it never holds the lock across I/O.
 `unwrap_or_else(|e| e.into_inner())` on every lock, as `note` does.
@@ -410,24 +412,24 @@ read's own timer. The loop waits on the earlier of `retry_at` and
 `try_settle`, `settled` or `forward`. `on_after` and `try_settle` clear
 `retry_at` only, as today.
 
-**The write points, all on the brain thread** (function lines at
-3be30cf):
+**The write points, all on the brain thread**, by function:
 
 | Where | What it publishes |
 | --- | --- |
-| `on_before` (948) | `run_for = Some((from_ns, g_ns))`. The engine passes `from_ns` too: `before_run_for(from_ns, g_ns)`, an internal change; `run_to` passes `self.renode_ns`. **The first `RUN_FOR`:** if no automatic continue is due (`wait_for_first \|\| client.is_some()`, the negation of the condition under which `settled` queues it), a `Reset` halt begins with `t_ns = Some(from_ns)` and `asleep = Some(false)`: the CPU has executed nothing and is in single-step mode from the stub's creation, so it parks there (`gdb.rs:34-36`). `phase = Waiting` without a debugger, `Halted` with one (a debugger that attached before the first `RUN_FOR` holds the CPU at reset). Otherwise `phase = Running`. **A later `RUN_FOR`** with `phase == Halted` and `t_ns == None` (an end park, or a CPU asleep; only breakpoint, watchpoint, step and other epochs reach this state): the info read is sent in this `RUN_FOR`. |
-| `on_after` (972) | `run_for = None`. With `phase == Halted`: `t_ns = None` (an end park, or a CPU asleep through the `RUN_FOR`: either way virtual time moved). |
-| `on_accept` (985) | `debugger = true`. With `phase == Waiting`: `phase = Halted` (the same `Reset` epoch; the debugger now holds the CPU). |
-| `release` (1120) | `debugger = false` (the automatic continue then reaches `forward`). |
-| `settled` (1245) | It is given the R1 reply's `CpuState` (`may_resume` held). A halt R3 applied begins an epoch: `Interrupt` when the client was running a `c` (the existing `ctrl_c` test), else `Attach`, with `t_ns` from that reply and `asleep = Some(false)`. **The fallback:** if a debugger is attached, its state is `Stopped`, and the phase is neither `Halted` nor `Waiting`, a halt begins with reason `Reset` when no resume was ever forwarded (`!resumed`), else `Attach`, with `t_ns` from this reply. |
-| `on_stop`, `T` (1273) | A new epoch: `parse_halt_reason` of the packet (`T05swbreak:;`, `T05hwbreak:;`, `T05watch:<addr>;`, `rwatch`, `awatch`, else `Other`), `stop` = the packet's text, `t_ns`, `pc` and `asleep` `None`; `info_due = true`, and `info_at` 50 ms ahead (the fallback if no `S05` follows). |
+| `on_before` | `run_for = Some((from_ns, g_ns))`. The engine passes `from_ns` too: `before_run_for(from_ns, g_ns)`, an internal change; `run_to` passes `self.renode_ns`. **The first `RUN_FOR`:** if no automatic continue is due (`wait_for_first \|\| client.is_some()`, the negation of the condition under which `settled` queues it), a `Reset` halt begins with `t_ns = Some(from_ns)` and `asleep = Some(false)`: the CPU has executed nothing and is in single-step mode from the stub's creation, so it parks there (`gdb.rs`'s module documentation, "What the proxy
+knows about Renode"). `phase = Waiting` without a debugger, `Halted` with one (a debugger that attached before the first `RUN_FOR` holds the CPU at reset). Otherwise `phase = Running`. **A later `RUN_FOR`** with `phase == Halted` and `t_ns == None` (an end park, or a CPU asleep; only breakpoint, watchpoint, step and other epochs reach this state): the info read is sent in this `RUN_FOR`. |
+| `on_after` | `run_for = None`. With `phase == Halted`: `t_ns = None` (an end park, or a CPU asleep through the `RUN_FOR`: either way virtual time moved). |
+| `on_accept` | `debugger = true`. With `phase == Waiting`: `phase = Halted` (the same `Reset` epoch; the debugger now holds the CPU). |
+| `release` | `debugger = false` (the automatic continue then reaches `forward`). |
+| `settled` | It is given the R1 reply's `CpuState` (`may_resume` held). A halt R3 applied begins an epoch: `Interrupt` when the client was running a `c` (the existing `ctrl_c` test), else `Attach`, with `t_ns` from that reply and `asleep = Some(false)`. **The fallback:** if a debugger is attached, its state is `Stopped`, and the phase is neither `Halted` nor `Waiting`, a halt begins with reason `Reset` when no resume was ever forwarded (`!resumed`), else `Attach`, with `t_ns` from this reply. |
+| `on_stop`, `T` | A new epoch: `parse_halt_reason` of the packet (`T05swbreak:;`, `T05hwbreak:;`, `T05watch:<addr>;`, `rwatch`, `awatch`, else `Other`), `stop` = the packet's text, `t_ns`, `pc` and `asleep` `None`; `info_due = true`, and `info_at` 50 ms ahead (the fallback if no `S05` follows). |
 | `on_stop`, `S` | With `info_due` and no step in flight: send the info read. |
 | `on_renode`, `Expect::StepDone` | `step_in_flight = false`. A new epoch `Step`, `t_ns`, `pc` and `asleep` `None`; the parks arrived before this reply (measured), so the info read is sent at once. |
 | `on_renode`, `Expect::Rcmd(RcmdFor::Info { gen, epoch }, _)` (new) | `info_in_flight = false`. A reply with an old `gen`, another epoch, `phase != Halted` or no parse is dropped; if the current epoch still has `t_ns == None`, `info_at` is set 2 ms ahead, and nothing else happens. Otherwise, with the open `RUN_FOR`'s end `g` and the reply's state `st`: if `may_resume(st, g)` (the CPU is parked in a running `RUN_FOR` before its end), `t_ns = Some(st.t_ns)` and `asleep = Some(false)`; else if `st.halted`, `asleep = Some(true)`, `t_ns` stays `None` and `info_at` is set 2 ms ahead; else if `st.active` and `st.t_ns >= g`, an end park: `t_ns` stays `None` and the next `on_before` reads again; else (the `RUN_FOR` has not started) `info_at` 2 ms ahead. It never calls `settled`, `forward` or `try_settle`. |
 | `on_client`, `g`, `p f`, `P f=<v>`, `G <regs>` | Pushes `Expect::ClientRegs(id, r)` instead of `Expect::Client(id)`, with `r` = `RegRead::G`, `RegRead::Pc`, or `RegRead::WritePc(v)` (the written r15: the `P` value, or word 15 of `G`, `None` if it cannot be parsed). `P` and `G` stay perturbing (they mark the run, as today). |
 | `on_renode`, `Expect::ClientRegs` (new) | Forwards the reply to the debugger unchanged, as now. Then, with `phase == Halted`: a read sets `pc` from the reply (after `unrle`: hex characters 120..128 of `g`, little-endian, or the `p` value; `E..` and `xx..` are ignored); a write sets `pc` to the written value when the reply is `OK` (to `None` if the value could not be parsed), and leaves it otherwise. |
-| `forward` (1340) | `halt = None`, `phase = Running` (`c`, also the automatic one) or `Stepping` (`s`); `resumed = true`; `info_due = false`, `info_at = None`; for `s`, `step_in_flight = true`. |
-| `run`, Renode EOF (849) and the loop's end (872) | `phase = Ended`. |
+| `forward` | `halt = None`, `phase = Running` (`c`, also the automatic one) or `Stepping` (`s`); `resumed = true`; `info_due = false`, `info_at = None`; for `s`, `step_in_flight = true`. |
+| `run`, at Renode's EOF and at the loop's end | `phase = Ended`. |
 
 **The info read** is the existing `STATE_QUERY` text, under a new
 `Expect` tag, so Renode sees the same monitor command R1 sends in every
@@ -450,7 +452,7 @@ resume: R1 alone does that, with its own reads.
 main loop, Zephyr's idle thread) leaves the CPU halted in WFI. GDB has
 its `S05` and shows the CPU stopped, but `RUN_FOR`s complete and the
 kernel keeps exchanging until the CPU wakes; then, in single-step mode,
-it parks at its wake instant (`gdb.rs:41-45`). The view shows exactly
+it parks at its wake instant (`gdb.rs`'s module documentation). The view shows exactly
 that: phase `Halted`, `asleep` true and `t_ns` `None`, so the snapshot is
 not settled (D7), and the page says that the board runs until the CPU
 wakes. The info read repeats every 2 ms, in a run that is already
@@ -496,14 +498,14 @@ number from its `target.xml`.
   (`U10.P1.04`) has its `PinSignal` in the kernel's net values at every
   exchange (D6). A digital-only net (ADR-014 D4) shows the value of its
   driver's kernel net, which is what its readers are bound to
-  (`cli/src/devices.rs:1-12`). A pin with an output enable (`<pin>#oe`,
+  (`cli/src/devices.rs`'s module documentation). A pin with an output enable (`<pin>#oe`,
   at `pi`, ADR-009 D5) has that kernel net in the probe's list too, and
   is shown as high-Z when it is 0 (D12).
 - **Pending edges.** The CPU's GPIO changes in `(t_a, t_h]` reach the
   kernel only after the `RUN_FOR` returns. Renode sends each one on the
   External Control connection as it happens, and the kernel thread, which
   is inside `Client::request`, acknowledges it inline
-  (`protocol.rs:485-512`). So they can be mirrored where they arrive, on
+  (`Client::server_request`). So they can be mirrored where they arrive, on
   the kernel thread:
 
   ```rust
@@ -529,19 +531,21 @@ number from its `target.xml`.
   ```
 
 - **Write points.**
-  - At the start of `advance_inner` (`lib.rs:4104`): `grant_ns`,
+  - At the start of `advance_inner`: `grant_ns`,
     `start_levels`, `start_pwm_owned`, and `events` set to the carried
     events followed by `Client::buffered_events()`. The second part holds
     the events that arrived between grants and belong to this grant: an
     input applied at the exchange whose lattice point is already reached
-    is applied at once (`lib.rs:4470-4471`), and for `#bor` that is a
-    brown-out whose reset events arrive while Renode is paused
-    (`lib.rs:4020-4090`); this grant's first `run_to` takes them
-    (`lib.rs:3893`).
-  - In `Client::server_request` (`protocol.rs:503`), each event is pushed
-    to the mirror too, when the client has one. That is the only push,
-    so every receive loop that calls `server_request` shares it (the
-    `RUN_FOR` loop, and the held drive's loop of `p2/held`).
+    is applied at once (`RenodeEngine::apply_one`), and for `#bor` that
+    is a brown-out whose reset events arrive while Renode is paused
+    (`RenodeEngine::brown_out`); this grant's first `run_to` takes them
+    (at its end, `events.extend(self.client.take_events())`).
+  - In `Client::server_request`, each event is pushed to the mirror
+    too, when the client has one. That is the only push, so every
+    receive loop that calls `server_request` shares it (the `RUN_FOR`
+    loop, and the held drive's loop of `p2/held`). *(Amendment 2: both
+    drives feed the mirror, `Client::run_for` and `Client::next_held`
+    alike; `tests/held.rs` checks it in both.)*
   - In a reconnect, the engine calls `set_mirror` right after
     `Client::reverse`, before the new client makes any request.
     `Client::restore_events` does not push: those events are already in
@@ -550,9 +554,9 @@ number from its `target.xml`.
     `--inspect`.
 - **The conversion is the engine's own.** `pending_edges(&CpuInspect,
   quantum_ns)` converts each event's stamp with `lattice_edge_time`
-  (lattice rules 1-3, `lib.rs:4543`), skips the UART, SAADC, PWM and
+  (lattice rules 1-3), skips the UART, SAADC, PWM and
   state descriptors, and passes each pin's GPIO changes through the
-  engine's own `arbitrate` (`lib.rs:1743`), from `start_levels` and
+  engine's own `arbitrate`, from `start_levels` and
   `start_pwm_owned`, as `advance_inner` does. So a "not a change" event
   and two changes that cancel at one instant drop out, and a pin that a
   PWM channel drives at `p` shows no pending GPIO edge (`advance_inner`
@@ -2480,7 +2484,8 @@ its reason.
   push is only in `server_request`, which both receive loops call; the
   refusal with the held drive comes through `--gdb`, with a unit test
   after the merge; line citations are re-anchored by function name after
-  `p2/held` merges (D3, plan "Integration").
+  `p2/held` merges (D3, plan "Integration"). *(Done at the merge,
+  Amendment 2.)*
 
 **Second review.**
 
@@ -2716,3 +2721,58 @@ under 0.1 s for the rest.
 points to the inspector. The WSL2 paragraph of `site/guide/debugging.md`
 is not written: it must be checked on the WSL2 host first (Docs), and
 this pass ran on a Linux host without WSL2.
+
+### Amendment 2: the merge with held step 1 (2026-12-18)
+
+`p2/held` (held step 1, ADR-003 Amendments 13 and 14) was merged into
+this change (merge commit 0d84eb9 on `p2/inspect`). The inspector's
+outputs, records and `spec/` files do not change.
+
+**The drive.** `--inspect` needs `--gdb`, and `--gdb` keeps the
+`run-for` drive (ADR-003 Amendment 13, the predicate's clause 2), so an
+inspected run always runs on `run-for`: `--renode-drive held` is refused
+through `--gdb`'s clause, and `auto` picks `run-for` and says why on
+stderr. `set_debug` in `cli/src/main.rs` puts `--gdb` and `--inspect` on
+the CPU engine's configuration, for `run` and for the unit test D1 asks
+for, `tests::inspect_runs_on_the_run_for_drive`. That test checks
+`held`, `auto` and `run-for` with `--gdb` and `--inspect` on a one-cell
+run, and, as its control, that the same run without them runs held. The
+`--inspect` help, its row in `site/reference/cli.md` and
+`site/guide/debugging.md` say so.
+
+**The grant mirror in the held drive (D4).** The mirror is fed in both
+drives, not refused in the held one. Its reset is at the start of
+`advance_inner` and its push is in `Client::server_request`, and both
+drives use them: the held drive's `Client::next_held` answers the GPIO
+events of a chunk through `server_request`, as `Client::run_for` does.
+A held advance is one cell. The events stamped at a chunk's end that
+arrive after its last hold arrive in the next advance, after the reset,
+stamped at its start, as carried events do, and `pending_edges` converts
+them as `advance_inner` does. In a `bb run` the mirror is read only with
+`--gdb`, so only on `run-for`. The engine still accepts `inspect` with
+the held drive (with no stop view, which needs `gdb`), and its tests use
+that. `held_inputs_equal_run_for` in `engines/cpu-renode/tests/held.rs`
+gains two cases with `inspect`: the `RUN_FOR` drive and the held drive
+at K = 50. Each gives the reference's event stream, and after each of
+its 300 advances the mirror covers exactly that grant and its pending
+edges equal the transitions the engine then reports (PA6's three edges
+in all). A negative control, the pending edges computed on a 20 us
+lattice, fails at the first edge. Comments on `CpuInspect`, at the reset
+in `advance_inner` and on `Client::set_mirror` record this.
+
+**The plan check.** `run` binds the inspector's outputs (D5) before held
+step 1's check of the cyclic classification against the kernel's plan
+(`Scheduler::plan_from_bindings`), so that check covers them. No engine
+reads them, so they cannot make a board cyclic.
+
+**Citations.** D3 and D4 now cite functions in place of line numbers at
+3be30cf (review note 1.19). The other sections keep their line numbers
+at 3be30cf, the commit this ADR was written against.
+
+**Tiers.** `make nightly` and `nightly.yml` run both `make held-equiv`
+and `make inspect-api`.
+
+**Budget.** The two cases add 3.1 s to the `held` test binary in
+`cargo-test`: a median of 34.1 s against 31.0 s without them (N = 3,
+interleaved, under the measurement lock, on the 4-CPU host). With the
+inspector's own 1.6 s, the `cargo-test` addition stays within its +5 s.
