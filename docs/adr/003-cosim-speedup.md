@@ -11,7 +11,8 @@
   approval below): the held Renode drive for runs whose every grant is one
   lattice cell (research option O0b, `docs/research/o0b-results.md`); it
   revisits the rejected alternative "Held-sync Renode drive" for those
-  runs only. Later amendments record its steps as implemented.
+  runs only. Later amendments record its steps as implemented: Amendment
+  14 (2026-12-18), held step 1.
 - **Amends:** ADR-002 (D2 `t_safe`, D3 grant/order, D4 exchange, D6
   determinism, Amendments 2 and 3) and, with Amendment 13, ADR-010 (the
   `bb-test/0` run options of A5.1). Normative text changes:
@@ -2874,7 +2875,10 @@ saving per cell).
   is written, with the reason and its remedy. `auto` never refuses: a run
   that is not one-cell is simply `run-for`, and a one-cell run that fails
   another clause runs `run-for` and says so in one line on stderr ("Renode
-  drive run-for (auto: <reason>)"). The held engine's summary line
+  drive run-for (auto: <reason>)"). *(Amendment 14: `auto` refuses a run
+  it would drive held when the test knob `BB_RENODE_HELD_CHUNK` is out of
+  range, and a held run, `auto`'s included, fails on a machine reset that
+  bb did not make, rule 3's fence.)* The held engine's summary line
   (holds, chunks, registrations, the t = 0 hold, reconnects) goes to
   stderr, as in the prototype (`lib.rs:4188-4199`), and the gates read it.
 - **`bb test`.** A `bb-test/0` case takes the run option `renode_drive`
@@ -3048,7 +3052,10 @@ saving per cell).
   observe port (`packages/nordic/nrf52840-qiaa/part.toml:174`;
   `cli/src/elab.rs:1779-1781`): W2 and also W1 (the adoption run's W1
   references bound `U10.#bor`). Its cost is W1's eight and W2's four
-  references: 16 000 and 44 000 cells, 60 000 in all.
+  references: 16 000 and 44 000 cells, 60 000 in all. *(Amendment 14:
+  every nRF52840 at `pi` binds the view, so the clause also keeps E1 on
+  the system, `pi-glue` and `pi-idd` on `run-for`: 20 references and
+  171 200 cells in all.)*
 - **Faults are refused.** The `Fault`s are test devices of the `RUN_FOR`
   drive (`engines/cpu-renode/src/lib.rs:975-990`, `:3443-3445`). The
   prototype's environment knob `BB_O0B_BAD_ACK` (kinds invalid, error, id
@@ -3153,7 +3160,11 @@ bb's boundary work, as in the `RUN_FOR` drive.
   no committed firmware requests a reset or arms a watchdog: under
   `examples/` and `engines/cpu-renode/tests/firmware/` there is no call of
   `sys_reboot` or `NVIC_SystemReset` (the vendored CMSIS header only
-  defines the latter) and no `CONFIG_WATCHDOG` or `CONFIG_REBOOT`. The
+  defines the latter) and no `CONFIG_WATCHDOG` or `CONFIG_REBOOT`. *(Amendment
+  14: since held step 1 the engine-test image
+  `engines/cpu-renode/tests/firmware/nrf52840/nrf_reset.c` calls
+  `NVIC_SystemReset`. It is rule 3's negative control and runs only in
+  HG1, in both drives. No board's firmware resets.)* The
   engine-test image `engines/cpu-renode/tests/firmware/nrf52840/nrf_ppi.c`
   uses PPI (`:1-8`) and runs only the `RUN_FOR` drive today
   (`engines/cpu-renode/tests/nrf52840.rs:323`). The STM32F072 board runs
@@ -3212,7 +3223,9 @@ bb's boundary work, as in the `RUN_FOR` drive.
    (`engines/cpu-renode/src/lib.rs:4018-4019`), so the input is lost. (A
    firmware reset already loses every earlier input level in both drives:
    only the brown-out drives them again, `:4007-4019`.) No committed
-   firmware resets (above). Step 1 adds:
+   firmware resets (above; *Amendment 14: no board's firmware, the
+   engine-test image `nrf_reset.c` being rule 3's own control*). Step 1
+   adds:
    - **The fence.** The held engine fails a run in which something other
      than bb reset the machine, with the remedy `--renode-drive run-for`.
      It sees a reset through Renode's `MachineReset` event, which every
@@ -3318,9 +3331,9 @@ once).
 | Gate | What it requires | Tier | Budget |
 | --- | --- | --- | --- |
 | **HG1** held engine and protocol tests (`cargo-test`, step 1) | the wire format and foreign-response tests (the prototype: `protocol.rs:851`, `:976`); command 7 still refused outside a chunk (`engines/cpu-renode/src/protocol.rs:484-491`); blinky one-cell in both drives at K = 1, 100 and 1000, every edge and grant identical, one registration, `stray == 1`; a small `ec_messages_per_connection` at K = 100 with `registrations == reconnects + 1`; the `nrf_ppi` image one-cell in both drives, byte for byte (the PPI deferral's positive control), and held again at K = 100 with a small reconnect interval; the reset image and the fence (rule 3); the refusals (a longer grant, a fault, a `#bor` pin, `--gdb`, an advance past the run's end, `reconnect()` with a chunk in flight); an engine error in another (mock) engine with a chunk in flight: `Drop` returns within 2 s, Renode is killed, no orphan, no JIT profile is published, the work directory is kept; `Fault::BadHoldAck` with an InvalidCommand, an Error and a wrong id (outputs identical, the log check flags the run) and with a second answer (the log check flags the run; its outputs are not compared) | PR (`make test`, CI job `cargo-test`) | +30 s |
-| **HG2** `make held-equiv-test` (new `make test` step, step 3) | short one-cell runs of the spike, feedback, adc (`--adc-push every`, `--verify every`) and E1 ok-cold in both drives: `nets.csv`, `nets.vcd` and the whole `events.jsonl` identical; each held `renode.log` without an External Control warning or error, and its warning and error lines equal to the `run-for` log's, Renode's `Thread has been woken up` warning allowed; feedback with `--engine-order analog-first`; the spike at `--renode-quantum 20us --max-quantum 20us`; one held run with an empty `BB_CACHE_DIR`, which leaves exactly one JIT profile; the selection: the spike's and feedback's one-cell references with `--renode-drive auto` (and, after the switch, with no `--renode-drive`) have `run.json` `options.renode_drive` `"held"` and a held summary with holds = `t_end / L`, `stray == 1` and `registrations == reconnects + 1`, and the spike's default run (10 ms grants) under `auto` has no `renode_drive` key and no held summary; W1 and W2 (both bind `#bor`): `auto` picks `run-for` (no `renode_drive` key, the stderr reason) and explicit `held` is refused before any output | PR; nightly if the switch is not taken | +30 s |
+| **HG2** `make held-equiv-test` (new `make test` step, step 3) | short one-cell runs of the spike, feedback, adc (`--adc-push every`, `--verify every`) and E1 ok-cold in both drives: `nets.csv`, `nets.vcd` and the whole `events.jsonl` identical; each held `renode.log` without an External Control warning or error, and its warning and error lines equal to the `run-for` log's, Renode's `Thread has been woken up` warning allowed; feedback with `--engine-order analog-first`; the spike at `--renode-quantum 20us --max-quantum 20us`; one held run with an empty `BB_CACHE_DIR`, which leaves exactly one JIT profile; the selection: the spike's and feedback's one-cell references with `--renode-drive auto` (and, after the switch, with no `--renode-drive`) have `run.json` `options.renode_drive` `"held"` and a held summary *(Amendment 14: these are board files, which write no `run.json`; the check reads their held summary, and `run.json` on a project's one-cell reference, E1 ok-cold)* with holds = `t_end / L`, `stray == 1` and `registrations == reconnects + 1`, and the spike's default run (10 ms grants) under `auto` has no `renode_drive` key and no held summary; W1 and W2 (both bind `#bor`): `auto` picks `run-for` (no `renode_drive` key, the stderr reason) and explicit `held` is refused before any output | PR; nightly if the switch is not taken | +30 s |
 | **HG3** `make ec-reconnect`'s held legs (step 3) | adc and feedback held at K = 1000 and K = 100 with `BB_RENODE_EC_MESSAGES=2000`, against the committed hashes, each with `registrations == reconnects + 1` and `stray == 1`; one `run-for` leg (feedback), so the `RUN_FOR` reconnect path stays in the PR tier | PR; nightly if the switch is not taken | +20 s, net of the legs' own held saving |
-| **HG4** `make held-equiv` (step 1, nightly from step 1) | every committed one-cell reference that is eligible, with `--renode-drive held`, against every line of its `RUN_FOR`-made golden (the whole `events.jsonl` where the golden has it); where a golden has no `events.jsonl` line or there is no golden (the spike's and feedback-open's one-cell runs, the bench legs, the nrf-pwm, device-smoke and multi-producer references), a `run-for` run of the same arguments, whole files; the log check on every held run; every run it counts as held prints the held summary with holds = `t_end / L` and has `run.json` `options.renode_drive` `"held"`, and a run without them fails the gate; each E2 and E3 case holds at least one UART log record (the UARTE's PPI path ran); `--verify every` on adc; 10-run determinism of feedback, E1 ok-cold and E3 step, five in parallel, one hash per file and equal to the `run-for` run; K = 1 and K = 10 000 on the spike and feedback; E3 step held at K = 100 with `BB_RENODE_EC_MESSAGES=2000`, against its golden; E3 typ held, run by HG4 itself (its reference in `make dms-home` stays `run-for`, open point 3); the W1 and W2 checks of HG2 at full length. After the switch it may take a reference that the same night's gates ran held (their `run.json` names the drive). Green on two `make nightly` runs before step 3 | nightly (`NIGHTLY_STEPS`, `Makefile:1747`; `nightly.yml`) | at most 10 min on the baseline host |
+| **HG4** `make held-equiv` (step 1, nightly from step 1) | every committed one-cell reference that is eligible, with `--renode-drive held`, against every line of its `RUN_FOR`-made golden (the whole `events.jsonl` where the golden has it); where a golden has no `events.jsonl` line or there is no golden (the spike's and feedback-open's one-cell runs, the bench legs, the nrf-pwm, device-smoke and multi-producer references), a `run-for` run of the same arguments, whole files; the log check on every held run; every run it counts as held prints the held summary with holds = `t_end / L` and has `run.json` `options.renode_drive` `"held"`, and a run without them fails the gate *(Amendment 14: `run.json` on a project run, where it is required; a board file writes none, and its held summary is the record)*; each E2 and E3 case holds at least one UART log record (the UARTE's PPI path ran); `--verify every` on adc; 10-run determinism of feedback, E1 ok-cold and E3 step, five in parallel, one hash per file and equal to the `run-for` run; K = 1 and K = 10 000 on the spike and feedback; E3 step held at K = 100 with `BB_RENODE_EC_MESSAGES=2000`, against its golden; E3 typ held, run by HG4 itself (its reference in `make dms-home` stays `run-for`, open point 3); the W1 and W2 checks of HG2 at full length. After the switch it may take a reference that the same night's gates ran held (their `run.json` names the drive). Green on two `make nightly` runs before step 3 | nightly (`NIGHTLY_STEPS`, `Makefile:1747`; `nightly.yml`) | at most 10 min on the baseline host |
 | **HG5** G5-held (`engines/cpu-renode/tests/pool.rs`), only with held leases (open point 2) | on one 1-slot pool: a fresh held run, two held leases, then a `run-for` lease, every edge equal to the fresh `RUN_FOR` reference, leases 3 kept 3 discarded 0, no leaked listener, `stray == 1` on the held leases; a held lease dropped mid-chunk with a hold open and no `end_of_run` (the kernel's early return): the drop returns in under 2 s, the process is discarded and the next lease has a new pid and equals fresh; the same with an engine error mid-chunk; a held lease at K = 100 with a small reconnect interval, `registrations == reconnects + 1` | PR (`cargo-test`) | with HG1, recorded by its step |
 | **HG6** G4-held (`make pool-equiv`), only with held leases | a held twin listed right after each one-cell configuration's `run-for` twin (spike 10 µs, feedback off, the polling firmware off, the adc reference, nrf-feedback off, nrf-saadc ref, dms-rail ref, a new E3 step reference), so the alternating rounds give `RUN_FOR` then held and held then `RUN_FOR` on one process; the held `ec-reconnect` runs of feedback and adc at K = 100 side by side; every pooled run leased and byte-identical to its fresh twin and to the committed hashes; `discarded == 0`; `--max-runs 1000`, so the one slot is not recycled after 100 leases. No held twin for W1 and W2 (`#bor`) | full gate (local) | recorded |
 | **HG7** `make cost-table-held` (step 1; in `MEASURE_TARGETS`; run by `make cost-table`) and its gate form `make held-perf` | A = `--renode-drive run-for`, B = `--renode-drive held`, one-cell runs of the six spike boards and the polling firmware (the spike's `make o0b-perf`), with ADR-003's protocol (interleaved, N = 5, medians, user+sys CPU and the grant count, startup separate, the load average recorded; `docs/adr/003-cosim-speedup.md:722-729`) and the spike's opt-in uncounted warm-up and alternating order (`PERF_AB_WARMUP=1`, `PERF_AB_ORDER=alternate` in `scripts/perf_ab.sh`, whose defaults stay unchanged), fresh; every B equal to A in all three files; reported: the polling firmware and `examples/feedback` at bb's defaults against their held one-cell runs; gate (`held-perf`): B at least 2.0x faster on the spike and at least 1.5x on E1 ok-cold, medians (measured 3.55-4.17x on the spike, 1.55-1.87x on E1 ok-cold); the rows go into the README cost table | measurement (idle host, lock) | none |
@@ -3501,3 +3514,249 @@ full gates run by hand (`make dms-rail`, `dms-vsense`, `dms-home-project`,
 nightly tier after the switch, and in the references users run with `bb
 test`. A gate over its budget moves to the nightly tier, and an overrun of
 more than 25 % is a review finding (`AGENTS.md:182-184`).
+
+### Amendment 14: held step 1 (the drive) as implemented (2026-12-18)
+
+**Status:** Accepted with held step 1 (Amendment 13, "Implementation
+plan", step 1), implemented on the branch `p2/held` (worktree
+`~/src/bb-held`) against `3be30cf`. It records what the step landed,
+where it departs from Amendment 13's text and why, the reset image's
+result, the two checks that the adoption run could not run, and where the
+step was measured. The default stays `run-for` and no held lease exists
+(decision 13).
+
+**What landed.**
+
+- **The drive** (`engines/cpu-renode/src/protocol.rs`,
+  `engines/cpu-renode/src/lib.rs`): the hold's registration, wait and
+  answer; chunks of K cells (`RenodeConfig::held_chunk_cells`, 1 to
+  10 000, default 1000, the test knob `BB_RENODE_HELD_CHUNK`);
+  `end_of_run`'s check of the run's end before the last answer;
+  `reconnect()` refused with a chunk in flight; `Drop` killing Renode, and
+  keeping its work directory, with a chunk in flight; the reset fence of
+  rule 3, through a `MachineReset` hook in the engine's own session script
+  (`RESET_HOOK_PY`; no platform `.repl` and no plugin source changed, so no
+  lock changed); `Fault::BadHoldAck` in place of the spike's
+  `BB_O0B_BAD_ACK`; `BB_RENODE_LOG_COPY` in place of `BB_O0B_KEEP_LOG`;
+  the engine-test configurations "noop" and the fence off
+  (`HeldTest`); the predicate `held_eligible`. No `BB_O0B_*` knob remains.
+- **The CLI and the kernel**: `bb run --renode-drive auto|held|run-for`,
+  `run-for` the default (`cli/src/main.rs`, `select_drive`);
+  `bbcore::Scheduler::plan_from_bindings`, the plan from the registered
+  bindings before the first `run`; `options.renode_drive` in a held
+  project run's `run.json`; `bb test`'s run option `renode_drive`
+  (`cli/src/test_cmd.rs`, `spec/test.md`, `spec/schema/test.schema.json`).
+- **Rule 0's source scan** in `make plugin-scope`
+  (`engines/cpu-renode/tests/plugin_scope.rs`), with its negative control.
+- **`scripts/perf_ab.sh`'s** opt-in uncounted warm-up and alternating
+  order (`PERF_AB_WARMUP=1`, `PERF_AB_ORDER=alternate`); its defaults are
+  unchanged.
+- **The gates.** HG1: `engines/cpu-renode/tests/held.rs`, `held_drop.rs`
+  and the wire-format tests in `protocol.rs`, in `cargo-test`, with the
+  CLI's refusals (`cli/tests/renode_drive.rs`, which start no Renode)
+  beside them. HG4: `make held-equiv` (`scripts/held_equiv.sh`,
+  `scripts/check_held_equiv.py`, and first the CLI's end-to-end drive
+  tests that start Renode, the ignored tests of
+  `cli/tests/renode_drive.rs`), in `NIGHTLY_STEPS` and `nightly.yml`. HG7:
+  `make cost-table-held` and `make held-perf` (`scripts/held_perf.sh`), in
+  `MEASURE_TARGETS`.
+- **The text edits** of Amendment 13 to `spec/time-grant.md`,
+  `spec/project.md` section 6, `spec/test.md` and its schema, AGENTS.md,
+  the `bb run` usage and the site, with the departures listed below.
+
+**The reset image (rule 3's negative control).**
+`engines/cpu-renode/tests/firmware/nrf52840/nrf_reset.c` requests
+`SYSRESETREQ` from TIMER1's interrupt at 1.004 ms. Renode queues the reset
+to the next synced state, the lattice point 1.01 ms, where the test's rise
+of P0.11 at 1.006 ms takes effect too (`ceil_L`). The second boot raises
+P0.13 and copies P0.11 to P0.15 (`held.rs`, `held_reset_fence`). The
+drives differ as the source predicts, so step 1 did not stop at rule 3's
+condition:
+
+| Run | Result |
+| --- | --- |
+| `run-for` | P0.13 and P0.15 rise at 1.010000000001 ms: the reset ran inside the `RUN_FOR`, before bb's input, and the input survived |
+| held, the fence off (an engine-test configuration) | only P0.13 rises at 1.010000000001 ms, `resets=1`: bb's input ran inside the hold, before the reset, which cleared it |
+| held, the fence on (bb's configuration) | the run fails: "held drive: Renode's machine was reset at 1010000 ns by something other than bb (a firmware SYSRESETREQ or a watchdog) ... run with --renode-drive run-for (ADR-003 Amendment 13, rule 3)" |
+
+The image calls `NVIC_SystemReset`, so Amendment 13's sentence that no
+file under `engines/cpu-renode/tests/firmware/` does is no longer true; an
+in-place note there names the image. No board's firmware resets.
+
+**`Drop` with a chunk in flight** (`held_drop.rs`). Another engine fails
+at 0.5 ms while Renode is held inside its first chunk. `Drop` returned in
+18.7 ms, Renode was gone, the work directory was kept and no JIT profile
+was published. With the in-flight guard removed from `Drop` (an
+experiment, not committed; the same test), `Drop` took the JIT-gather
+path: it closed the connection and waited 10.02 s, the whole
+`JIT_GATHER_CLOSE_WAIT`, for an External Control close that never came,
+then killed Renode, and the test failed its 2 s bound.
+
+**Departures from Amendment 13's text.**
+
+1. **The pool is not a predicate clause.** `held_eligible` has the four
+   clauses of "Selection". The rule that a held run never leases is kept
+   in two places instead: the CLI removes the pool from a run it drives
+   held, and says so on stderr, and `RenodeEngine::start` refuses a held
+   configuration that names a pool (`held_preconditions`). The effect is
+   the one decision 13 asks for: the drive depends only on the run's
+   arguments.
+2. **The reset fence is read at every chunk start as well as at
+   `end_of_run`** (`start_chunk`, `held_finish_inner`). Renode is paused
+   at a chunk start, so a reset that bb did not make fails the run before
+   Renode runs another chunk. The run still fails mid-run, after its
+   outputs started, like any engine error (the records of every completed
+   grant are written).
+3. **The plan check runs before the first grant on every run, and the
+   check after the run is gone.** `bb run` compares its cyclic
+   classification with `plan_from_bindings` once all bindings are made,
+   whatever the drive. The check after the run compared the same
+   classification with the plan the first `run` built from the same
+   bindings, which `plan_from_bindings` equals (its contract), so it
+   could not fail where the new one passes.
+4. **Only a run that starts an engine chooses a drive.**
+   `--operating-point` and a board file's `--elaborate-only` return
+   before the selection, as a project's `--elaborate-only` always did, so
+   `--renode-drive` is neither checked nor refused there. (Held step 1 as
+   first written selected before both and refused an explicit `held`
+   where no Renode runs; the review moved the selection.) The selection
+   still comes before any engine starts and before the `--out` directory
+   is made.
+5. **The held drive's own configuration is checked before any output.**
+   For a run it drives held, the CLI checks the run's end and K
+   (`RenodeConfig::held_run_check`, which `held_preconditions` also runs)
+   before the `--out` directory is made. So `auto` refuses a run that it
+   would drive held when the test knob `BB_RENODE_HELD_CHUNK` is out of
+   range or not a number, an exception to "`auto` never refuses" that only
+   that test knob reaches. Before the review an invalid knob failed the
+   run at the engine's start, after the directory and a project's
+   `deck.cir` existed.
+6. **`auto` can fail a run that `run-for` completes**, in one way: the
+   reset fence (rule 3), on a run in which something other than bb resets
+   the machine (a firmware reset, a watchdog). It is the fence's purpose,
+   and no committed board meets it, but "never changes the outputs" was
+   the only description of `auto` in the usage, `site/reference/cli.md`
+   and `spec/time-grant.md`. Each now says that a held run, `auto`'s
+   included, fails on such a reset and that `--renode-drive run-for` is
+   the remedy. Step 3 makes `auto` the default only with this sentence in
+   place.
+7. **A board file records its drive only on stderr.** A board file writes
+   no `run.json` (`cli/src/main.rs`, `run_json` is `None` for a Phase 0
+   board file), so a held board-file run is recorded only by the held
+   summary on stderr, which `bb test` keeps in each run's `<case>.log`.
+   Rule 4's tracing through `run.json` therefore covers projects only. HG4
+   requires a `run.json` on every project run, with the key on a held one,
+   and the held summary on every held run. HG2's selection check (step 3) names the
+   spike's and feedback's references, both board files: it reads their
+   held summary instead, and `run.json` on E1 ok-cold; an in-place note on
+   HG2 and HG4 says so.
+8. **The brown-out clause reaches every nRF52840 at `pi`.** Clause 3 (no
+   `#bor` among the Renode pins) is as written, but every nRF52840 target
+   at `pi` fidelity binds the `pof_comparator` view of
+   `nordic/nrf52840-qiaa`, whose ports include the `bor` observe port
+   (`cli/src/elab.rs`, the `pof_view` of an `nrf52840` target; the `#bor`
+   pin in `cli/src/main.rs`). Decision 13 point 6 accepted the rule
+   "covering W1 and W2", at Amendment 13's cost of 12 references and
+   60 000 cells. It covers:
+
+   | Project | References | Cells |
+   | --- | --- | --- |
+   | W1 (`make dms-w1`) | 8 (20 ms each) | 16 000 |
+   | W2 (`make dms-w2`) | 4 (old and rule, 20 and 200 ms) | 44 000 |
+   | E1 on the system (`make dms-e1-system`) | 2 (ok-cold, ok-nominal, 120 ms) | 24 000 |
+   | `pi-glue` | 3 (ok-cold, wrong-cold 120 ms; ioh-cold 32 ms) | 27 200 |
+   | `pi-idd` | 3 (duty, radio 50 ms; feedback 500 ms) | 60 000 |
+   | In all | 20 | 171 200 |
+
+   The eight references beyond W1 and W2 (111 200 cells) ran held in the
+   adoption run and equalled their goldens (Amendment 13, "By the
+   bytes"); `make held-equiv` now runs them under `auto` (`run-for`, with
+   the reason) and refuses them held. The clause stays as written: it is
+   the safe side, since whether a brown-out fires depends on the run, and
+   a narrower rule (by bench, or by whether `#bor` ever rises) needs its
+   own amendment. This wider reach is reported to the approver with this
+   amendment, before held step 1 merges.
+
+**The text edits, against the adoption's edit list.** Every edit of
+Amendment 13's step 1 was applied word for word except these:
+
+- The "Known bad ideas" entry "Answering a hold wrongly" ends "(`make
+  held-equiv`; the held engine tests' `Fault::BadHoldAck` runs, and the
+  lines they leave, are its negative controls)" in place of "(`make
+  held-equiv`, with the `Fault::BadHoldAck` negative controls)": the
+  `Fault::BadHoldAck` runs are HG1's, and `held-equiv`'s log check plants
+  the lines they leave. HG1 now reads those lines from
+  `scripts/check_held_equiv.py` and requires each to start the first
+  External Control line of its real run, so the two cannot drift apart.
+- The `make held-equiv` row lists every brown-out board (departure 8) in
+  place of "W2 and W1", and names `run.json` for project runs only
+  (departure 7).
+- The repo map's scripts list leaves out `held-equiv-test`, step 3's
+  target, and adds `check_held_equiv.py`.
+- The gate-budget rows: no "O0b 2" row, since held leases are not taken
+  (decision 13).
+- `site/reference/outputs.md` (in no edit of the list) names
+  `options.renode_drive`, as `spec/project.md` section 6 now does.
+- The `bb run` usage, `site/reference/cli.md`'s row and
+  `spec/time-grant.md`'s paragraph on the order at a boundary add the
+  reset fence's sentence (departure 6).
+- The `make nightly` row gives `make held-equiv`'s time (the list's edit
+  left "About 27-30 min" unchanged).
+
+**Gates, as reviewed.** Besides the above, the review of 2026-12-18
+changed these. `make held-equiv`'s refused cases now fail if the
+run's `--out` directory exists at all (bb makes it, and writes a
+project's `deck.cir`, before Renode starts, so a refusal that came only
+from the engine's start would leave it). Every project run must have a
+`run.json`, and a missing one fails the gate. The log knob's control
+checks only that a held run without `BB_RENODE_LOG_COPY` leaves no copy;
+that the log check fails a missing copy is its self-test's. HG1's input
+test (`held_inputs_equal_run_for`) now runs at K = 1000, 50 and 1 and at K
+= 50 with a reconnect at every chunk start (five), so an input is applied
+in a chunk's last hold (cell 250 at K = 50, every input at K = 1) and on
+either side of a reconnect, each byte for byte against the `RUN_FOR`
+drive. The CLI's tests (`cli/tests/renode_drive.rs`) gained the
+refusals of departures 4 and 5 (an invalid K under `held` and `auto`, and
+`--elaborate-only` choosing no drive) and lost the legs that other tests
+already cover: `auto` at bb's defaults and on W2 (the unit test
+`drive_selection`, and `make held-equiv`'s `spike-default-auto` and
+brown-out cases) and a `bb test` case whose `run-for` overrides
+`[defaults]` (the unit test `renode_drive_run_option`). Its tests that
+start Renode moved to the nightly tier (see "Measured").
+
+**Not run.** The two checks the adoption run could not run were not run
+in step 1 either, for the same reasons: `make dms-e1-system`'s G2
+cross-check needs `DMS_REPO` and the dial-me-spinner suite's venv, and
+`make bb-test-gate`'s JUnit reporter check
+(`scripts/junit_reporter_check.sh`) needs a container daemon; the VM had
+neither. Both stay open. E1 on the system binds `#bor` (departure 8), so
+its references run `run-for` and a held cross-check is moot until a
+narrower brown-out rule exists. The reporter check reads `bb test`'s
+`junit.xml`, which the drive does not change.
+
+**Measured.** HG1, HG4 and HG7 were timed on a 4-CPU VM, not on the
+baseline host (AGENTS.md, "Runtime baseline (H0)"):
+
+- `make held-equiv`: 6 min 7 s at `HELD_EQUIV_JOBS=5` (121 runs, 76 of
+  them held) and 6 min 48 s at 4, within HG4's 10 minutes on that VM.
+- `make cost-table-held` 27 min 50 s; `make held-perf` 3 min 55 s, the
+  spike 2.51x and E1 ok-cold 2.20x (N = 5), above its 2.0x and 1.5x.
+- `make held-equiv` again after the review: PASS in 10 min 18 s, beside a
+  cargo build and another track's runs (load 6-17).
+- `cargo-test`'s addition, against HG1's budget of 30 s: `make
+  cargo-test` (warm pool, `BB_REQUIRE_RENODE=1`) on the base commit (a
+  `git archive` of `3be30cf`) and on this step, N = 3 interleaved with
+  alternating order, medians, under the measurement lock. With the CLI's
+  tests that start Renode in `cargo-test`: 143.8 s against 179.1 s, +35.3
+  s, over the budget (the new binaries: `held` 23.3 s, `held_drop` 4.4 s,
+  `renode_drive` 8.4 s; load 2-14, the tests' own). As AGENTS.md moves a
+  gate over its budget out of `make test`, those CLI tests moved to `make
+  held-equiv` (nightly) and their refusals stayed: then 137.9 s against
+  168.7 s, +30.8 s, with another track's runs beside the measurement
+  (load 5-30); the new binaries' own medians, from the quieter round,
+  give 27.8 s (`held` 23.3 s, `held_drop` 4.4 s, `renode_drive` 0.1 s).
+  `held.rs` starts its Renodes in parallel, so on the 24-CPU baseline
+  host the addition is expected to be smaller; that is not measured.
+
+Every figure is to be measured again on the baseline host, under the
+lock, before step 3's HG8.

@@ -42,6 +42,19 @@
 //! starts one fresh otherwise; `--renode-pool off` ignores the pool. The
 //! outputs are the same either way.
 //!
+//! `--renode-drive` (ADR-003 Amendment 13) chooses how Renode is advanced:
+//! `run-for` (the default), one `RUN_FOR` per advance; `held`, for a run
+//! whose every grant is one lattice cell, one `RUN_FOR` per chunk of cells
+//! with Renode held at every lattice point; `auto`, `held` when the run may
+//! use it. The CLI decides with the engine's predicate
+//! (`bb_cpu_renode::held_eligible`) before any engine starts, and checks its
+//! cyclic classification against the kernel's plan before the first grant.
+//! A held run starts Renode fresh. The outputs are the same in either
+//! drive; a held run fails (and `run-for` completes) when something other
+//! than bb resets the machine (the reset fence, Amendment 13 rule 3).
+//! `--operating-point` and `--elaborate-only` start no engine and choose no
+//! drive.
+//!
 //! Phase 1 M3 (ADR-006): a board file's part may come from a package
 //! (`*bb part U1 package=st/stm32f103c8`), its pin models from the
 //! package's `pins.toml`; such a board needs a current `bb.lock` next to it
@@ -76,8 +89,9 @@ use bb_analog_ngspice::{
     NgspiceEngine, OutputBinding, Watchdog,
 };
 use bb_cpu_renode::{
-    find_renode, LookaheadCfg, PinCnfAudit, PinCnfExpect, PinDirection, PinSpec, Platform,
-    RenodeConfig, RenodeEngine, Verify,
+    find_renode, held_eligible, Drive as RenodeDrive, GrantFacts, HeldFacts, HeldRefusal,
+    LookaheadCfg, PinCnfAudit, PinCnfExpect, PinDirection, PinSpec, Platform, RenodeConfig,
+    RenodeEngine, Verify,
 };
 use bbcore::{
     AdcIn, AdcKey, CsvWriter, Direction, Engine, EventSink, Level, PinSignal, PinSignals, Probe,
@@ -93,7 +107,8 @@ usage: bb run --netlist <board.cir> --firmware <elf> --target <ref> --for <time>
               [--max-quantum 10ms] [--renode-quantum 10us] [--sample-rate 100kHz] [--seed 0]
               [--renode <path>] [--verify edges] [--no-verify] [--engine-order mcu-first]
               [--lookahead on|off] [--adc-push change|every]
-              [--renode-pool env|off] [--uart-log on|off] [--gdb <port> [--gdb-wait on|off]]
+              [--renode-pool env|off] [--renode-drive auto|held|run-for]
+              [--uart-log on|off] [--gdb <port> [--gdb-wait on|off]]
               [--ngspice-watchdog 200000,10000] [--ngspice-lattice-snap on|off]
               [--assert <file.toml> ...] [--image <instance>=<file.elf> ...]
               [--pi-oe pin-cnf|fixed] [--operating-point] [--limits]
@@ -215,6 +230,18 @@ usage: bb run --netlist <board.cir> --firmware <elf> --target <ref> --for <time>
                  $BB_RENODE_POOL when one is idle (`bb pool run`, ADR-004),
                  else start Renode fresh; off: always fresh. Never changes
                  the outputs
+  --renode-drive run-for (default), held or auto: how Renode is advanced.
+                 held (one-cell runs only: --max-quantum equal to
+                 --renode-quantum, or a feedback board with lookahead off;
+                 not with --gdb or a brown-out input; a held run never
+                 leases from the pool) runs one RUN_FOR per chunk of cells
+                 and holds Renode at every lattice point by External
+                 Control's time-elapsed callback; auto picks held when the
+                 run may use it. Never changes the outputs (ADR-003
+                 Amendment 13). A held run, auto's included, fails if
+                 something other than bb resets the machine (a firmware
+                 reset or a watchdog), which run-for completes: use
+                 --renode-drive run-for there
   --uart-log     on (default) or off: on the nRF52840, every line the firmware
                  writes to UARTE0/1 becomes an info log record at the time of
                  its last byte (ADR-008 D8)
@@ -278,6 +305,8 @@ struct RunArgs {
     adc_push: AdcPush,
     /// `--renode-pool env` (true, the default) or `off`.
     renode_pool: bool,
+    /// `--renode-drive` (ADR-003 Amendment 13).
+    renode_drive: DriveChoice,
     /// `--uart-log on` (true, the default) or `off` (ADR-008 D8).
     uart_log: bool,
     /// `--gdb <port>` (ADR-008 D10).
@@ -357,6 +386,68 @@ fn parse_on_off(s: &str) -> Result<bool, String> {
         "on" => Ok(true),
         "off" => Ok(false),
         _ => Err(format!("{s:?}: expected on or off")),
+    }
+}
+
+/// `--renode-drive` (ADR-003 Amendment 13): how Renode is advanced. The
+/// drive never changes the outputs.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DriveChoice {
+    /// `run-for` (the default): one `RUN_FOR` per advance.
+    RunFor,
+    /// `held`: Renode's held drive; refused before any engine starts and
+    /// before any output is written when the run may not use it.
+    Held,
+    /// `auto`: `held` when the run may use it, else `run-for`.
+    Auto,
+}
+
+impl DriveChoice {
+    /// The option's value as written.
+    fn as_str(self) -> &'static str {
+        match self {
+            DriveChoice::RunFor => "run-for",
+            DriveChoice::Held => "held",
+            DriveChoice::Auto => "auto",
+        }
+    }
+}
+
+impl std::str::FromStr for DriveChoice {
+    type Err = String;
+    fn from_str(s: &str) -> Result<DriveChoice, String> {
+        match s {
+            "run-for" => Ok(DriveChoice::RunFor),
+            "held" => Ok(DriveChoice::Held),
+            "auto" => Ok(DriveChoice::Auto),
+            _ => Err(format!("{s:?}: expected auto, held or run-for")),
+        }
+    }
+}
+
+/// The Renode drive of a run (ADR-003 Amendment 13, "Selection"), from the
+/// choice and the run's facts, by the engine's predicate
+/// ([`bb_cpu_renode::held_eligible`]). Returns the drive and, for `auto` on
+/// a one-cell run that another clause keeps on `run-for`, the line that
+/// says so on stderr; a run that is not one-cell is simply `run-for` under
+/// `auto`. An explicit `held` that fails the predicate is an error with the
+/// reason and its remedy.
+fn select_drive(
+    choice: DriveChoice,
+    facts: &HeldFacts,
+) -> Result<(RenodeDrive, Option<String>), String> {
+    match (choice, held_eligible(facts)) {
+        (DriveChoice::RunFor, _) => Ok((RenodeDrive::RunFor, None)),
+        (DriveChoice::Held | DriveChoice::Auto, Ok(())) => Ok((RenodeDrive::Held, None)),
+        (DriveChoice::Held, Err(r)) => Err(format!(
+            "--renode-drive held: {r}; {} (ADR-003 Amendment 13)",
+            r.remedy()
+        )),
+        (DriveChoice::Auto, Err(HeldRefusal::NotOneCell)) => Ok((RenodeDrive::RunFor, None)),
+        (DriveChoice::Auto, Err(r)) => Ok((
+            RenodeDrive::RunFor,
+            Some(format!("bb run: Renode drive run-for (auto: {r})")),
+        )),
     }
 }
 
@@ -459,6 +550,7 @@ fn parse_args(args: &[String]) -> Result<RunArgs, String> {
     let mut adc_push = AdcPush::OnChange;
     let mut uart_log = true;
     let mut renode_pool = true;
+    let mut renode_drive = DriveChoice::RunFor;
     let mut gdb = None;
     let mut gdb_wait = None;
     let mut watchdog = Watchdog::default();
@@ -585,6 +677,11 @@ fn parse_args(args: &[String]) -> Result<RunArgs, String> {
                     v => return Err(format!("--renode-pool: {v:?}: expected env or off")),
                 }
             }
+            "--renode-drive" => {
+                renode_drive = val(a)?
+                    .parse()
+                    .map_err(|e| format!("--renode-drive: {e}"))?
+            }
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
@@ -677,6 +774,7 @@ fn parse_args(args: &[String]) -> Result<RunArgs, String> {
         plugin,
         adc_push,
         renode_pool,
+        renode_drive,
         uart_log,
         gdb,
         gdb_wait: gdb_wait.unwrap_or(true),
@@ -1365,8 +1463,9 @@ fn run(a: RunArgs) -> Result<(), String> {
     // drives the circuit and reads it (U1 -> ngspice and ngspice -> U1; one
     // MCU and one analog engine in Phase 1). Such boards load the lookahead
     // plugin, with --lookahead off as well, so both modes run the same
-    // platform. Checked against the kernel's plan after the run. A loading
-    // adc_in is both (its #smp toggle drives the circuit).
+    // platform. Checked against the kernel's plan before the first grant
+    // (ADR-003 Amendment 13). A loading adc_in is both (its #smp toggle
+    // drives the circuit).
     // With device parts (ADR-006 D7, Amendment 6) the loop may be the CPU
     // and a device (E3: PWM edges in, HOME_N out); the plugin is loaded when
     // the CPU is in a loop.
@@ -1468,7 +1567,16 @@ fn run(a: RunArgs) -> Result<(), String> {
         enabled: lookahead && plugin,
         ..LookaheadCfg::default()
     };
-
+    // The kernel's configuration. Its lookahead is the bare flag, not the
+    // plugin's: without the plugin a cyclic board still takes long grants
+    // from another engine's promise (a device's, ADR-014).
+    let sched_cfg = SchedulerConfig {
+        max_quantum: a.max_quantum,
+        loop_quantum: None, // one Renode quantum (ADR-003 D4)
+        lookahead,
+        log_grants: true,
+        event_sampling: None,
+    };
     // --- Device engine (ADR-006 D7, Amendment 6): every device part, in
     // reference order, seeded from the run seed; it stops early on the grant
     // lattice, as the analog engine does.
@@ -1736,11 +1844,11 @@ fn run(a: RunArgs) -> Result<(), String> {
         );
         return Ok(());
     }
-    fs::create_dir_all(&a.out).map_err(|e| format!("create {}: {e}", a.out.display()))?;
     if a.elaborate_only {
         // A board file's elaboration (milestone S's deck gate): the netlist
         // the analog engine would read (the board's SPICE, its package
         // views and the glue), and no engine starts.
+        fs::create_dir_all(&a.out).map_err(|e| format!("create {}: {e}", a.out.display()))?;
         fs::write(a.out.join("deck.cir"), &ncfg.netlist)
             .map_err(|e| format!("write deck.cir: {e}"))?;
         println!(
@@ -1749,6 +1857,48 @@ fn run(a: RunArgs) -> Result<(), String> {
         );
         return Ok(());
     }
+    // ADR-003 Amendment 13, "Selection": Renode's drive, chosen once no
+    // engine-less mode (--operating-point, --elaborate-only) has returned,
+    // and before any engine starts and any output is written, from the
+    // kernel's configuration, this classification of the plan (checked
+    // against the kernel's before the first grant, below), --gdb and a
+    // brown-out input (the #bor pin is among rcfg.pins by now). An explicit
+    // held that fails the predicate is refused here; auto says why it falls
+    // back. A run that will run held has its own configuration checked here
+    // too (the run's end and the test knob BB_RENODE_HELD_CHUNK), so that a
+    // bad knob is refused before any output under held and auto alike.
+    let held_facts = rcfg.held_facts(Some(GrantFacts {
+        lattice: a.renode_quantum,
+        max_quantum: sched_cfg.max_quantum,
+        cyclic,
+        lookahead: sched_cfg.lookahead,
+        loop_quantum: sched_cfg.loop_quantum,
+    }));
+    let (drive, drive_note) = select_drive(a.renode_drive, &held_facts)?;
+    if let Some(n) = drive_note {
+        eprintln!("{n}");
+    }
+    if drive == RenodeDrive::Held {
+        rcfg.drive = RenodeDrive::Held;
+        // The held drive's last chunk ends at the run's end, fixed now.
+        rcfg.run_end = Some(a.duration);
+        rcfg.held_run_check().map_err(|e| {
+            format!(
+                "--renode-drive {}: the held Renode drive: {e} (ADR-003 Amendment 13)",
+                a.renode_drive.as_str()
+            )
+        })?;
+        // A held run never leases: it starts Renode fresh whatever
+        // --renode-pool says (ADR-003 Amendment 13, decision 13), so its
+        // drive never depends on whether a lease was free.
+        if rcfg.pool.take().is_some() {
+            eprintln!(
+                "bb run: Renode drive held: Renode starts fresh; a held run never leases from \
+                 the pool in $BB_RENODE_POOL (ADR-003 Amendment 13)"
+            );
+        }
+    }
+    fs::create_dir_all(&a.out).map_err(|e| format!("create {}: {e}", a.out.display()))?;
     if fe.run_json.is_some() {
         // A project's elaborated deck, for review (its sha256 is in run.json).
         fs::write(a.out.join("deck.cir"), &board.spice)
@@ -1785,14 +1935,7 @@ fn run(a: RunArgs) -> Result<(), String> {
     let analog_name = analog.name().to_string();
     let startup_s = wall.elapsed().as_secs_f64();
 
-    let mut sched = Scheduler::new(SchedulerConfig {
-        max_quantum: a.max_quantum,
-        loop_quantum: None, // one Renode quantum (ADR-003 D4)
-        lookahead,
-        log_grants: true,
-        event_sampling: None,
-    })
-    .map_err(|e| e.to_string())?;
+    let mut sched = Scheduler::new(sched_cfg).map_err(|e| e.to_string())?;
     // Per-grant plans, for the lookahead line of the run summary only
     // (diagnostics; they never reach the output files).
     sched.record_plans(lookahead);
@@ -1848,6 +1991,24 @@ fn run(a: RunArgs) -> Result<(), String> {
     }
     for (k, _) in &assert_outputs {
         bind(&mut sched, an_id, k, k, Direction::Output)?;
+    }
+    // The classification that chose the drive and the plugin, checked
+    // against the plan the kernel's first run builds from these bindings,
+    // before the first grant and before events.jsonl, nets.csv and nets.vcd
+    // are created (ADR-003 Amendment 13; the --out directory, and a
+    // project's deck.cir, exist by now): a held run never meets its
+    // one-cell check mid-run because of a wrong prediction.
+    let kernel_plan = sched.plan_from_bindings();
+    if kernel_plan.cyclic != cyclic {
+        return Err(format!(
+            "internal: the board was classified as {} but the kernel's plan is {}",
+            if cyclic { "cyclic" } else { "acyclic" },
+            if kernel_plan.cyclic {
+                "cyclic"
+            } else {
+                "acyclic"
+            }
+        ));
     }
     let with_asserts = !assert_specs.is_empty();
     if with_asserts {
@@ -1923,15 +2084,6 @@ fn run(a: RunArgs) -> Result<(), String> {
     }
     sink.flush().map_err(|e| format!("write events: {e}"))?;
     let run_s = t_run.elapsed().as_secs_f64();
-    if let Some(p) = sched.plan() {
-        if p.cyclic != cyclic {
-            return Err(format!(
-                "internal: the board was classified as {} but the kernel's plan is {}",
-                if cyclic { "cyclic" } else { "acyclic" },
-                if p.cyclic { "cyclic" } else { "acyclic" }
-            ));
-        }
-    }
     let engine_name = |i: usize| -> &str {
         if i == cpu_id.index() {
             part.reference.as_str()
@@ -2071,6 +2223,12 @@ fn run(a: RunArgs) -> Result<(), String> {
             // ADR-015 Amendment 4: only when off, so every other run's
             // run.json is unchanged.
             options.push(("ngspice_lattice_snap", bbcore::cjson::Json::str("off")));
+        }
+        if drive == RenodeDrive::Held {
+            // ADR-003 Amendment 13 (open point 5): only a held run records
+            // its drive, so every run-for run's run.json is unchanged. K is
+            // not recorded: it changes no output.
+            options.push(("renode_drive", bbcore::cjson::Json::str(drive.as_str())));
         }
         rj.push(("options".into(), bbcore::cjson::Json::obj(options)));
         rj.push((
@@ -2876,5 +3034,118 @@ mod tests {
         let mut wo = v.clone();
         wo.extend(["--gdb-wait".into(), "on".into()]);
         assert!(parse_args(&wo).is_err(), "--gdb-wait without --gdb");
+        // ADR-003 Amendment 13: --renode-drive, run-for by default.
+        assert_eq!(a.renode_drive, DriveChoice::RunFor);
+        for (s, d) in [
+            ("run-for", DriveChoice::RunFor),
+            ("held", DriveChoice::Held),
+            ("auto", DriveChoice::Auto),
+        ] {
+            let mut rd = v.clone();
+            rd.extend(["--renode-drive".into(), s.into()]);
+            assert_eq!(parse_args(&rd).unwrap().renode_drive, d);
+        }
+        let mut rb = v.clone();
+        rb.extend(["--renode-drive".into(), "lockstep".into()]);
+        let e = parse_args(&rb).err().expect("an unknown drive");
+        assert!(e.contains("--renode-drive") && e.contains("run-for"), "{e}");
+        let mut rn = v.clone();
+        rn.push("--renode-drive".into());
+        assert!(parse_args(&rn).is_err(), "no value");
+    }
+
+    /// ADR-003 Amendment 13, "Selection": the drive by the engine's
+    /// predicate. run-for is always run-for; held runs held or is refused
+    /// with the reason and its remedy; auto runs held when it may, is
+    /// simply run-for on a run that is not one-cell, and on a one-cell run
+    /// that another clause keeps on run-for says why.
+    #[test]
+    fn drive_selection() {
+        let l = Time::from_us(10);
+        let grants = |max_quantum: Time, cyclic: bool, lookahead: bool| GrantFacts {
+            lattice: l,
+            max_quantum,
+            cyclic,
+            lookahead,
+            loop_quantum: None,
+        };
+        let facts = |g: GrantFacts, gdb: bool, brown_out: bool| HeldFacts {
+            grants: Some(g),
+            gdb,
+            brown_out,
+            fault: false,
+        };
+        let ten_ms = Time::from_ms(10);
+        // One cell: --max-quantum = L, or a feedback board with the
+        // kernel's lookahead off.
+        let one_cell = [
+            grants(l, false, false),
+            grants(l, true, true),
+            grants(ten_ms, true, false),
+        ];
+        // Not one cell: bb's defaults on an acyclic board, a feedback
+        // board with lookahead on, an acyclic board with lookahead off.
+        let longer = [
+            grants(ten_ms, false, true),
+            grants(ten_ms, true, true),
+            grants(ten_ms, false, false),
+        ];
+        for g in one_cell {
+            let f = facts(g, false, false);
+            assert_eq!(
+                select_drive(DriveChoice::Held, &f).unwrap(),
+                (RenodeDrive::Held, None)
+            );
+            assert_eq!(
+                select_drive(DriveChoice::Auto, &f).unwrap(),
+                (RenodeDrive::Held, None)
+            );
+            assert_eq!(
+                select_drive(DriveChoice::RunFor, &f).unwrap(),
+                (RenodeDrive::RunFor, None)
+            );
+            // --gdb and a brown-out input: held refused, auto falls back
+            // and says why.
+            for (gdb, bor, why) in [(true, false, "--gdb"), (false, true, "#bor")] {
+                let f = facts(g, gdb, bor);
+                let e = select_drive(DriveChoice::Held, &f).unwrap_err();
+                assert!(
+                    e.starts_with("--renode-drive held: ")
+                        && e.contains(why)
+                        && e.contains("--renode-drive run-for")
+                        && e.contains("ADR-003 Amendment 13"),
+                    "{e}"
+                );
+                let (d, note) = select_drive(DriveChoice::Auto, &f).unwrap();
+                assert_eq!(d, RenodeDrive::RunFor);
+                let note = note.expect("auto says why");
+                assert!(
+                    note.starts_with("bb run: Renode drive run-for (auto: ") && note.contains(why),
+                    "{note}"
+                );
+                assert_eq!(
+                    select_drive(DriveChoice::RunFor, &f).unwrap(),
+                    (RenodeDrive::RunFor, None)
+                );
+            }
+        }
+        for g in longer {
+            let f = facts(g, false, false);
+            let e = select_drive(DriveChoice::Held, &f).unwrap_err();
+            assert!(
+                e.contains("longer than one lattice cell") && e.contains("--max-quantum"),
+                "{e}"
+            );
+            // auto: simply run-for, with no line.
+            assert_eq!(
+                select_drive(DriveChoice::Auto, &f).unwrap(),
+                (RenodeDrive::RunFor, None)
+            );
+            // Not one cell comes first: with --gdb too, auto says nothing.
+            assert_eq!(
+                select_drive(DriveChoice::Auto, &facts(g, true, true)).unwrap(),
+                (RenodeDrive::RunFor, None)
+            );
+        }
     }
 }

@@ -1040,8 +1040,11 @@ fn a_cycle_caps_grants_at_loop_quantum() {
             s.bind(b, "SELF", "S", Direction::Output).unwrap();
             s.bind(b, "SELF_IN", "S", Direction::Input).unwrap();
         }
+        let before = s.plan_from_bindings();
         let mut sink = EventSink::new(Vec::new());
         s.run(Time::from_ms(1), &mut sink, &mut []).unwrap();
+        // The plan before the first run is the run's (ADR-003 Amendment 13).
+        assert_eq!(s.plan(), Some(&before));
         (s.plan().unwrap().clone(), grants(&events(sink)))
     };
     let (plan, gs) = run(None, true, false);
@@ -1092,6 +1095,48 @@ fn a_cycle_caps_grants_at_loop_quantum() {
         matches!(e, SchedError::Config(ref m) if m.contains("loop_quantum")),
         "{e}"
     );
+}
+
+/// ADR-003 Amendment 13 ("Selection"): `plan_from_bindings` gives, before
+/// the first `run`, the plan that run builds. It is a pure read: the
+/// scheduler stays in Init and takes more bindings, and the plan follows
+/// them. After the run it equals `plan()`.
+#[test]
+fn plan_from_bindings_is_the_first_runs_plan() {
+    let j: Journal = Rc::default();
+    let l = Time::from_us(10);
+    let mut s = Scheduler::new(cfg(Time::from_ms(1))).unwrap();
+    let mut a = Mock::new("a", &j, |_| Time::MAX);
+    a.lattice = Some(l);
+    let a = s.add_engine(Box::new(a)).unwrap();
+    let b = s
+        .add_engine(Box::new(Mock::new("b", &j, |_| Time::MAX)))
+        .unwrap();
+    // No bindings: registration order, acyclic.
+    let p = s.plan_from_bindings();
+    assert_eq!((p.order, p.cyclic), (vec![0, 1], false));
+    // b -> a: the producer b first.
+    s.bind(b, "OUT", "R", Direction::Output).unwrap();
+    s.bind(a, "IN", "R", Direction::Input).unwrap();
+    let p = s.plan_from_bindings();
+    assert_eq!((p.order, p.cyclic), (vec![1, 0], false));
+    assert!(s.plan().is_none());
+    assert_eq!(s.phase(), Phase::Init);
+    // a <-> b: one feedback loop, the lattice-bound a first.
+    s.bind(a, "OUT", "Q", Direction::Output).unwrap();
+    s.bind(b, "IN", "Q", Direction::Input).unwrap();
+    let before = s.plan_from_bindings();
+    assert_eq!((before.order.clone(), before.cyclic), (vec![0, 1], true));
+    assert!(s.plan().is_none());
+    let mut sink = EventSink::new(Vec::new());
+    s.run(Time::from_ms(1), &mut sink, &mut []).unwrap();
+    assert_eq!(s.plan(), Some(&before));
+    assert_eq!(s.plan_from_bindings(), before);
+    // The loop caps every grant at one cell (lookahead off), as the plan
+    // said before the run.
+    let gs = grants(&events(sink));
+    assert_eq!(gs.len(), 100);
+    assert!(gs.iter().all(|(f, u, _)| *u - *f == l));
 }
 
 /// ADR-003 D3: boundary records are sorted by (t_fs, registration index,

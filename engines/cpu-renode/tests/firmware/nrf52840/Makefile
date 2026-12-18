@@ -13,6 +13,7 @@
 #   build/nrf_state.elf        WFI, HFCLK, NVMC erase and SAADC instants for the CPU state outputs (Phase 2 P3, ADR-009 D4)
 #   build/nrf_duty.elf         a known WFI duty (8 of 32 RTC ticks awake), HFXO on: the idd hand calculation (Phase 2 P3, ADR-009 G6)
 #   build/nrf_bor.elf          boot count in RAM, RESETREAS, GPREGRET after a brown-out reset (Phase 2 P5, ADR-009 D7)
+#   build/nrf_reset.elf        a SYSRESETREQ due at the lattice point of an input change (ADR-003 Amendment 13, rule 3)
 # Built against the vendored nrfx MDK and CMSIS-Core headers in vendor/
 # (scripts/nrf_vendor_headers.sh), with the pinned arm-none-eabi-gcc.
 # Deterministic build: no timestamps or absolute paths end up in the ELFs.
@@ -21,7 +22,7 @@ CC      := arm-none-eabi-gcc
 SIZE    := arm-none-eabi-size
 BUILD   := build
 LDSCRIPT := nrf52840.ld
-PROGS   := nrf_blinky nrf_feedback nrf_ppi nrf_busywait nrf_timer_sleep nrf_pincnf nrf_saadc_idle nrf_saadc_burst nrf_pwm_step nrf_oe nrf_state nrf_duty nrf_bor
+PROGS   := nrf_blinky nrf_feedback nrf_ppi nrf_busywait nrf_timer_sleep nrf_pincnf nrf_saadc_idle nrf_saadc_burst nrf_pwm_step nrf_oe nrf_state nrf_duty nrf_bor nrf_reset
 TARGETS := $(PROGS:%=$(BUILD)/%.elf)
 HEADERS := nrf_gate.h $(wildcard vendor/nrfx/*.h vendor/cmsis/*.h vendor/cmsis/m-profile/*.h)
 

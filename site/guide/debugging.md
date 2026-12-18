@@ -89,6 +89,8 @@ times on E1.
   assume the CPU sleeps only in WFI, and a debugger-halted CPU breaks that.
   Lookahead never changes results anyway, only how fast the run goes.
 - **Renode starts fresh.** A Renode pool is never used.
+- **Renode runs the `run-for` drive.** The held drive has no pause between
+  cells, which the GDB proxy needs (ADR-003 Amendment 13).
 - **No timeouts.** A halted CPU can hold a grant open for as long as you
   like.
 

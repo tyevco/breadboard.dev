@@ -36,7 +36,9 @@ the Zephyr homing firmware and E3's board files
   2026-11-17 at f91d025 ("Review notes: technical exit" in the plan:
   what passed, what is the approver's call, what only a push or the
   human's publishing step can show). B4, R3, P6, E2, E3 and E5 (the
-  adoption exit) are not started.
+  adoption exit) are not started. After the technical exit the approver
+  adopted O0b, the held Renode drive for one-cell runs, outside plan
+  section 10's scope (ADR-003 decisions 11-13, Amendment 13).
 - The repository is public at https://github.com/tyevco/breadboard.dev,
   with a documentation site (`site/`, VitePress) published to GitHub Pages
   at https://tyevco.github.io/breadboard.dev/.
@@ -81,6 +83,8 @@ Run every command inside WSL (Ubuntu 24.04) or Linux, from the repo root.
 | `make ec-reconnect` | ADR-004 Amendment 8: the one-cell references of `examples/adc` (`--lookahead off --adc-push every`) and `examples/feedback` (`--lookahead off`), with the Renode engine replacing its External Control connection every 2 000 messages (`EC_MESSAGES`, passed as `BB_RENODE_EC_MESSAGES`), must give their committed hashes (about 40 s; in `make test`) |
 | `make gdb` / `make gdb-test` | Phase 1 M9 (ADR-008 D10, Amendments 7 and 8): `bb run --gdb <port>` (`--gdb-wait on\|off`) driven by a real GDB in batch mode (`scripts/gdb_gate.py`; GDB: `gdb-multiarch` from `make setup`, else `arm-none-eabi-gdb` or the Zephyr SDK's, `GDB=` overrides) on the spike and E1 (a copy of the project in `~/.cache/bb-gdb-gate`). `gdb-test` (in `make test`, about 45 s): attach and detach without a stop give all four committed hashes of the run without GDB on both boards, a breakpoint hit and continued gives exactly one `warn` debug mark (and run.json `debug: true` on E1), a run without `--gdb` has no debug key, `monitor` is refused, and a client of Renode's internal stub port, first (`BB_GDB_STUB_DELAY_MS`, a test knob) or while the proxy holds it, gets no reply and changes nothing (Amendment 8). `gdb` (CI job `dms-rail`, about 5 min) adds attach mid-run, the scripted breakpoint session 21 times (5 on E1) byte-identical, steps and reads at a breakpoint, a 5 s hold past a 2 s External Control timeout (`BB_RENODE_IO_TIMEOUT`) with no grant boundary during it, Ctrl-C then detach or continue, 1 500 steps across grants and WFI, a second debugger, GDB or bb killed during a halt, the loopback listener, the pool and the internal-port race 5 times without the knob. A marked run is never compared against a reference |
 | `make ec-long` | ADR-004 Amendment 8 long one-cell gate (`scripts/ec_long.sh`, about 2.5 min): the ADC board's every-lattice-point reference over 1 500 ms (`EC_LONG_FOR`; Renode used to crash after 81 746 grants) must finish, reconnect at least once, pass `check_adc.py` and equal the lookahead run except grant records (nightly tier since Phase 2 H6: `make nightly`, `nightly.yml`) |
+| `make held-equiv` | ADR-003 Amendment 13 (O0b, held step 1; nightly tier, `NIGHTLY_STEPS`): first the CLI's end-to-end drive tests that start Renode (`cli/tests/renode_drive.rs`'s ignored tests: the spike's drives, a project's `run.json`, `bb test`'s `renode_drive`; Amendment 14); then every committed one-cell reference that may run held (one cell, no `--gdb`, no `#bor`, no fault), with `--renode-drive held`, against every line of its `run-for`-made golden, the whole `events.jsonl` included where the golden has it; a `run-for` run of the same arguments where a golden lacks `events.jsonl` or none exists; every held run with the held summary (holds = `t_end / L`, one t = 0 hold) and, for a project run, `run.json` `options.renode_drive` (a board file writes no `run.json`); each E2 and E3 case with at least one UART log record (the UARTE's PPI path ran); each held run's `renode.log` without an External Control warning or error and, on the spike, feedback, adc, nrf-feedback, E1 ok-cold and E3 step, with the `run-for` log's warning and error lines (Renode's `Thread has been woken up` warning allowed); `--verify every` on adc; 10-run determinism (feedback, E1 ok-cold, E3 step); K = 1 and 10 000 (`BB_RENODE_HELD_CHUNK`, a test knob) on the spike and feedback; E3 step at K = 100 with `BB_RENODE_EC_MESSAGES=2000`; E3 typ held; the brown-out boards (`#bor` among the Renode pins, as for every nRF52840 at `pi` fidelity: W1, W2, E1 on the system, `pi-glue`'s and `pi-idd`'s references; ADR-003 Amendment 14) refused held before any output (no `--out` directory) and run `run-for` under `auto`, equal to their goldens |
+| `make cost-table-held` / `make held-perf` | ADR-003 Amendment 13 (in `MEASURE_TARGETS`; `make cost-table` runs `cost-table-held`; idle host): the one-cell references of the spike, feedback, nrf-feedback, adc, E1 ok-cold, E3 step and the polling firmware, `--renode-drive run-for` (A) against `held` (B), ADR-003's protocol with the opt-in uncounted warm-up and alternating order of `scripts/perf_ab.sh` (`PERF_AB_WARMUP=1`, `PERF_AB_ORDER=alternate`), fresh; every B equal to A; reported: the polling firmware and feedback at bb's defaults against their held one-cell runs. Its rows are the README cost table's held rows. `held-perf` is its gate form: B at least 2.0x faster on the spike and 1.5x on E1 ok-cold, medians |
 | `make ec-exposure` | Phase 2 H3 gate (ADR-015 D5, G4, Amendment 2; in `make test` through `cargo-test`, about 8 s): Renode connects out to `bb`'s `127.0.0.1` listener (`CreateExternalControlClient`), so it listens on nothing. 20 engine starts (4 fresh in parallel, 16 leased from a 2-process pool), each with a foreign client (a separate `bash` with `/dev/tcp`) connected to `bb`'s listener before Renode, and again before each of its reconnects (every 8 messages): every foreign client refused without reading a byte, the run's own Renode admitted (its socket inode among the Renode process's fds), Renode listening on no TCP port after start, after every grant and at the end, and the PA5 edges equal to a run without foreign clients (`engines/cpu-renode/tests/ec_exposure.rs`) |
 | `make nrf-gates` | Phase 1 M2 gate (ADR-008 D1-D4, D6; Amendment 2): the Renode engine tests `engines/cpu-renode/tests/nrf52840.rs` on Breadboard's nRF52840 (`Platform::Nrf52840Bb`, `nrf52840-bb@1`: no SVD download, 64 MIPS) with the bare-metal gate firmware in `engines/cpu-renode/tests/firmware/nrf52840/` (nrf-blinky edges identical at one-cell grants, 10 ms grants, plugin armed and lookahead on, self-test status exactly 0x3; nrf-ppi; nrf-busywait: a 10 ms nrfx busy-wait takes 6.66 ms of virtual time; the D6 TIMER-compare-then-long-sleep promise clamp; the PIN_CNF audit, mid-run and end-of-run) and the prebuilt Zephyr gate image (nrf-zephyr), then `make nrf-feedback` (about 2 min) |
 | `make nrf-saadc-model` | Phase 1 M8, first half (ADR-008 D7, D8, Amendment 4; in `make test`, about 25 s): Breadboard's nRF52840 SAADC (`BbNrf52Saadc` on `nrf52840-bb@2`). The Renode-only register and timing tests in ADR-005's test-plan shape (`examples/nrf-saadc/bb_saadc_test.py`, `nrf_saadc_idle.elf` / `nrf_saadc_burst.elf`: reset values, every TACQ x RESOLUTION x OVERSAMPLE x BURST instant, the 8x BURST, transfer and rounding, VDD, EasyDMA, LIMIT, timer mode, the IRQ, the TACQ < 2 L refusal, the UART tap; run twice, byte-identical), then `scripts/nrf_saadc_board.sh` on `examples/nrf-saadc` (the loading `adc_in`: 8 `#smp` toggles and exactly 8 charge transfers per 8x burst against the analytic charge sharing, codes, UART lines; lookahead at 1 ms and 10 ms, push-on-change and `--engine-order analog-first` equal to the every-lattice-point one-cell reference `tests/golden/nrf-saadc/outputs.sha256`; the refusal at `--renode-quantum 25us` and its message; the `load=none` escape). `make nrf-saadc-update` rewrites the hashes; `make cost-table-nrf-saadc` is the board's cost-table row (also in `make cost-table`; idle host) |
@@ -136,17 +140,17 @@ Run every command inside WSL (Ubuntu 24.04) or Linux, from the repo root.
 | `make check` | `fmt-check`, `clippy` and `test`, which is what CI runs |
 | `make worktree TRACK=<name>` | Phase 2 H0 (plan section 7 rule 1): the track's git worktree `~/src/bb-<name>` (`WORKTREE_ROOT`) on the branch `p2/<name>`, from `main` when the branch is new, locked against a `git worktree prune` from Windows, with its own git-ignored `local.mk` (included first by the Makefile): `CARGO_TARGET_DIR` `~/.cache/bb-target-wt-<name>`, `BB_SCRATCH` `~/.cache/bb-wt-<name>` (the gates' project copies and work directories) and `DMS_REPO`. Idempotent; `make worktree-remove TRACK=<name>` removes it and keeps the branch (`scripts/worktree.sh`) |
 | `make worktree-test` | H0 gate (not in `make test`; four release builds of `bb`): two throwaway worktrees build `bb` at the same time, and their crate hashes are compared (bbcore's rlib differs by a marker only A has; bbpkg's rlib and each `bb` carry their own package path, never the other's); negative control: built one after the other into one shared target directory, B's `make bb` compiles nothing and leaves B a binary with A's code and package path (cargo names sources by their workspace-relative path) (`scripts/worktree_test.sh`) |
-| `make plugin-scope` / `make lock-scope` | Phase 2 H4 gates (ADR-015 G5, D6; not in `make test`, H4's budget is none). `plugin-scope` (about 6 s; CI job `adc`): with Renode's own compiler, each platform's declared plugin subset (`bb_cpu_renode::PLATFORM_PLUGINS` plus `SHARED_PLUGINS`) compiles alone, the whole assembly has no module initialiser (its metadata read), and two negative controls (a source using another's type, a `[ModuleInitializer]`) are caught (`engines/cpu-renode/tests/plugin_scope.rs`). `lock-scope` (about 50 s): a second `bb` built from a copy of the tree with one edit to `bb_nrf52_saadc.cs`, on scratch copies of every `PKG_BOARDS` entry on the committed locks (relocked under the D6 rule in milestone S, so a stock relock of each copy gives the committed `bb.lock` and `board.bbm` byte for byte): every STM32 board and project stays current, every nRF52840 one has exactly its platform's drift (`scripts/lock_scope.sh`). The unit form is `platforms::tests` in `cargo-test`; G6 (the package path) is `cli/tests/lock.rs` |
+| `make plugin-scope` / `make lock-scope` | Phase 2 H4 gates (ADR-015 G5, D6; not in `make test`, H4's budget is none). `plugin-scope` (about 6 s; CI job `adc`): with Renode's own compiler, each platform's declared plugin subset (`bb_cpu_renode::PLATFORM_PLUGINS` plus `SHARED_PLUGINS`) compiles alone, the whole assembly has no module initialiser (its metadata read), and two negative controls (a source using another's type, a `[ModuleInitializer]`) are caught, and no plugin source but `bb_nrf52_power.cs`'s brown-out queues a synced-state action or resets or pauses the machine (a source scan with its own negative control; ADR-003 Amendment 13, rule 0) (`engines/cpu-renode/tests/plugin_scope.rs`). `lock-scope` (about 50 s): a second `bb` built from a copy of the tree with one edit to `bb_nrf52_saadc.cs`, on scratch copies of every `PKG_BOARDS` entry on the committed locks (relocked under the D6 rule in milestone S, so a stock relock of each copy gives the committed `bb.lock` and `board.bbm` byte for byte): every STM32 board and project stays current, every nRF52840 one has exactly its platform's drift (`scripts/lock_scope.sh`). The unit form is `platforms::tests` in `cargo-test`; G6 (the package path) is `cli/tests/lock.rs` |
 | `make schema-epoch` | Phase 2 S gate (the schema epoch; not in `make test`, about 4 min, most of it building the base commit's `bb`): every committed board file and every project with each of its benches elaborates (`bb run --elaborate-only`; a board file writes the analog engine's netlist) to the same deck from `EPOCH_BASE` (main before the epoch, `git archive`) and from this tree: the base `bb` and this `bb` on the base tree byte for byte, and this `bb` on the base tree and on this tree byte for byte up to the first-party view renames of ADR-011 D11 (`scripts/schema_epoch.sh`, `scripts/schema_epoch_decks.py`, with two negative controls and a count of every rename compared) |
 | `make measure-lock-test` | H0 gate (in `make test`, a few seconds): on a private lock file, every target of `MEASURE_TARGETS` refuses while a probe holds the measurement lock (the hold checked from outside), before building anything; the probe runs before and after (`scripts/measure_lock_test.sh`) |
 | `make ngspice-stall` | Phase 2 H1 and H2 gate (ADR-015 G1, D1, Amendment 4; nightly tier (`make nightly`, `nightly.yml` since H6), not in `make test`; under the measurement lock, fresh Renode). Part 1 (H1), with the lattice snap off (`--ngspice-lattice-snap off`, the step clamp before H2): the SAADC stall repro, `e3/board-glued.cir` (E3's typ board as it was before H5, the MOT nets glued; ADR-014 Amendment 1) with `U10.P0.02` on the loading `saadc_se` view and `homing_step.elf`, 100 ms, ends in `NoProgress:ngspice at 77430000059213fs` (77.43 ms) in the cell (77.43 ms, 77.44 ms] within `STALL_MAX_S` (120 s) and with bb's peak RSS under `STALL_MAX_RSS_KB` (500 MB); the outputs written before the error equal a run that ends at the last completed grant (`nets.csv`, `nets.vcd` and the non-grant records byte for byte; the grant records add the failed grant's own; since H5 that grant is the quiet grant (67.94 ms, 77.94 ms], so the run is `--for 67940us`, read from the stalled run); `--ngspice-watchdog 20000,10000` trips identically twice; negative control: the committed board (`load=none`) runs the same 100 ms clean. Part 2 (H2), with the snap on (bb's default): the repro completes 300 ms at `--renode-quantum` 5, 10 and 20 us and 1 s at 10 us; the committed E3 board (`board-glued.cir`) completes 1 s; its negative control, with the snap off, stalls at 502.47 ms (`scripts/ngspice_stall.sh`; the untimed runs `STALL_JOBS` = 3 at a time; 1 min 46 s on an idle host) |
 | `make dms-home-rss` | Phase 2 H1 gate (ADR-015 G2, D2): E3 `typ` (2.7 s) at bb's defaults with bb's peak RSS (`bb run: peak RSS`, `VmHWM`) at most `DMS_HOME_RSS_MAX_KB` = 403 627 kB, the full-length measurement with the engine's `.save` (336 356 kB, against 1.5 GB without) plus 20 %, and its committed hashes (`scripts/dms_home.sh rss`, about 4 min alone); `make dms-home` checks the same on its `typ` run |
 | `make baseline` | H0: the runtime baseline. `make check` (`BASELINE_ARGS`) `BASELINE_N` = 3 times after one uncounted warm-up, on an idle ext4 worktree, under the measurement lock; wall times, load before each run and `make test`'s per-step times (`out/test-timing.tsv`, written by every `make test`) in `out/baseline` (`scripts/baseline.sh`). Its result is the table in "Gate budgets" |
-| `make nightly` | Phase 2 H6 (ADR-015 D11, Amendment 5): the nightly tier, by name, the same targets as `.github/workflows/nightly.yml` (one job each, daily on `main` and by hand): `nightly-fresh` (`make test POOL=0`, CI's former `fresh` job; its step times in `out/nightly-fresh-timing.tsv`), `make ec-long`, `make ngspice-stall`, the full `make dms-home` and the full `make dms-vsense`. Every step runs even after a failure; wall times in `out/nightly-timing.tsv` (`NIGHTLY_STEPS`, `NIGHTLY_TIMING`). About 27-30 min alone. A nightly failure blocks the next milestone merge |
+| `make nightly` | Phase 2 H6 (ADR-015 D11, Amendment 5): the nightly tier, by name, the same targets as `.github/workflows/nightly.yml` (one job each, daily on `main` and by hand): `nightly-fresh` (`make test POOL=0`, CI's former `fresh` job; its step times in `out/nightly-fresh-timing.tsv`), `make ec-long`, `make ngspice-stall`, the full `make dms-home`, the full `make dms-vsense` and, since O0b held step 1, `make held-equiv` (ADR-003 Amendment 13). Every step runs even after a failure; wall times in `out/nightly-timing.tsv` (`NIGHTLY_STEPS`, `NIGHTLY_TIMING`). About 27-30 min alone before O0b held step 1, which adds `make held-equiv`'s 6-10 min (6 min 7 s alone on a 4-CPU VM, ADR-003 Amendment 14). A nightly failure blocks the next milestone merge |
 | `make ci-jobs-local` / `make setup-cache-cost` / `make workflows-check` | Phase 2 H6 (ADR-015 D11, Amendment 5): CI runs only on a push, so the PR tier is measured here first. `ci-jobs-local` (measurement lock): every job of `ci.yml` (`CI_JOBS_WORKFLOW`) with its `run:` steps in one shell, timed, a release `bb` of this checkout first on `PATH` as `make setup` installs it (`scripts/ci_jobs_local.sh`; `CI_JOBS` names jobs, `CI_JOBS_SKIP` defaults to `fw-rebuild`, which needs the network; outputs in `out/ci-jobs-local`). `setup-cache-cost` (measurement lock): what the bb-setup action's cache of the installed toolchain saves, each part of `scripts/setup.sh` it restores (Rust, Renode, uv) installed both ways, `SETUP_CACHE_N` interleaved rounds, medians (`scripts/setup_cache_cost.sh`). `workflows-check` (a few seconds): the workflows and the bb-setup action parsed and checked structurally, every `make <target>` a Makefile target (`scripts/check_workflows.py`; actionlint is not installed). None is in `make test` |
 | `make bench-test` / `make bench-gate` | Phase 2 B1 (ADR-010 D1-D4, Amendment 1): `bb-bench/1` and the bench engine on `examples/bench` (a synthetic STM32F103 project with examples/feedback's firmware; a copy in `$(BB_SCRATCH)/bb-bench`, `scripts/bench_gate.sh`). `bench-test` (in `make test`): seven cases at bb's defaults through `scripts/check_bench.py` (the switch view's analytic RC settling and open-state divider, G8; the current profile; the analog playback equal to its CSV; the faults; the seeded bounce; the sets; the triggers' times; a digital playback into U1.PB0 with the edge times of an equivalent `[[pwl]]` gives the same edges to the fs and the same response, applied at `ceil_L`), the committed one-cell reference hashes (`tests/golden/bench`), G2 (a 601-point playback equals the same points as an inline `[[pwl]]`), eight refusals, and G1 (the Phase 1 benches as `bb-bench/0` and `/1` build byte-identical decks; `bb pkg migrate --bench`). `bench-gate`: that, plus every case at `--max-quantum` 10 µs, 1 ms and 10 ms and `--engine-order analog-first`, and determinism (about 6.5 min). `make bench-update` rewrites the goldens from one-cell references |
 | `make bench-perf` | Phase 2 B1 cost gate (measurement lock; idle host): `bench/playback-long.toml` (1 s, 100 001 points every 10 µs) against `bench/playback-base.toml` (AIN on a constant supply), interleaved, N = `BENCH_PERF_N` (5), medians: the playback adds at most 2.0 s of wall time |
-| `bb test <file> --out <dir>` / `make bb-test-gate` / `make bb-test-cost` | Phase 2 B3 (ADR-010 D8-D9, G4, G5, G9, Amendment 5; `spec/test.md`): a `bb-test/0` file of cases, each a `bb run` (a project's image by `bb run --image <instance>=<elf>`, a case's assertions from its bench, `assert_files` and inline `[[case.assert]]`), with `expect` (negative controls; G9: one needs a `count` or `event` assertion expected to pass), `golden` (`nets.csv`, `nets.vcd` and the records without grant and assert records), `reference = true` (the one-cell run: "equivalence", or "consistency" when the partitions coincide) and `same_as`; cases in parallel (`--jobs`) on the pool in `BB_RENODE_POOL` (`--pool auto` starts one, `env`, `off`); writes `test.json` (canonical, deterministic: `spec/schema/test-result.schema.json`) and `junit.xml` (`spec/schema/junit-subset.xsd`, wall times only here); exit 0 iff every outcome is as expected. `make dms-rail-test`, `dms-vsense-test` and `dms-home-test` run `examples/dial-me-spinner/tests/{e1,e2,e3}.toml` (E2's one-edit variants are the committed projects `e2/{none,c5,c5-none}`, written by `scripts/dms_e2_projects.py`) and then, on `bb test`'s outputs, what is not a kind (`scripts/dms_<x>.sh test`; the Phase 1 runs stay as `test-scripted`, used by the full gates). `bb-test-gate` (`scripts/bb_test_gate.sh`, about 15 min): bb test's semantics and negative controls on the Phase 0 boards (`tests/bb-test`), the G9 refusal, 10 runs of each dms-* file (E1-E3, and W1 and W2 since the technical exit) with `test.json` byte-identical (the tenth fresh), `scripts/check_bb_test.py` on every run, and `scripts/junit_reporter_check.sh` (dorny/test-reporter v3.2.0's java-junit parser and report, the commit CI pins, in a node container; podman, the network once) on every `junit.xml`. `bb-test-cost` (measurement lock, idle host): the three targets against their Phase 1 scripted runs, interleaved, medians (`scripts/bb_test_cost.sh`) |
+| `bb test <file> --out <dir>` / `make bb-test-gate` / `make bb-test-cost` | Phase 2 B3 (ADR-010 D8-D9, G4, G5, G9, Amendment 5; `spec/test.md`): a `bb-test/0` file of cases, each a `bb run` (a project's image by `bb run --image <instance>=<elf>`, a case's assertions from its bench, `assert_files` and inline `[[case.assert]]`), with `expect` (negative controls; G9: one needs a `count` or `event` assertion expected to pass), `golden` (`nets.csv`, `nets.vcd` and the records without grant and assert records), `reference = true` (the one-cell run: "equivalence", or "consistency" when the partitions coincide; a case may set `renode_drive`, which its reference takes too, ADR-003 Amendment 13) and `same_as`; cases in parallel (`--jobs`) on the pool in `BB_RENODE_POOL` (`--pool auto` starts one, `env`, `off`); writes `test.json` (canonical, deterministic: `spec/schema/test-result.schema.json`) and `junit.xml` (`spec/schema/junit-subset.xsd`, wall times only here); exit 0 iff every outcome is as expected. `make dms-rail-test`, `dms-vsense-test` and `dms-home-test` run `examples/dial-me-spinner/tests/{e1,e2,e3}.toml` (E2's one-edit variants are the committed projects `e2/{none,c5,c5-none}`, written by `scripts/dms_e2_projects.py`) and then, on `bb test`'s outputs, what is not a kind (`scripts/dms_<x>.sh test`; the Phase 1 runs stay as `test-scripted`, used by the full gates). `bb-test-gate` (`scripts/bb_test_gate.sh`, about 15 min): bb test's semantics and negative controls on the Phase 0 boards (`tests/bb-test`), the G9 refusal, 10 runs of each dms-* file (E1-E3, and W1 and W2 since the technical exit) with `test.json` byte-identical (the tenth fresh), `scripts/check_bb_test.py` on every run, and `scripts/junit_reporter_check.sh` (dorny/test-reporter v3.2.0's java-junit parser and report, the commit CI pins, in a node container; podman, the network once) on every `junit.xml`. `bb-test-cost` (measurement lock, idle host): the three targets against their Phase 1 scripted runs, interleaved, medians (`scripts/bb_test_cost.sh`) |
 | `make assert-test` / `make assert-gate` | Phase 2 B2 (ADR-010 D5-D7, G3, G4, G6, Amendment 3): `[[assert]]` (`spec/project.md` section 3.4), evaluated by the kernel over the engines' accepted solver points (`bbcore::assert`, `Engine::solver_points`) and the records, one `assert` record per assertion at its window's close; `bb run --assert <file>` (an assertion file, for projects and board files) and `bb assert <run>` (the record-only kinds again on a finished run). The ported checks are assertion files: `examples/dial-me-spinner/asserts/e1.toml`, `asserts/e2/<case>.toml` (`scripts/dms_asserts.py` writes them from `check_dms_vsense.py`'s results) and `e3/asserts/<corner>.toml`; `scripts/check_asserts.py` compares every record with the script it ports on the same run (verdicts equal; values exact where both read the same data, the stated bounds for an extremum and a crossing between the scripts' samples, Amendment 3 A3.6). `assert-test` (in `make test`; copies in `$(BB_SCRATCH)/bb-assert-*`, `scripts/assert_gate.sh`): E1's four cases with the assertions against `check_dms_rail.py` (the wrong order fails exactly LSW-3), the committed hashes hold with the assertions on (passive), `bb assert` gives the run's records again, the FW-6.4 negative controls (moved `pin_edge` records) fail exactly FW-6.4-on and -off, a bench's own `[[assert]]` equals an `--assert` file, five refusals (G6: an ideal-source net, a branch current; an analog check on a pin, an unknown kind, a stimulus key in an assertion file); `dms-vsense-test` replays E2's code assertions on its four runs. `assert-gate` (about 20 min): that, E1 at `--max-quantum` 10 µs and 1 ms and analog-first and 10-run determinism (the same verdicts), E2's eight cases with the assertions (and s50, sag as their every-lattice-point references: the same verdicts; `dms_asserts.py` rewrites `asserts/e2` byte for byte), E3's typ, worst and park and dms-home's negative controls (neg-fb200 fails exactly HOME_N-tS, neg-fb286 HOME_N-tS and HOME_N-latency, neg-fast none) |
 | `make vcd-check` / `make vcd-check-fixture` | Phase 2 E4 gate G1 (ADR-016 D1, Amendment 1; CI job `dms-rail`, 16 s with the demo): `tools/vcd-check` (wellen 0.25.7, Surfer's waveform library, outside the workspace) loads `make demo`'s two `nets.vcd` and the committed fixture `tests/fixtures/vcd/mixed.vcd`: timescale 1 fs, every `$var` present with its type (`real` as Real, `wire 1` as a 1-bit Wire), every change, the `$comment` name map, and every real net equal to the run's `nets.csv` at every row; then six negative controls on edited copies of the fixture each fail with their own message (`scripts/vcd_check.sh`). `vcd-check-fixture` skips the demo. The docs page is `site/guide/viewing.md` |
 | `make vscode-templates` / `make vscode-test` | Phase 2 E4 gate G2 (ADR-016 D2, Amendment 1). `vscode-templates` (in `make test`, 0.1 s): `docs/templates/vscode/{tasks,launch}.json` statically against D2 (attach, `servertype: external`, `overrideAttachCommands: []`, no `svdFile`, the port, the `endsPattern` against bb's listening line in `cli/src/main.rs`, a `beginsPattern` that does not swallow it). `vscode-test` (local only: downloads a pinned VS Code 1.145.3 and cortex-debug 1.12.1 with its four dependencies from Open VSX once into `~/.cache/bb/vscode-test`, sha256-checked; needs `xvfb` and unprivileged user namespaces; about 2 min): the templates copied verbatim into a copy of the dial-me-spinner project, run in a headless VS Code in a network namespace with only loopback; attach, reads and stop give all four `tests/golden/dms-rail/ok-cold` hashes, and the negative control (a breakpoint through cortex-debug) marks the run and changes its outputs (`scripts/vscode_test.sh`) |
@@ -170,7 +174,8 @@ Phase 2 plan section 7 rule 2 and ADR-015 D11. There are two tiers:
   - The slowest CI PR job: at most **15 minutes**.
 - The **nightly tier** (H6) takes, by name, the `fresh` job (`make test
   POOL=0`), `make ec-long`, `make dms-home`, the full `make dms-vsense`,
-  and any later gate over its budget. Since H6 it is `make nightly` and
+  `make held-equiv` (ADR-003 Amendment 13, since O0b held step 1), and any
+  later gate over its budget. Since H6 it is `make nightly` and
   `.github/workflows/nightly.yml` (with `make ngspice-stall`, nightly since
   H1); see "H6: the tiers, measured" below.
 
@@ -268,11 +273,15 @@ milestone may add to `make test` (wall time, on the baseline host). The
 | P5 | +40 s | +5.5 s pooled, +10 s `POOL=0` (`dms-w2-test` 2.0 s / 5.8 s; `nrf_bor_hold_and_release` +3.1-4.3 s on the `nrf52840` binary, 8.8 s alone; `make check` 502 s pooled and 604 s `POOL=0`, load 1.2-7); the `bor` vectors in `packages` about 0.3 s | `make dms-w2` 39 s pooled; `make pool-equiv` 11 min 13 s (41 configurations, W2's old rule with its brown-out and the rule among them) (ADR-009 Amendment 9) |
 | E1 | +20 s (local registry fixture) | 7.1 s pooled, 9.6 s `POOL=0` (`registry-test` in `make check` runs of 1096 s and 1161 s beside other tracks, load 4-36) | `make registry-gate` 34 s; `make test-offline` 978 s (ADR-011 Amendment 2) |
 | E4 | — (`vscode-templates`, under 1 s) | 0.1 s (`vscode-templates`) | `make vcd-check` 16 s with the demo (CI `dms-rail`); `make vscode-test` 116 s, local (ADR-016 Amendment 1) |
+| O0b 1, outside the plan (ADR-003 decision 12): the drive | +30 s (held engine and protocol tests in `cargo-test`) | +31 s in `cargo-test` on a 4-CPU VM, not the baseline host: `make cargo-test` on the base commit and on this step, N = 3 interleaved, medians, under the lock, 137.9 s against 168.7 s beside another track's runs (load 5-30); the new binaries' own medians 27.8 s (HG1's `held` 23.3 s and `held_drop` 4.4 s, `cli/tests/renode_drive.rs`'s refusals 0.1 s). `renode_drive.rs`'s tests that start Renode (8.4 s there) took the first A/B to +35.3 s and moved to `make held-equiv`; rule 0's scan in `plugin_scope` under 0.1 s; no `make test` step added; to be re-measured on the baseline host (ADR-003 Amendment 14) | `make held-equiv` 6 min 7 s (121 runs, 76 held, `HELD_EQUIV_JOBS` 5; 6 min 48 s at 4; 10 min 18 s after the review beside other work, load 6-17) in the nightly tier; `make cost-table-held` 27 min 50 s; `make held-perf` 3 min 55 s (the spike 2.51x, E1 ok-cold 2.20x, N = 5); all on the same 4-CPU VM; ADR-003 Amendment 13 |
+| O0b 3, outside the plan: the standing gate, then the default `auto` behind HG8 | +50 s (`held-equiv-test` 30 s, `ec-reconnect`'s held legs 20 s), against the switch's saving on `make test`'s one-cell references | (measured by held step 3, `make baseline`) | `make nightly` twice on each side of the switch (HG8) |
 
 This build adds at most 350 s to `make test` (plan section 8, without
 R3's 10 s; B4, R3, P6, E2, E3 and E5 are not in this build). Section 5
 item 5's target allows the baseline + 4 minutes (240 s), so the build
-needs at least 110 s of H6's named savings.
+needs at least 110 s of H6's named savings. The O0b rows are outside plan
+section 10's scope (ADR-003 decision 12); their `make test` addition is
+reported beside this build's 350 s, not inside it.
 
 **H6: the tiers, measured** (ADR-015 Amendment 5). The milestones'
 measured additions were far below their budgets, so the named savings
@@ -363,7 +372,10 @@ engines/cpu-renode/     Renode engine over the External Control API; platforms/:
                         manager.rs (the warm Renode pool, ADR-004); gdb.rs (the GDB proxy of
                         `bb run --gdb` in front of Renode's stub, ADR-008 D10, Amendment 7);
                         ec.rs (Phase 2 H3: the reverse External Control connection, bb's
-                        owner-checked listener and the reconnect, ADR-015 D5, Amendment 2)
+                        owner-checked listener and the reconnect, ADR-015 D5, Amendment 2);
+                        the held drive (ADR-003 Amendment 13: protocol.rs, the hold's
+                        registration, wait and answer; lib.rs, the chunks, the reset
+                        fence and the eligibility predicate)
 cli/                    `bb` binary (`bb run`, `bb pool`, `bb open`, `bb pkg`, `bb flash`, `bb probe`,
                         board-file parser, platforms.rs: the Renode platform identities of ADR-006 D8;
                         Phase 1 M4: project.rs (bb.toml, benches), names.rs, import.rs (resolution, D4),
@@ -533,7 +545,8 @@ scripts/                setup.sh, doctor.sh, check_spike.py, golden.py, determin
                         Phase 2 E4: vcd_check.sh, vscode_test.sh
                         (+ vscode_templates.py, vscode_test/: the extension test run inside VS Code);
                         E1: registry_test.sh (+ registry_https.py), registry_g7.sh, registry_repo.sh,
-                        offline.sh
+                        offline.sh; O0b (ADR-003 Amendment 13): held_equiv.sh (+ check_held_equiv.py;
+                        make held-equiv), held_perf.sh (make cost-table-held, held-perf)
 registry/template/      Phase 2 E1: the public registry repository's own files (README, owners.toml, the
                         pr and publish workflows, ci/bb.sh, ci/pr-check.sh, ci/publish.sh), copied
                         into ~/src/bb-registry by make registry-repo (spec/registry.md section 9)
@@ -563,8 +576,12 @@ tests/fixtures/vcd/     the viewer check's committed input (mixed.vcd, mixed.csv
 3. **No engine free-runs.** Engines advance only on kernel grants:
    `advance_to(g)` with `now < g <= t_safe`, stopping at exactly `g`. No engine
    runs in the background between calls, and no engine's time ever passes the
-   latest grant. `t_safe = Time::MAX` means "I report every change in my
-   trace", not "I am idle"; `--max-quantum` (default 10 ms) caps every grant.
+   latest grant. (Renode's held drive, for runs whose every grant is one
+   lattice cell, keeps one `RUN_FOR` open across a chunk of cells and holds
+   Renode at every lattice point, so Renode's time moves only inside an
+   advance while its connection stays open: ADR-003 Amendment 13.)
+   `t_safe = Time::MAX` means "I report every change in my trace", not "I am
+   idle"; `--max-quantum` (default 10 ms) caps every grant.
    Every boundary lies on the grant lattice (`--renode-quantum`, default
    10 µs). A feedback loop caps grants at one lattice cell unless a sleeping
    MCU promises quiet outputs (`quiet_until`, CPU lookahead); then its
@@ -596,11 +613,24 @@ feedback board).
   self-test falls back to no promise if they are missing, but a Renode
   upgrade still needs an ADR and must pass `make lookahead-inert`,
   `make lookahead-equiv`, `make adc-equiv` and the gate firmware in
-  `engines/cpu-renode/tests/lookahead.rs` again.
+  `engines/cpu-renode/tests/lookahead.rs` again. The held drive (ADR-003
+  Amendment 13, decision 13) relies on `TimeElapsedCallbackCommand`, on
+  nested requests (`CommunicationHandler.HandleRequestsUntilResponse`) and
+  on Renode releasing a hold on the first response it receives, so an
+  upgrade must also pass the held engine tests (`cargo-test`) and `make
+  held-equiv`, with its `renode.log` check.
 - A new speed-up or a new board gets an equivalence gate against its
   one-cell reference before it is on by default, and its cost-table row is
   measured with `make cost-table` (the ADR-003 measurement protocol), never
-  from one run.
+  from one run. A new board's one-cell reference joins `make held-equiv` in
+  the commit that commits its golden. A board whose firmware (application
+  or drivers) or platform uses a stock synced-state action at a lattice
+  point (a PPI task, among them Zephyr's UARTE ENDTX-to-STOPTX channel; the
+  nRF52840 UART's interrupt enable; an SPI transaction; the radio; the
+  stock STM32 ADC; a watchdog or system reset) needs a held-against-`run-for`
+  comparison of a run that exercises it before its references run held,
+  and passes `--renode-drive run-for` until then (ADR-003 Amendment 13,
+  rule 2).
 - **Measurements hold the host lock** (Phase 2 plan section 7 rule 3).
   Every perf, cost, startup and timing target is in the Makefile's
   `MEASURE_TARGETS`: it takes `~/.cache/bb/measure.lock` before anything
@@ -618,7 +648,9 @@ feedback board).
   platform or a new peripheral with process-wide state must pass
   `make pool-equiv` (added to its configuration list) before it runs on
   the pool. A pool process is never reused after a failed lease. Only
-  `BB_RENODE_POOL` names a pool; nothing discovers one.
+  `BB_RENODE_POOL` names a pool; nothing discovers one. A run in Renode's
+  held drive never leases: it starts Renode fresh, so its drive depends
+  only on its arguments (ADR-003 Amendment 13, open point 2).
 - **No orphans.** Every Renode is spawned through
   `bb_cpu_renode::renode_command` (kill on the death of the spawning
   thread). Spawn it from a thread that lives as long as the process is
@@ -704,7 +736,8 @@ feedback board).
 - **Trusting Renode's WFI-entry hook time.** Renode 1.17.0 calls the hook
   (`AddHookAtWfiStateChange`, entered) only when the CPU thread next runs,
   at the next slice's start, with every clock already there, and a WFI in
-  a RUN_FOR's last slice is hooked in the next RUN_FOR. `bb_nrf52_state.cs`
+  a RUN_FOR's last slice is hooked in the next RUN_FOR (in the held drive,
+  in the next cell's first slice). `bb_nrf52_state.cs`
   times the entry by the instructions executed since the last wake and
   records it at the engine's SYNC read after every advance (ADR-009
   Amendment 6). The wake hook's time is exact.
@@ -725,14 +758,23 @@ feedback board).
   `RUN_FOR` before its end, and Ctrl-C becomes a single-step-mode switch
   between `RUN_FOR`s (ADR-008 Amendment 7). A breakpoint stop or a step
   changes results; such a run carries a `warn` debug mark and is never a
-  reference.
-- **Letting Renode's virtual time run ahead of the grant.** Drive Renode only
-  with `RunFor` calls that end on the grant lattice at or before `g`. Never use
-  `start`/free-running emulation and then try to catch up.
+  reference. `--gdb` keeps the `run-for` drive: the proxy's rules need a
+  pause between cells, which a held chunk does not have (ADR-003
+  Amendment 13).
+- **Letting Renode's virtual time run ahead of the grant.** Renode's time
+  stops at exactly `g`. Drive it with `RunFor` calls that end on the grant
+  lattice at or before `g`, or, in a run whose every grant is one lattice
+  cell, with the held drive (ADR-003 Amendment 13): one `RunFor` covers a
+  chunk of cells and ends at most at `t_end`, and the time-elapsed callback
+  holds Renode at every lattice point. The callback must be registered once
+  on every connection before that connection's first `RunFor`; a reconnect
+  drops it, and a `RunFor` without it runs through every lattice point.
+  Never use `start`/free-running emulation and then try to catch up.
 - **A `RUN_FOR` that ends off the lattice** (ADR-003 D2). Renode's results
   depend on its sync-point sequence; every boundary must be a multiple of the
   Renode quantum (`--renode-quantum`), which is run configuration, not a
-  tuning knob to couple to `--max-quantum`.
+  tuning knob to couple to `--max-quantum`. A held chunk's `RUN_FOR` ends on
+  the lattice too, and its holds are lattice points.
 - **Applying an MCU input before `ceil_L(edge_time)`.** Renode sees an input
   only at a sync point; earlier is acausal, later than that is a skew. The
   same holds for an ADC push: ngspice sends it at a lattice point `t` (where
@@ -757,7 +799,9 @@ feedback board).
 - **Calling a run equivalent from `events.jsonl` alone, or from
   `nets.csv` alone.** Compare `nets.csv`, `nets.vcd` and the non-grant
   records (`grep -v '"type":"grant"'`); grant records differ by design
-  between partitions and lookahead settings.
+  between partitions and lookahead settings. Two Renode drives of one
+  partition (held against `run-for`) give the same grant records too, so
+  compare the whole `events.jsonl` there.
 - **An assertion that is not passive** (ADR-010 D6, Amendment 3): one that
   adds an element, an input or a grant boundary, or that reads anything but
   the records and the engines' accepted solver points. A run's outputs
@@ -775,7 +819,12 @@ feedback board).
   (`protocol::EC_MESSAGE_LIMIT`). A new client of the API (a test, a
   script) that sends many requests must reconnect too. A reconnect must not
   register the GPIO events again: the hooks of the first connection stay
-  on the pins and would report every edge twice (ADR-004 Amendment 8).
+  on the pins and would report every edge twice (ADR-004 Amendment 8). The
+  held drive (ADR-003 Amendment 13) sends one hold answer per cell where
+  `run-for` sends a `RUN_FOR`, so the rate is unchanged; it reconnects only
+  at chunk starts (overshooting the threshold by at most K cells' messages,
+  K at most 10 000) and registers the time-elapsed callback again, exactly
+  once, on the new connection.
 - **Letting Renode listen for External Control in a `bb` run, or
   admitting a connection without the owner check.** Renode 1.17.0's server
   binds `IPAddress.Any` with no accept hook, so any local process could
@@ -798,6 +847,48 @@ feedback board).
   Amendments 2 and 9 (a leaked listener, `SIGABRT` before the JIT profile
   is written). The engine, the pool and a gathering teardown wait until
   the client's threads are gone (`ec::wait_ec_closed`); keep it that way.
+  With a held chunk in flight (ADR-003 Amendment 13), never close the
+  connection, reconnect or take the JIT-gather path. The disposal cancels
+  the open hold without arming the next, so Renode first runs on past the
+  latest grant, and `DisposeHandlers` then deadlocks: it joins Renode's
+  default thread under the lock that the in-flight `RUN_FOR` needs for its
+  answer (Renode's `ExternalControlSocket.cs`, `DisposeHandlers` and
+  `SendMessage`; `TimeElapsedCallbackCommand.cs`, `OnSyncedState`). The
+  engine kills Renode instead and keeps its work directory.
+- **Answering a hold wrongly.** In the held drive (ADR-003 Amendment 13)
+  Renode releases a hold on the first response it receives, whatever its
+  type or id, and only logs a response that does not match. A single
+  answer with the wrong type or id therefore changes no output and shows
+  only in `renode.log`. A second or early answer waits in Renode's queue
+  and releases the next hold at once, so Renode runs a cell while bb
+  believes it holds; the run then fails or desynchronises. A second
+  registration on one connection gives two holds per sync point, and a
+  response id with bit 15 set hangs Renode until bb's I/O timeout. Answer
+  each hold once, with `Success` under its id; register once per
+  connection; and check every held run's `renode.log` (`make held-equiv`;
+  the held engine tests' `Fault::BadHoldAck` runs, and the lines they
+  leave, are its negative controls).
+- **A Renode model that defers, resets or pauses, or a board run held
+  whose stock synced-state actions were never compared.** Breadboard's own
+  models act only through clock limits (`make plugin-scope` checks the
+  sources); the brown-out's `Machine.Reset` is the one exception. A model
+  reached by a nested request must not call
+  `ExecuteInNearestSyncedState(..., executeImmediately: true)`,
+  `IMachine.ObtainPausedState`, `Machine.Pause` or `Machine.Reset`: in the
+  held drive bb's boundary requests run on Renode's sync-phase thread with
+  the machine started, so the first runs inline, where paused it is
+  queued, and the others really pause and restart the machine. The
+  brown-out (`#bor`) is therefore `run-for`-only, by the drive's
+  eligibility rule. bb's boundary work at a lattice point also runs before
+  the synced-state actions that the firmware or a peripheral queued during
+  the cell and before the timed ones, where `run-for` runs it after them
+  (the nRF52840 UART's interrupt enable; PPI tasks, among them Zephyr's
+  UARTE ENDTX-to-STOPTX channel; SPI; the radio; the stock STM32 ADC;
+  `SYSRESETREQ`; a watchdog reset). A firmware reset and an input at one
+  lattice point diverge, so the held engine fails a run with a reset that
+  bb did not make. A board that uses such an action needs a
+  held-against-`run-for` comparison of a run that exercises it before its
+  references run held (ADR-003 Amendment 13, "The order at a boundary").
 - **Parsing KiCad files with regex.** Use a real S-expression parser.
 - **Feeding recorded data through a `[[pwl]]`.** An inline PWL card is
   O(n²) in ngspice (100 000 points took 103 s); `bb run` warns above 1 000

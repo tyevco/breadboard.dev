@@ -19,6 +19,11 @@ own time and the code-change watch are ADR-003 D6 (plan step 9, Amendment
 early-stop watch are ADR-005 D3 (plan step 3); promise-independent inputs
 (`input_ends_promise`), quiet grants with several producers or none, the
 choice of `Q` and sequence example 4 are ADR-014 D1-D3 (Phase 2 H5).
+Renode's held drive for runs whose every grant is one lattice cell (one
+`RunFor` per chunk of cells, Renode held at every lattice point by
+External Control's time-elapsed callback), its `end_of_run`, the refused
+resume and the order of Renode's own actions at a boundary are ADR-003
+Amendment 13.
 Implementation: `bbcore::Scheduler`. Changing this file requires an ADR (see
 `AGENTS.md`).
 
@@ -166,6 +171,7 @@ touch an engine adapter.
                v                                                +-------+
             +------+
             | Done |  end_of_run() per engine; run(t_end') with t_end' > now resumes at Query
+                      (not with Renode's held drive, ADR-003 Amendment 13)
             +------+
 ```
 
@@ -181,8 +187,8 @@ touch an engine adapter.
 | Exchange | see "Exchange" below | Query | `now < t_end` |
 | Exchange | | Done | `now == t_end` |
 | Exchange | | Error | causality violation, engine error or I/O error |
-| Done | `end_of_run()` for every engine, in registration order (ADR-003 Amendment 1) | Error | any `end_of_run` error |
-| Done | | Query | `run(t_end')` with `t_end' > now` |
+| Done | `end_of_run()` for every engine, in registration order (ADR-003 Amendment 1); Renode's held drive first checks that the run ended at the `t_end` it was started with, then answers its last hold and waits for its open `RunFor`, which ends at `t_end` (ADR-003 Amendment 13) | Error | any `end_of_run` error |
+| Done | | Query | `run(t_end')` with `t_end' > now`; an engine in Renode's held drive fails the first advance past the `t_end` it was started with, after that grant's `grant` record (ADR-003 Amendment 13) |
 | Error | the records of every completed grant are flushed to the sink's writer | none | every later call returns `Halted` |
 
 ## Invariants (MUST)
@@ -195,7 +201,15 @@ touch an engine adapter.
    not a free-run. `advance_until(t, watch)` returns `r` with
    `now < r <= t`, `r` on the lattice or equal to `t`, and the engine stops
    at exactly `r`; every later engine of the grant is then advanced to `r`.
-   Advancing a producer before a quiet consumer is not a free-run.
+   Advancing a producer before a quiet consumer is not a free-run. Nor is
+   Renode's held drive (ADR-003 Amendment 13), which only a run whose every
+   grant is one lattice cell uses: one `RunFor` covers a chunk of cells and
+   ends on a lattice point at most `t_end`, External Control's time-elapsed
+   callback holds Renode at every lattice point inside it, and
+   `advance_to(t)` answers the open hold at `now`, if any, and returns once
+   Renode is held at exactly `t`. While its connection stays open, a held
+   Renode executes no instruction between calls, and the engine never
+   closes or replaces that connection while a chunk is in flight.
 2. **Grant = min:** `g` is exactly the minimum in the Grant row, rounded
    down to the lattice after the min. The `loop_quantum` term is present only
    while the binding graph is cyclic and the grant is not a quiet grant. When
@@ -373,10 +387,11 @@ the `loop_quantum` term:
 `next_sample` in the Grant row comes only from probes that ask for aligned
 boundaries (`CsvWriter::new`, `event_sampling`). Every extra boundary changes
 the grant partition, and Renode's results depend on the partition (when a
-timer ISR runs relative to a `RUN_FOR` end). Outputs that must not perturb the
-simulation therefore use sampled probes (`CsvWriter::sampled` and
-`VcdWriter::sampled`, used by `bb run`): they never constrain grants and read
-each sample instant `s` in `[p, g]` through the sampler:
+timer ISR runs relative to the point where Renode stops). Outputs that must
+not perturb the simulation therefore use sampled probes
+(`CsvWriter::sampled` and `VcdWriter::sampled`, used by `bb run`): they never
+constrain grants and read each sample instant `s` in `[p, g]` through the
+sampler:
 
 1. the driving engine's `sample_output(pin, s)` if it returns a value
    (ngspice: linear interpolation between the solver points of the window);
@@ -390,11 +405,29 @@ the trace, at its `edge_time`. The sampler is a pure function of engine
 state and net values, so sampled outputs are deterministic, and since the
 sample instants and the traces do not depend on the partition, neither do
 `nets.csv` and `nets.vcd`. With every `RUN_FOR` ending on the lattice (D2),
-Renode's edge times do not depend on the partition, only on `L`.
+and every hold of Renode's held drive on a lattice point (ADR-003
+Amendment 13), Renode's edge times depend on neither the partition nor the
+drive, only on `L`.
 
 Inputs applied at the boundary `g` govern the consumer for `(g, next g]`.
 Changes delivered before an advance already took effect at their
 `edge_time` (a lattice-bound consumer: `ceil_L(edge_time)`).
+
+Renode's own synced-state actions due at `g` that the firmware or a
+peripheral queued during the cell, that a stock action queued in the
+previous sync phase, or that are timed run before the exchange at `g` in
+the `run-for` drive and after it in Renode's held drive (ADR-003
+Amendment 13). Those queued by the previous exchange's own requests run
+before it in both. A board whose firmware or platform can queue such an
+action at a lattice point runs held only after a held-against-`run-for`
+byte comparison of a run that exercises it (ADR-003 Amendment 13, rule 2).
+A machine reset that `bb` did not make (a firmware reset or a watchdog)
+and an input at the same lattice point diverge between the drives, so
+Renode's held drive fails a run in which something other than `bb` resets
+the machine, at the next chunk start or at `end_of_run` (ADR-003
+Amendment 13, rule 3). That is the one way a held run, `auto`'s included,
+fails where the `run-for` drive completes; such a run needs
+`--renode-drive run-for`.
 
 ## Sequence example 1: MCU toggles PA5, LED net follows
 
@@ -439,6 +472,12 @@ The CPU→analog edge skew is zero, because ngspice starts the ramp at the
 edge's Renode timestamp. Registering ngspice first changes nothing: the plan
 order still advances renode first.
 
+The diagram shows the `run-for` drive. In the held drive (ADR-003
+Amendment 13), one `RunFor` covers a chunk of cells, `advance_to(10us)`
+answers the hold at 0 and returns when Renode is held at 10 µs, and the
+exchange's reads and inputs run while Renode is held there. Every output,
+`grant` records included, is the same.
+
 ## Sequence example 2: lattice-aligned 10 ms grants
 
 The same board with `bb`'s defaults: `L` = 10 µs, `max_quantum` = 10 ms,
@@ -474,10 +513,10 @@ U1 PA5 drives an RC; the RC node drives U1.PB0 back (`digital_in`, ADR-003
 U1, so the plan order is [U1, ngspice] (lattice-bound first) and, with
 lookahead off, every grant is capped at `loop_quantum` = `L` = 10 µs,
 whatever `max_quantum` is. This is `examples/feedback` (`make feedback-ref`,
-the one-cell reference); the times below are its measured
-`pin_edge` records. ngspice thresholds SENSE with the `digital_in` hysteresis
-at every accepted solver point and reports each level change in its trace,
-at the crossing interpolated between the two straddling points
+the one-cell reference, in either Renode drive); the times below are its
+measured `pin_edge` records. ngspice thresholds SENSE with the `digital_in`
+hysteresis at every accepted solver point and reports each level change in
+its trace, at the crossing interpolated between the two straddling points
 (`spec/pin-model.md`).
 
 ```
@@ -495,6 +534,11 @@ Grant (50.96, 50.97]
 
 The MCU sees the crossing at `ceil_L(t_x)`: never early, and at most one cell
 late, exactly as in any one-cell run.
+
+The block shows the `run-for` drive. In the held drive (ADR-003 Amendment
+13) U1's `advance_to` answers the hold instead of sending `RunFor(10us)`,
+and `SET_STATE PB0=1` runs while Renode is held at 50.96 ms; every output
+is the same.
 
 With lookahead on (the default, `make feedback`), U1 is the one lookahead
 candidate (ngspice's producer U1 cannot stop early, so ngspice is not
@@ -583,9 +627,24 @@ awake.
 ## What engines MUST NOT do
 
 - Advance past `g`, or advance on their own between calls (no free-run). For
-  Renode this means only `RunFor` calls that each end on a lattice point at
-  or before `g`, never `start`, and always with
-  `emulation SetGlobalAdvanceImmediately true` (ADR-003 D1.1, D2).
+  Renode this means: it advances only through `RunFor`; never `start`;
+  always `emulation SetGlobalAdvanceImmediately true` (ADR-003 D1.1); every
+  `RunFor` ends on a lattice point (D2); and Renode's virtual time is
+  exactly `now` between calls. In the `run-for` drive each `RunFor` ends at
+  or before `g`. In the held drive (ADR-003 Amendment 13), used only by a
+  run whose every grant is one lattice cell, one `RunFor` covers a chunk of
+  cells and ends on a lattice point at most `t_end`; External Control's
+  time-elapsed callback, registered once on each connection before that
+  connection's first `RunFor`, holds Renode at every lattice point inside
+  it; and `advance_to(g)` answers the open hold at `now`, if any (at a
+  chunk's end it then waits for that `RunFor`'s answer and starts the next
+  chunk), and returns once Renode is held at `g`. A `RunFor` sent without
+  the registration would run through every lattice point, so a reconnect
+  registers it again before the next chunk. An engine in the held drive
+  never closes or replaces its connection while a chunk's `RunFor` is in
+  flight: closing it releases the open hold without arming the next, and
+  Renode runs on past `g` until it blocks on the socket's lock. On an
+  error with a chunk in flight, the engine kills Renode instead.
 - Return `t_safe <= now`.
 - Apply an input before its `edge_time` (a lattice-bound engine: before
   `ceil_L(edge_time)`; an ADC push: before its `t`), apply a pre-advance
@@ -609,6 +668,11 @@ awake.
   never compared against a reference (ADR-015 D10).
 - Change anything that affects results in `end_of_run`: it is for pure
   self-checks (e.g. the Renode cross-check), and a later `run` may resume.
+  Renode's held drive also answers its last hold there, after checking
+  that the run ended at the `t_end` it was started with, and waits for its
+  open `RunFor` to end at `t_end`, which leaves Renode as the `run-for`
+  drive leaves it (ADR-003 Amendment 13). Its run's end is fixed when the
+  engine starts, so it fails the first advance of a resumed run.
 - Change state in `quiet_until` (it may be skipped by the back-off), promise
   quiet outputs it cannot guarantee, or stop `advance_until` anywhere but the
   first lattice point at or after the first watched change (or `t`).
