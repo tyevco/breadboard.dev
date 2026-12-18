@@ -24,6 +24,11 @@
       <h2>Boards and sheets</h2>
       <div id="tabs" class="tabs"></div>
     </section>
+    <section id="pcb-box" hidden>
+      <h2>Layout: selected net</h2>
+      <p class="hint">Hover over a pad, a track, a via, a zone or another copper shape; a click keeps the selection, a click on the board clears it.</p>
+      <ul id="pcb-info" class="list"></ul>
+    </section>
     <section>
       <h2>Pending CPU pin changes</h2>
       <p class="hint">After the circuit's last exchange, not yet seen by the circuit. GPIO writes only; pins driven by PWM excluded.</p>
@@ -49,6 +54,18 @@
       <button id="fit" type="button" title="Fit the sheet to the window">Fit</button>
       <button id="zoom-in" type="button" title="Zoom in">+</button>
       <button id="zoom-out" type="button" title="Zoom out">&#8722;</button>
+      <span id="pcb-tools" class="pcb-tools" hidden>
+        <span class="seg" role="group" aria-label="Side">
+          <button id="side-top" class="seg-b" type="button" aria-pressed="true" title="The board seen from the front">Front</button>
+          <button id="side-bottom" class="seg-b" type="button" aria-pressed="false" title="The board seen from the back (mirrored)">Back</button>
+        </span>
+        <span class="seg" role="group" aria-label="Colour by">
+          <button id="mode-status" class="seg-b" type="button" aria-pressed="true" title="Colour by the run's expectations">Status</button>
+          <button id="mode-voltage" class="seg-b" type="button" aria-pressed="false" title="Colour by voltage">Voltage</button>
+        </span>
+        <label class="chk" title="Show the values at every zoom (they show by themselves when the view is at most 20 mm across)"><input id="values" type="checkbox"> values</label>
+        <span id="layers" class="layers" aria-label="Layers"></span>
+      </span>
       <span id="sheet-title" class="sheet-title"></span>
       <span id="sheet-note" class="sheet-note" hidden></span>
     </div>
@@ -56,11 +73,25 @@
     <div id="legend" class="legend">
       <span class="item"><span class="sw st-in">&#10003;</span> in the expected range</span>
       <span class="item"><span class="sw st-out">&#10007;</span> outside it</span>
-      <span class="item"><span class="sw st-none">&#8226;</span> no expectation applies</span>
+      <span class="item sheet-only"><span class="sw st-none">&#8226;</span> no expectation applies</span>
+      <span class="item pcb-only"><span class="sw cu-f"></span> front copper: no expectation applies</span>
+      <span class="item pcb-only"><span class="sw cu-b"></span> back copper: no expectation applies</span>
+      <span class="item pcb-only"><span class="sw cu-i"></span> inner copper: no expectation applies</span>
       <span class="item"><span class="mk">!</span> failed earlier</span>
       <span class="item"><span class="mk">~</span> settling</span>
       <span class="item"><span class="mk">H&gt;L</span> pending CPU change</span>
       <span class="item"><span class="mk">Hi-Z</span> output disabled</span>
+      <span class="item">Values: the circuit at its last exchange</span>
+    </div>
+    <div id="legend-v" class="legend" hidden>
+      <span class="item">Voltage, from 0 V to the scale's top (the board's highest value now, rounded up to 0.5 V; a negative value shows as 0 V):</span>
+      <span class="ramp" aria-label="Voltage scale">
+        <span class="sw v vb-0"></span><span class="sw v vb-1"></span><span class="sw v vb-2"></span><span class="sw v vb-3"></span><span class="sw v vb-4"></span><span class="sw v vb-5"></span><span class="sw v vb-6"></span><span class="sw v vb-7"></span><span class="sw v vb-8"></span><span class="sw v vb-9"></span><span class="sw v vb-10"></span><span class="sw v vb-11"></span><span class="sw v vb-12"></span>
+        <span id="tick-0" class="tick t-lo">0 V</span><span id="tick-mid" class="tick t-mid"></span><span id="tick-top" class="tick t-hi"></span>
+      </span>
+      <span class="item"><span class="sw v vd-0"></span> digital 0</span>
+      <span class="item"><span class="sw v vd-1"></span> digital 1</span>
+      <span class="item"><span class="sw v vn"></span> no value</span>
       <span class="item">Values: the circuit at its last exchange</span>
     </div>
   </div>

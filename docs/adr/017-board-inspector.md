@@ -2838,8 +2838,8 @@ The approver asked for the layout view that D13 listed as not built
 (2026-12-18: a PCB view in the inspector, its pads coloured by voltage
 from each pad's own net). This amendment designs it. The inspector's
 outputs, records, `spec/` files, options and `make test` steps do not
-change. One point needs the approver's word before it is pushed: the
-vendoring of the two layouts (V below).
+change. The vendoring of the two layouts needed the approver's word
+before it was pushed; it is recorded under V below.
 
 **What it is.** The layout of each board, drawn from its `.kicad_pcb`
 as two static SVGs, the board seen from the front (`top`) and from the
@@ -2861,8 +2861,9 @@ checks them: 22 files, each equal to its `commit:path` in the
 dial-me-spinner repository. Phase 1 approver decision A (plan Q2) named
 the `.net`, `.kicad_sch` and `.kicad_pro` files only. **Question V:**
 may the two `.kicad_pcb` files be vendored under decision A's terms
-(distributed with breadboard.dev under Apache-2.0)? Until the approver
-answers, the commits stay local.
+(distributed with breadboard.dev under Apache-2.0)? **Approver's
+answer (2026-12-18): yes.** The layouts are vendored under decision A's
+terms, and they are pushed with the PCB view once its gates are green.
 
 **Where the layout comes from.** As D9 finds the schematic: the
 `x.kicad_pcb` next to the board's source, `kicad = "x.kicad_pro"` or
@@ -2888,23 +2889,38 @@ sheets reads the file:
   the footprints (side, position, angle, the `Reference` property, the
   pads and the Fab-layer graphics); the pads (number, type, shape, `at`,
   size, layers including `*.Cu` and `F&B.Cu`, `roundrect_rratio`,
-  drill, net); the tracks (`segment`, and `arc` by its three points);
-  the vias; the copper zones' `filled_polygon`s (keepouts are skipped);
-  and the board outline (`Edge.Cuts` lines, arcs, circles, rectangles
-  and polygons, on the board and in footprints).
-- **What is not drawn.** Silkscreen, board text, dimensions, images,
-  custom pad primitives (their anchor shape is drawn), trapezoid deltas
-  and chamfers (drawn as rectangles). Each kind is listed once, with
-  its count, among the layout's warnings.
+  drill and its `offset`, net); the tracks (`segment`, and `arc` by its
+  three points); the vias; the copper zones' `filled_polygon`s, arcs in
+  their points included (keepouts are skipped); the graphics on a copper
+  layer of the stack (board `gr_*` and footprint `fp_*`), which are
+  copper with their nets (class `cug`); and the board outline
+  (`Edge.Cuts` lines, arcs, circles, rectangles and polygons, on the
+  board and in footprints). A drill with no size (KiCad writes
+  `(drill (offset x y))` for an SMD pad whose copper is offset) is read,
+  and only `thru_hole` and `np_thru_hole` pads keep a hole, as in KiCad.
+  A group or a generated item (a tuning pattern) only lists its
+  members, which are read as items of their own.
+- **What is not drawn.** Silkscreen, board and footprint texts,
+  dimensions, images, curves, custom pad primitives (their anchor shape
+  is drawn), trapezoid deltas and chamfers (drawn as rectangles), the
+  per-layer shapes of pad stacks (a pad or via with a pad stack is drawn
+  with its front shape), and zones on no copper layer. Each kind is
+  listed once, with its count, among the layout's warnings.
 - **Lengths and angles.** Lengths become integer nanometres. A length
   with more than six decimals is a problem. Angles become integer
-  thousandths of a degree.
+  thousandths of a degree, rounded half away from zero from the exact
+  decimal in integers: KiCad writes a drifted or computed angle with up
+  to ten significant digits (the base layout has `39.99999553` on a
+  text), so an angle may have up to 20 decimals.
 
 **Geometry without trigonometry.** In the file, a pad's position is in
 its footprint's frame and its angle is in the board's frame. A
 back-side footprint is stored already flipped, so no mirror is applied
 to it. Both facts were measured before this amendment, and the copper
-self-check below gates them. The SVG keeps the file's numbers and lets
+self-check below gates them. A pad's `(drill ... (offset x y))` is
+its copper shape's offset in the pad's frame (KiCad's
+`PAD::ShapePos`): the copper and the value slot are drawn there, and the
+hole at the pad's position. The SVG keeps the file's numbers and lets
 the browser rotate:
 
 - a footprint is `<g transform="translate(x y) rotate(-a)">`;
@@ -2916,7 +2932,8 @@ SVG turns clockwise where KiCad turns counter-clockwise, hence the
 minus. Every number in the output comes from integer arithmetic:
 
 - the roundrect radius is `rratio x min(w, h)` in integers, rounded half
-  away from zero to 1 nm;
+  away from zero to 1 nm (`rratio` is read exactly to 15 decimals: the
+  base layout writes `0.1923076923`);
 - an arc's radius and flags come from its three points through IEEE 754
   `+ - x / sqrt` (which round the same everywhere), rounded to 1 nm.
 
@@ -2938,8 +2955,8 @@ written as exact decimal millimetres.
   and draws from F.Cu to B.Cu, then B.Fab. Its value slots and
   references carry `scale(-1 1)`, so their text reads left to right.
 - **Groups.** Each layer is a `<g class="layer" data-layer="F.Cu">`.
-  The classes are `outline`, `zone`, `trk`, `via`, `pad`, `hole`, `fab`
-  and `ref`, styled by the page (no `style` attribute or element, as in
+  The classes are `outline`, `zone`, `cug`, `trk`, `via`, `pad`,
+  `hole`, `fab` and `ref`, styled by the page (no `style` attribute or element, as in
   D9).
 - **Copper nets.** Every copper item carries `data-net`: the board net
   of its PCB net, which is the name the importer gives it (ADR-007 D7:
@@ -2947,17 +2964,28 @@ written as exact decimal millimetres.
   when the item has no net or its net is not a board net.
 - **Pads.** A pad is `<g class="pad" id="..." data-pin="..."
   data-net="..." data-ref="..." data-pad="...">` with its shape, its
-  hole and an empty value slot `<text class="pv">`. Its id is
+  hole and an empty value slot `<text class="pv">`. Only pads on a
+  copper layer are drawn: a paste-only aperture (no copper, no number,
+  no net) is counted but not drawn, main's 4 (U40's and U41's, on
+  B.Paste) and base's 8 (on F.Paste), so each main view has 695 pads
+  and each base view 94. Its id is
   `d-<board>-<ref>-<pad>`, each part escaped as in `pin_id` (D9). When a
   (reference, pad number) pair occurs more than once on the board,
   every occurrence gets `-<k>`, its 0-based place in file order (a
   switch with two pads `1`). `data-pin` is the pin's D9 id when
   `board.bbm`'s part has that pin, otherwise empty (mounting holes,
   fiducials).
-- **References.** Each footprint's reference is a `<text class="ref">`
-  at its origin, upright.
-- **Bytes.** Items are written in file order within each layer group,
-  attributes in a fixed order, with no date, path or tool string. The
+- **References.** Each footprint on the side seen is labelled by a
+  `<text class="ref">` at its origin, upright and reading left to right.
+- **The file.** The root's `data-file` is the layout's file name only,
+  so one layout gives the same bytes however the project names its
+  directory.
+- **Bytes.** Within each copper layer group come its zone fills, then
+  its copper graphics, its tracks, its vias and its pads, each kind in
+  file order (so the pads are drawn over the pours); the Fab group holds
+  each footprint's graphics (footprints in file order), then the board's
+  own; the outline and reference groups hold theirs in file order.
+  Attributes are in a fixed order, with no date, path or tool string. The
   same file and parts give the same bytes on every host.
 
 **The cross-check** (`cross_check_pcb`, against the same `Parts` as
@@ -2987,9 +3015,15 @@ or else:
 
 `{"file", "drawn", "problems", "warnings", "views": [{"side": "top",
 "svg"}, {"side": "bottom", "svg"}], "w_nm", "h_nm", "footprints",
-"pads", "extra_footprints"}`
+"pads", "extra_footprints", "layers"}`
 
-`svg` is `null` when the layout is not drawn. board.json stays
+`svg` is `null` when the layout is not drawn. `layers` is the board's
+copper layers in stack order (F.Cu first), from which the page builds
+its layer switches. `file` is the layout as the project names it,
+never an absolute path: a source given as an absolute path, or one
+that leaves the project directory, is named by its path inside the
+project, or else by its file name. The schematic's label follows the
+same rule (it had the same hole). board.json stays
 canonical JSON and static.
 
 **The page.**
@@ -2998,8 +3032,9 @@ canonical JSON and static.
   a front/back switch.
 - **Status mode** (the default). A net's copper and a pin's pad take
   the D12 status colours (the same `merge` of the net's and the pin's
-  states). Copper with no status is a neutral copper tone, never green
-  or red.
+  states). Copper with no status, or with D12's grey (no expectation
+  applies), is a neutral copper tone of its layer (front, back or
+  inner), never green or red.
 - **Voltage mode.** One blue ramp from light (0 V) to dark (the scale's
   top), in 13 bins. The top is the highest analog value on the board at
   this snapshot, rounded up to 0.5 V, and the legend shows it. Ground
@@ -3010,15 +3045,22 @@ canonical JSON and static.
   `data-marks` and `data-why` equal the pin's label on its sheet. Other
   copper takes its net's value.
 - **Value text** shows when the view is at most 20 mm across, or with a
-  "values" switch.
+  "values" switch, on the nearest copper layer shown (F.Cu from the
+  front, B.Cu from the back, unless switched off), so that a value of
+  the far side never stands over a near pad. A value is drawn at its
+  slot's size, made smaller where the text with its glyph would be
+  wider than its pad along its line, so that the values of neighbouring
+  pads never run together; while the values show, the Fab lines and the
+  references fade.
 - **Highlighting.** Hovering or clicking a pad or a track highlights its
   net's copper and shows D12's tooltip lines in the side panel. The net
   list gains a "layout" link.
 - **Switches** for the board's copper layers (from its layer table),
   Fab and the references. The inner layers start hidden.
-- **The legend.** In status mode, the status colours with their glyphs.
-  In voltage mode, the ramp with ticks in volts, the hatch and grey,
-  each named.
+- **The legend.** In status mode, the status colours with their
+  glyphs, and the three copper tones in place of the sheets' grey. In
+  voltage mode, the ramp with ticks in volts, the hatch and grey, each
+  named.
 - **Nothing new is needed.** No new resource kind beyond the two SVGs,
   no dependency, and the CSP is unchanged (the hatch pattern is created
   through the DOM).
@@ -3061,9 +3103,14 @@ hashes. The SVG bytes are a pure function of the file and the parts.
   - every pad with a `data-pin` shows the same text, level and status as
     that pin's label on its sheet;
   - +3V3's pads and tracks are red at stop 1 (`e1-red.toml`);
-  - VLED's copper is in the ramp's lightest bin at stop 1 and at its
-    rail value at stop 2;
-  - the legend is drawn; values show when zoomed in;
+  - VLED's copper is in the ramp's bin for the snapshot's own value:
+    above the lightest bin at stop 1 (`regulator_disable`, 35.22 ms,
+    VLED about 2.97 V) and in the lightest bin at stop 2
+    (`regulator_enable`, VLED about 0.11 V);
+  - the legend is drawn (in status mode the three copper tones, not
+    the grey); values show when zoomed in, only on the nearest copper
+    layer shown, each within its pad's width along its line, and no two
+    overlapping;
   - the bottom view is mirrored, and every value text is upright and
     reads left to right (its screen matrix has no rotation or
     reflection);
@@ -3085,3 +3132,44 @@ measured in AGENTS.md's budget table.
   `tests/golden/pcb/`, `tests/fixtures/pcb/`).
 
 `make docs-sync` is unaffected: no option or `make test` step changes.
+
+**Measured** (2026-12-18, on a 4-CPU VM, not the baseline host; idle,
+under the measurement lock; A is a `git archive` export of 7c45d81, the
+commit before the implementation, in its own target directory, and B
+this tree; N = 3 interleaved, medians):
+
+- **G1.** The copper self-check holds on both layouts: of main's 4 872
+  track ends 998 lie on a pad, none on a pad of another net, 667 on a
+  via, 3 203 on a track and 4 on nothing (the GND stubs); of base's 568
+  ends 158 lie on a pad (none of another net), 70 on a via, 340 on a
+  track and none on nothing. Its negative controls fail it on main with
+  exactly the prototype's counts, 323 (rotation sign flipped) and 211
+  (back side mirrored again), which the test now requires. Every drawn
+  pad of both layouts, in both views, lies where the prototype's
+  `RotatePoint` puts it (positions within 2e-5 mm, angles exact, read
+  back from Chromium's own transforms), and every value text and
+  reference is upright. The goldens were rewritten twice, byte-identical.
+- **`cargo-test`: +0.86 s** (budget +2 s). The test binaries this
+  change touches, 1.64 s against 2.49 s: the new `tests/pcb.rs` 0.33 s,
+  `bb`'s unit tests 1.34 s against 1.85 s (the `inspect::pcb` tests
+  read and draw the main layout in a debug build), `bb-kicad`'s `pcb::`
+  unit tests under 0.01 s.
+- **`inspect-api`: +2.0 s** (budget +2 s), on a warm 5-slot pool:
+  33.1 s against 35.1 s, within each side's spread of 7-8 s (A 26.6 to
+  34.1 s, B 28.3 to 36.3 s; three more runs of B alone 26.9, 31.3 and
+  29.5 s, against the 31.1-38.3 s recorded when it was a `make test`
+  step).
+- **`inspect-test`: +16.9 s** (budget +20 s): 92.1 s against 109.0 s,
+  all of it in the page checks of S, W and T (32.4 s against 48.3 s);
+  the api runs and the repeats do not change.
+
+The screenshots showed two faults that the gates did not catch, now
+fixed and gated (G5): a value text wider than a small pad ran into its
+neighbour's (D101's 0.7 mm pads at a 1.1 mm pitch), and the values of
+the far side's pads stood over the near side's where parts sit on both
+sides (C10 under J20). The page now fits each value to its pad's chord
+along its line and shows values on the nearest copper layer shown only;
+G5 requires every value as drawn within its pad, no two overlapping and
+none of a farther layer shown. The status legend now names the three
+copper tones in place of the sheets' grey, which the layout does not
+use.

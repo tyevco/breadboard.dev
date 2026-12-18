@@ -1725,9 +1725,18 @@ gdb gdb-test: firmware bb
 # deliberately violated tests/inspect/e1-red.toml (red pins), the wrong-order negative control (LSW-3
 # out, LED_DIN red, VLED settling), an attach halt mid-run (unmarked, the committed hashes) and the
 # breakpoint session INSPECT_REPEATS (5) times with each stop's snapshot.json byte-identical.
+# Amendment 3 (the layout): the copies hold the main board's .kicad_pcb too; inspect-api checks
+# board.json's pcb entry, both views served (and refused without the token), every pin's pad and, at
+# B's stops, the pads' nets and values against the reference; inspect-test the layout from the front
+# and the back in both modes (pads equal to their pins' labels, every copper item's colour, the ramp,
+# values only when zoomed in, on the nearest copper layer, within their pads and not overlapping,
+# the back mirrored, every text upright) with screenshots of the whole board and of U2 and D101.
 # make stop-view-test (G7, local): the CPU engine's stop view with Renode and GDB and no CLI.
 # make schematic-golden-update: rewrite tests/golden/schematic/dms-main.sha256 (review the SVGs).
-.PHONY: inspect-api inspect-test stop-view-test schematic-golden-update
+# make pcb-golden-update (ADR-017 Amendment 3): rewrite tests/golden/pcb/dms-{main,base}.sha256, the
+# layout SVGs of both boards, top and bottom (review the SVGs: BB_PCB_SVG_OUT=<dir> writes them; a
+# relative <dir> is taken from the repository root, e.g. BB_PCB_SVG_OUT=out/pcb-svg).
+.PHONY: inspect-api inspect-test stop-view-test schematic-golden-update pcb-golden-update
 INSPECT_API_OUT  ?= out/inspect-api
 INSPECT_TEST_OUT ?= out/inspect-test
 INSPECT_WORK     ?= $(BB_SCRATCH)/bb-inspect
@@ -1743,6 +1752,8 @@ stop-view-test:
 	BB_REQUIRE_RENODE=1 $(CARGO) test -p bb-cpu-renode --test stop_view -- --ignored
 schematic-golden-update:
 	BB_SCHEMATIC_GOLDEN_UPDATE=1 $(CARGO) test -p bb-kicad --test schematic
+pcb-golden-update:
+	BB_PCB_GOLDEN_UPDATE=1 $(CARGO) test -p bb-kicad --test pcb
 
 # --- Phase 2 E4: viewers and VS Code (ADR-016) ----------------------------------------------------
 # make vcd-check (G1; CI job dms-rail, about 30 s after the demo): tools/vcd-check (wellen 0.25.7,

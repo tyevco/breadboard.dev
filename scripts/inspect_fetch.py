@@ -12,7 +12,8 @@ saves, under <dir>:
 - <tag>.snapshot.json, the settled body as served;
 - <tag>.board.json;
 - with --svgs, <tag>.sheet-<board>-<sheet>.svg for every drawn page (its
-  key, board.json's pages[].sheet);
+  key, board.json's pages[].sheet), and <tag>.pcb-<board>-<side>.svg for
+  every view of every drawn layout (ADR-017 Amendment 3);
 - <tag>.fetch.json, what happened: {"ok", "why", "polls", "version",
   "reads_equal"}. The gate (scripts/inspect_test.py) reads it; this script
   always exits 0, because GDB's `shell` cannot stop a batch session.
@@ -84,6 +85,10 @@ def main():
                     if p["svg"]:
                         svg, _ = get(url + p["svg"])
                         (out / f"{tag}.sheet-{b['board']}-{p['sheet']}.svg").write_bytes(svg)
+                for v in (b.get("pcb") or {}).get("views", []):
+                    if v["svg"]:
+                        svg, _ = get(url + v["svg"])
+                        (out / f"{tag}.pcb-{b['board']}-{v['side']}.svg").write_bytes(svg)
         res["ok"] = res["why"] is None
     except Exception as e:  # noqa: BLE001 (any failure is reported to the gate)
         res["why"] = f"{type(e).__name__}: {e}"

@@ -100,9 +100,10 @@ times on E1.
 read-only view of the whole board in your browser (ADR-017). It is meant
 to be read while GDB holds the CPU at a breakpoint: the project's KiCad
 sheets, with every part pin labelled by its net's voltage (or digital
-level), coloured against what the run's assertions expect there, and the
-halt: its reason, the CPU's virtual time, the program counter and its
-symbol.
+level), coloured against what the run's assertions expect there; the
+board's layout, its pads and copper coloured the same way or by voltage;
+and the halt: its reason, the CPU's virtual time, the program counter and
+its symbol.
 
 ```sh
 cd examples/dial-me-spinner
@@ -145,16 +146,68 @@ held` is refused there and `auto` picks `run-for` (ADR-003 Amendment 13).
   exactly one sheet of the board carries that KiCad page number; when the
   number is missing or repeated, the page says so, and the sheet is chosen
   in the side panel.
+- **The layout.** Each board's PCB, drawn from the project's own
+  `.kicad_pcb`, under the tab "layout" after its sheets (see below).
 - **The side panel.** The boards and their sheets, the CPU's pending pin
   changes, the expectations (those that apply now first, with their
   values against their limits and their windows), and a search over the
-  board's nets: type part of a net's name to see its value and the sheets
-  its pins are on.
+  board's nets: type part of a net's name to see its value, the sheets
+  its pins are on and a "layout" link that shows the net's copper.
 
 A sheet whose drawing does not match `board.bbm` (a stale schematic, or a
 part missing from it) is shown as a table of parts and pins instead, with
 the same labels, and the reasons. So is a board with no `.kicad_sch` next
 to its netlist or KiCad project.
+
+### The layout
+
+The layout is the `x.kicad_pcb` next to the board's `x.net` or
+`x.kicad_pro`, found as the schematic is; `bb.toml` names nothing more.
+`bb` reads it before the run starts (KiCad 9 and 10; KiCad 6 to 8 with a
+warning) and draws two views: the board from the front, and from the back,
+mirrored as you would see it turned over, with its text still reading left
+to right. A board without a layout has no layout tab. A layout that does
+not read, or that does not match `board.bbm` (a pad on another net than
+its pin's, a part pin with no pad, a reference on two footprints), is not
+drawn: its tab lists the reasons. A footprint that is no part (a mounting
+hole, a fiducial) is drawn. The page names the file as `bb.toml` writes
+it when it lies inside the project, else by its file name alone: never
+by an absolute path.
+
+- **The pads.** Each pad of a part pin carries exactly that pin's label
+  from its sheet: the same text, mark and tooltip lines. The labels show
+  when the window shows at most 20 mm of the board across (zoom in), or
+  at any zoom with the **values** switch, on the nearest copper layer
+  shown (the front's pads from the front, the back's from the back). A
+  label is made smaller where it would be wider than its pad, so the
+  labels of neighbouring pads never run together, and while the labels
+  show, the part outlines and the references fade.
+- **Status** (the default). A net's pads and copper (tracks, vias, zones
+  and other copper shapes) take the sheets' colours: green with a check
+  mark when every expectation on the net holds, red with a cross when one
+  does not. Copper where no expectation applies keeps a neutral copper
+  tone: a warm tan on the front, a cool grey-blue on the back, a stone
+  grey on an inner layer, never green or red; the legend shows the three
+  tones.
+- **Voltage.** One blue ramp of 13 steps, light at 0 V and dark at the
+  scale's top, which is the highest voltage on the board at this snapshot
+  rounded up to 0.5 V; the legend shows it. Ground is 0 V, and a negative
+  value takes the lightest step (the side panel says so). A net that is
+  only digital (no analog node) shows its level as a hatch, light for 0
+  and dark for 1. Copper without a value is grey. The labels keep the
+  normal ink in both modes.
+- **Selecting.** Hover over a pad, a track, a via (its hole included), a
+  zone or another copper shape: its net's copper stays and the rest
+  fades, and the side panel lists the tooltip's
+  lines (the net, the exact value, the MCU's level, the expectations; a
+  pad of a part pin, its pin's). A click keeps the selection; a click on
+  the bare board clears it.
+- **Layers.** A switch for each copper layer of the board's stack, the Fab
+  layers (part outlines) and the references. Inner layers start hidden.
+
+The layout's SVGs are drawn once, from the file and `board.bbm`'s parts
+only, so they do not change while the run lasts; the page colours them
+from the same snapshot as the sheets.
 
 ### Circuit time and halt time
 
@@ -238,10 +291,12 @@ nothing to `--out` or into the project. When the run ends, the summary
 says how many requests it answered, and the server stops.
 
 Its gates: `make inspect-api` (in the nightly tier) checks this
-passivity, two breakpoint stops on E1 over HTTP and the listener's rules;
+passivity, two breakpoint stops on E1 over HTTP (the layout's pads with
+their nets' values among them) and the listener's rules;
 `make inspect-test` (local: it needs Playwright with Chromium, which
 `make setup` does not install) loads this page in headless Chromium at
-each stop, with screenshots, a deliberately violated assertion
+each stop, the layout from both sides in both modes included, with
+screenshots, a deliberately violated assertion
 (`tests/inspect/e1-red.toml`), the wrong-order firmware's negative
 control, an attach halt and repeats.
 
@@ -252,7 +307,10 @@ It cannot:
   history (read `nets.vcd` in a viewer after the run, see
   [Viewers](./viewing));
 - show peripheral registers (reading them can change the results);
-- draw the PCB, colour wires, or highlight a net across sheets;
+- draw silkscreen, board text or custom pad shapes on the layout (it lists
+  what it leaves out among the layout's warnings);
+- colour wires, or highlight a net across sheets (the layout highlights a
+  net's copper);
 - run without `--gdb`, on a board file, or with more than one CPU;
 - be reached from another machine (it has no TLS and listens on
   `127.0.0.1` only).

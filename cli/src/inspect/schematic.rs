@@ -50,15 +50,15 @@ pub struct Drawing {
     pub pin_pages: BTreeMap<(String, String), (usize, bool)>,
 }
 
-/// The root `.kicad_sch` of a board source, as written relative to the
-/// project (for messages) and as a path.
+/// The root `.kicad_sch` of a board source: its label (for messages that
+/// reach `board.json`; `super::source_label`: as `bb.toml` writes it when
+/// that is inside the project, never an absolute path) and its path.
 pub fn root_of(project_dir: &Path, source: &Source) -> (String, PathBuf) {
     let rel = match source {
         Source::Netlist(p) | Source::Kicad(p) => p,
     };
     let p = Path::new(rel).with_extension("kicad_sch");
-    let label = p.to_string_lossy().into_owned();
-    (label, project_dir.join(p))
+    (super::source_label(project_dir, &p), project_dir.join(p))
 }
 
 /// Read, cross-check and render one board. `label` is the root as the

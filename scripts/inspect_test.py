@@ -10,7 +10,8 @@
 Every run is E1 at the cold bench on a copy of the dial-me-spinner project
 in --work, made like `scripts/dms_rail.sh prepare` (proj-ok, proj-wrong,
 each image recorded with `bb flash`) plus the main board's seven
-`.kicad_sch` sheets, so the inspector draws the schematic. A is `--assert
+`.kicad_sch` sheets and its `.kicad_pcb` layout, so the inspector draws
+the schematic and the layout (ADR-017 Amendment 3). A is `--assert
 asserts/e1.toml --assert asserts/e1-rails.toml`; N probes every net of the
 bench's [analog] nets that is neither GND nor among the project's [probes],
 so every net in the scope is a column of nets.csv. The CPU is never pooled
@@ -21,7 +22,15 @@ so every net in the scope is a column of nets.csv. The CPU is never pooled
 - P0: --gdb 0, 120 ms; GDB attaches at reset and detaches.
 - P1: P0 with --inspect 0. While the CPU waits at reset, every route is
   fetched (the snapshot settled, `waiting` with a `reset` halt at 0, lag 0,
-  its values equal to P1's nets.csv row 0) and the listener is probed;
+  its values equal to P1's nets.csv row 0), the layout's entry in
+  board.json is checked (drawn, both views, 209 footprints, 699 pads, 8
+  footprints that are not parts, no cross-check warning of a copper net
+  that is no board net) and both its SVGs fetched (with the token; 404
+  without it, for an unknown side and for an unknown board (E1 has one;
+  a board of the project without a layout is the unit test
+  inspect::tests::board_without_a_layout); 695 pads each, all but the four
+  paste apertures, every pad id once, every part pin's pad there with its
+  data-pin), and the listener is probed;
   then GDB attaches and detaches while a client reads snapshot.json in a
   tight loop until the run ends (at least 200 reads and 50 exchanges, no
   failed read while the listener is open, the kernel's t_a advancing).
@@ -40,8 +49,14 @@ so every net in the scope is a column of nets.csv. The CPU is never pooled
   pin_edge records, every pin with a value or a reason (every pin on an
   analog net with a value), the colours (LSW-3 in and its value, the rails
   in, VLED none, LSW-2 inactive, LED-DATA-V4's last instance), the debug
-  mark. At the second: LSW-2 past its deadline and in, VLED in, the values
-  equal to B's nets.csv.
+  mark, and on the layout (its top view as served at the stop) every drawn
+  pad on its net of the .kicad_pcb (read by this script's own reader: the
+  same pads by reference and number, each net a board net, a pad without
+  a net empty), a part pin's pad on its pin's net, and every pad on an
+  analog net with the snapshot's value of its net, equal to R's nets.csv
+  at t_a. At the second: LSW-2 past its deadline and in, VLED in, the
+  values equal to B's nets.csv, and the pads' values again (against B's
+  nets.csv).
 - B0: B's session without --inspect and without the fetches: every file of
   B's --out equals B0's.
 - R: no GDB, 80 ms, A N: every assertion of e1-rails.toml passes.
@@ -54,10 +69,16 @@ so every net in the scope is a column of nets.csv. The CPU is never pooled
   the page and of every sheet an expectation reads, in --screens): green
   (LED_DIN, VSYS by their assertions), red (+3V3 by 3V3-RED) and grey
   (VLED) pins, labels equal to the snapshot, no overlap, no console error;
+  and the layout (ADR-017 Amendment 3) from the front and the back in both
+  modes, with its screenshots: at stop 1 +3V3's pads and copper red, VLED's
+  copper in the bin of its rail value (2.97 V, the rail is on before
+  regulator_disable turns it off), at stop 2 VLED's in the ramp's lightest
+  bin (the rail has decayed);
 - W, the negative control (proj-wrong): break regulator_disable, continue,
   tbreak gpio_nrfx_pin_configure, continue: LSW-3 out with failed_so_far,
-  LED_DIN's pins red, VLED's with the settling mark, the page's checks, and
-  the run's final LSW-3 record fail;
+  LED_DIN's pins red, VLED's with the settling mark, the page's checks (on
+  the layout too: LED_DIN's pads red), and the run's final LSW-3 record
+  fail;
 - T, an attach halt: --gdb-wait off, GDB attaches mid-run: reason attach,
   grant.from == t_a <= t_h < grant.to, lag = t_h - t_a, the pending list
   equal to the CPU's pin_edge records in (t_a, t_h], no mark, and the four
@@ -67,6 +88,7 @@ so every net in the scope is a column of nets.csv. The CPU is never pooled
 """
 import argparse
 import hashlib
+import html
 import json
 import os
 import re
@@ -90,6 +112,10 @@ A = ["--assert", str(PROJ / "asserts/e1.toml"), "--assert", str(PROJ / "asserts/
 ELF = {"ok": "led_rail.elf", "wrong": "led_rail_wrong_order.elf"}
 CPU = "U10"  # the CPU engine's name: its pin_edge drivers are U10.<pin>
 MS = 10**12
+LAYOUT = PROJ / "kicad/main/dial-me-spinner-main.kicad_pcb"
+# The main board's layout as ADR-017 Amendment 3 measured it; each view draws every pad but the four
+# paste apertures of U40 and U41 (on B.Paste only: no copper).
+PCB_FOOTPRINTS, PCB_PADS, PCB_EXTRA, PCB_DRAWN_PADS = 209, 699, 8, 695
 FAILS = []
 LOCK = threading.Lock()
 RUNS = []  # every bb started, killed at the end if a failure left one waiting for its debugger
@@ -134,7 +160,9 @@ def prepare(bb, work):
     for fw in ELF:
         for s in sheets:
             shutil.copy(s, work / f"proj-{fw}/kicad/main/")
-    return len(sheets)
+        shutil.copy(LAYOUT, work / f"proj-{fw}/kicad/main/")
+    layouts = all((work / f"proj-{fw}/kicad/main" / LAYOUT.name).is_file() for fw in ELF)
+    return len(sheets), layouts
 
 
 def extra_probes(proj):
@@ -395,6 +423,222 @@ def expect_state(snap, name):
     return by(snap["expect"], "name").get(name)
 
 
+# --- The layout (ADR-017 Amendment 3) ---------------------------------------------------------------
+
+
+def pads_of(svg):
+    """Every pad of a layout SVG, in file order: its attributes (id, data-pin, data-net, data-ref,
+    data-pad, ...), unescaped."""
+    return [{k: html.unescape(v) for k, v in re.findall(r' ([a-z][a-z-]*)="([^"]*)"', m.group(1))}
+            for m in re.finditer(r'<g class="pad"([^>]*)>', svg)]
+
+
+def net_named(board, short):
+    """The board net whose name is <short> or ends in /<short>."""
+    for n in board["nets"]:
+        if n["net"] == short or n["net"].endswith("/" + short):
+            return n["net"]
+    return None
+
+
+def scale_top(snap, board, b="main"):
+    """The layout's voltage scale: the board's highest analog value at the snapshot, rounded up to
+    0.5 V (at least 0.5 V), in uV."""
+    nets = by(board["nets"], "net")
+    hi = 0
+    for v in snap["nets"]:
+        n = nets.get(v["net"])
+        if n and n["board"] == b and n["scope"] == "analog" and v["uv"] is not None and v["uv"] > hi:
+            hi = v["uv"]
+    return max(1, -(-hi // 500000)) * 500000
+
+
+def vbin(uv, top):
+    """A value's bin of the 13-step ramp (0 V and below the lightest)."""
+    return 0 if uv <= 0 else min(12, uv * 13 // top)
+
+
+def check_pcb_api(r, board):
+    """G4 at reset: board.json's layout entry, both views served with the token and refused without
+    it, the pads. Returns the top view's text."""
+    b = next((x for x in board["boards"] if x["board"] == "main"), None)
+    pcb = b and b.get("pcb")
+    if not check(pcb is not None and pcb["drawn"] and not pcb["problems"],
+                 "P1: board.json's layout of main is drawn, with no problem",
+                 json.dumps(pcb and {k: pcb[k] for k in ("file", "drawn", "problems")})):
+        return None
+    views = [(v["side"], v["svg"]) for v in pcb["views"]]
+    check(views == [("top", "pcb/main/top.svg"), ("bottom", "pcb/main/bottom.svg")],
+          "P1: the layout's two views, top then bottom, with their routes", str(views))
+    # The cross-check names a copper net that is no board net among its warnings: there is none.
+    foreign = [w for w in pcb["warnings"] if "is not a board net" in w]
+    check(not foreign, "P1: every copper net of the layout is a board net of main (no cross-check warning)",
+          "; ".join(foreign[:4]))
+    check(pcb["file"] == "kicad/main/" + LAYOUT.name and pcb["footprints"] == PCB_FOOTPRINTS
+          and pcb["pads"] == PCB_PADS and len(pcb["extra_footprints"]) == PCB_EXTRA
+          and pcb["layers"][:1] == ["F.Cu"] and pcb["layers"][-1:] == ["B.Cu"],
+          f"P1: the layout {pcb['file']}: {pcb['footprints']} footprints, {pcb['pads']} pads, "
+          f"{len(pcb['extra_footprints'])} footprints that are not parts ({', '.join(pcb['extra_footprints'])}), "
+          f"copper layers {', '.join(pcb['layers'])}")
+    port = int(r.url.split(":")[2].split("/")[0])
+    tok = r.url.rstrip("/").rsplit("/", 1)[1]
+    H = f"Host: 127.0.0.1:{port}\r\n\r\n"
+    svgs = {}
+    for side, route in views:
+        st, head, data = http_raw(port, f"GET /{tok}/{route} HTTP/1.1\r\n{H}".encode(), timeout=30)
+        body = data.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in data else b""
+        good = (st == 200 and "content-type: image/svg+xml" in head.lower() and body.startswith(b"<svg")
+                and f'data-side="{side}"'.encode() in body[:4096] and body.rstrip().endswith(b"</svg>"))
+        check(good, f"P1: {route} is served with the token ({len(body)} bytes)", head.splitlines()[0] if head else "")
+        svgs[side] = body.decode("utf-8", "replace")
+    # E1 has the one board main, so base is an unknown board here; a board of the project without a
+    # layout is the unit test inspect::tests::board_without_a_layout.
+    for what, path in (("without the token", "/pcb/main/top.svg"), ("for an unknown side", f"/{tok}/pcb/main/left.svg"),
+                       ("for an unknown board", f"/{tok}/pcb/base/top.svg")):
+        st, _, _ = http_raw(port, f"GET {path} HTTP/1.1\r\n{H}".encode())
+        check(st == 404, f"P1: a layout route {what} gives 404", f"got {st}")
+    pin_ids = {p["id"] for p in board["pins"] if p["board"] == "main"}
+    for side, svg in svgs.items():
+        pads = pads_of(svg)
+        ids = [p.get("id") for p in pads]
+        linked = {p["data-pin"] for p in pads if p.get("data-pin")}
+        check(len(pads) == PCB_DRAWN_PADS and len(set(ids)) == len(ids),
+              f"P1: the {side} view draws {len(pads)} pads (all {PCB_PADS} but the paste apertures), each "
+              "id once")
+        missing, unknown = sorted(pin_ids - linked), sorted(linked - pin_ids)
+        check(not missing and not unknown,
+              f"P1: the {side} view has the pad of every one of the {len(pin_ids)} part pins, linked by data-pin",
+              f"missing {missing[:5]}, unknown {unknown[:5]}")
+    return svgs.get("top")
+
+
+def sexp(text):
+    """A KiCad S-expression as nested lists of strings (atoms, and quoted strings unquoted): the gate's
+    own reader, independent of bb's."""
+    stack, cur, i, n = [], [], 0, len(text)
+    while i < n:
+        c = text[i]
+        if c == "(":
+            stack.append(cur)
+            cur = []
+            i += 1
+        elif c == ")":
+            done, cur = cur, stack.pop()
+            cur.append(done)
+            i += 1
+        elif c == '"':
+            j, buf = i + 1, []
+            while text[j] != '"':
+                if text[j] == "\\":
+                    j += 1
+                buf.append(text[j])
+                j += 1
+            cur.append("".join(buf))
+            i = j + 1
+        elif c.isspace():
+            i += 1
+        else:
+            j = i
+            while j < n and text[j] not in '()" \t\r\n':
+                j += 1
+            cur.append(text[i:j])
+            i = j
+    return cur[0]
+
+
+_LAYOUT_PADS = {}
+
+
+def layout_pads(path=LAYOUT):
+    """The layout's pads that are drawn (those on a copper layer), read from the .kicad_pcb itself:
+    (reference, pad number) -> the sorted PCB net names of its pads ("" for a pad without a net). KiCad 10
+    writes a pad's net as (net "name"), KiCad 6-9 as (net N "name")."""
+    if path not in _LAYOUT_PADS:
+        kids = lambda node, head: [x for x in node if isinstance(x, list) and x and x[0] == head]  # noqa: E731
+        out = {}
+        for fp in kids(sexp(path.read_text()), "footprint"):
+            ref = next((p[2] for p in kids(fp, "property") if len(p) > 2 and p[1] == "Reference"), None)
+            ref = next((t[2] for t in kids(fp, "fp_text") if len(t) > 2 and t[1] == "reference"), ref)
+            for pad in kids(fp, "pad"):
+                layers = [y for ly in kids(pad, "layers") for y in ly[1:]]
+                if not any(isinstance(y, str) and y.endswith(".Cu") for y in layers):
+                    continue
+                net = next((x[-1] for x in kids(pad, "net") if len(x) > 1 and isinstance(x[-1], str)), "")
+                out.setdefault((ref or "", pad[1]), []).append(net)
+        _LAYOUT_PADS[path] = {k: sorted(v) for k, v in out.items()}
+    return _LAYOUT_PADS[path]
+
+
+def check_pcb_pads(tag, board, snap, svg, row, ref_name):
+    """G4 at a stop: every pad of the layout on its PCB net (read from the .kicad_pcb by the gate's own
+    reader: each drawn pad's data-net is that net, a net of main, or empty for a pad without a net), a
+    part pin's pad on its pin's net, and every pad on an analog or digital-only net with the snapshot's
+    value or level of its net; the analog values equal the reference's nets.csv at t_a where the net is a
+    column."""
+    if svg is None:
+        return bad(f"{tag}: no layout SVG saved at the stop")
+    nets, pins, nv = by(board["nets"], "net"), by(board["pins"], "id"), by(snap["nets"], "net")
+    wrong, novalue, diff = [], [], []
+    shown, valued = set(), 0
+    pads = pads_of(svg)
+    # Every drawn pad against the layout file: the same pads by reference and number, each on its PCB net,
+    # and every PCB net of a pad a net of main (a single board: PCB names are board names).
+    want = layout_pads()
+    got = {}
+    for p in pads:
+        got.setdefault((p.get("data-ref", ""), p.get("data-pad", "")), []).append(p.get("data-net", ""))
+    main_nets = {n["net"] for n in board["nets"] if n["board"] == "main"}
+    outside = sorted({net for v in want.values() for net in v if net and net not in main_nets})
+    off = [f"{r} pad {k}: {sorted(got.get((r, k), []))} against the file's {v}"
+           for (r, k), v in sorted(want.items()) if sorted(got.get((r, k), [])) != v]
+    off += [f"{r} pad {k}: drawn, not in the file" for (r, k) in sorted(set(got) - set(want))]
+    with_net = sum(1 for p in pads if p.get("data-net"))
+    file_net = sum(1 for v in want.values() for net in v if net)
+    check(not outside and not off and with_net == file_net,
+          f"{tag}: every drawn pad is on its net of the layout file ({with_net} pads with a net, "
+          f"{sum(map(len, want.values())) - file_net} without), each a board net of main",
+          "; ".join([f"PCB net {x!r} is no board net" for x in outside[:4]] + off[:4]
+                    + ([f"{with_net} pads with a net against the file's {file_net}"] if with_net != file_net else [])))
+    for p in pads:
+        net, pin = p.get("data-net", ""), p.get("data-pin", "")
+        if pin:
+            q = pins.get(pin)
+            if q is None or (q["net"] or "") != net:
+                wrong.append(f"{p.get('id')}: on {net!r}, its pin {pin} on {q and q['net']!r}")
+        if not net:
+            continue
+        n = nets[net] if net in main_nets else None
+        if n is None:
+            continue
+        v = nv.get(net)
+        if n["scope"] == "ground":
+            valued += 1
+        elif n["scope"] == "analog":
+            if not v or v["uv"] is None:
+                novalue.append(net)
+                continue
+            valued += 1
+            shown.add(net)
+            if row is not None and net in row and row[net] != v["uv"]:
+                diff.append(f"{net}: {v['uv']} uV against {row[net]} uV")
+        elif n["scope"] == "digital_only":
+            if not v or v["level"] is None:
+                novalue.append(net)
+            else:
+                valued += 1
+                shown.add(net)
+    check(not wrong, f"{tag}: every part pin's pad is on its pin's net", "; ".join(wrong[:4]))
+    check(not novalue and not diff and valued > 0,
+          f"{tag}: {valued} pads on {len(shown)} analog and digital-only nets (and ground) show the snapshot's "
+          f"value at t_a {ms(snap['kernel']['t_fs'])}; the analog ones equal {ref_name}'s nets.csv to the uV",
+          "; ".join(sorted(set(novalue))[:4] + diff[:4]))
+
+
+def layout_svg(a, tag, stop):
+    f = a.out / "snap" / f"{tag}.{stop}.pcb-main-top.svg"
+    return f.read_text() if f.exists() else None
+
+
 def gdb_pcs(log):
     return [int(x, 16) for x in re.findall(r"^HALT pc=(0x[0-9a-f]+)", log, re.M)]
 
@@ -516,6 +760,7 @@ def api(a):
         check(n_svg == 7 and all(b["drawn"] for b in board["boards"]),
               f"P1: board.json parses and all {n_svg} sheets are served and drawn",
               json.dumps([b["problems"] for b in board["boards"]]))
+        check_pcb_api(r, board)
         for path in ("", "app.js", "app.css"):
             check(len(get(r.url + path)) > 100, f"P1: {path or 'the page'} is served")
         res["P1.reset"] = snap
@@ -721,6 +966,9 @@ def stops_b(a, B, R, gdb_log, analog, red):
           json.dumps(v4))
     check(s1["cpu"]["debug_mark"] is not None, f"{tag}: stop1: the debug mark is shown "
           f"({s1['cpu']['debug_mark']})")
+    # The layout (Amendment 3), as served at the first stop (it does not change).
+    svg = layout_svg(a, tag, "stop1")
+    check_pcb_pads(f"{tag}: stop1", board, s1, svg, rowR, "R")
     # stop2: the next regulator_enable, a new epoch.
     h2 = s2["cpu"]["halt"]
     check(h2["epoch"] > h["epoch"] and h2["reason"] == "breakpoint" and h2["pc"] == pcs[1]
@@ -733,8 +981,9 @@ def stops_b(a, B, R, gdb_log, analog, red):
           f"({l2 and l2['value_uv']} uV, band {l2 and l2['band']})", json.dumps(l2))
     check(pin_statuses(s2, board, "VLED") == {"in"}, f"{tag}: stop2: VLED's pins are green (in)",
           str(pin_statuses(s2, board, "VLED")))
-    check_values(f"{tag}: stop2", s2, B.out, tag)
+    row2 = check_values(f"{tag}: stop2", s2, B.out, tag)
     check_pins(f"{tag}: stop2", board, s2, {n.rsplit("/", 1)[-1] for n in analog} - {"GND"})
+    check_pcb_pads(f"{tag}: stop2", board, s2, svg, row2, tag)
 
 
 # --- test: G5 -------------------------------------------------------------------------------------
@@ -748,9 +997,29 @@ def page_ok(a, r, tag):
     c = p["counts"]
     check(p["ok"], f"{r.name}: {tag}: the page in Chromium: {c['slots']} labels equal the snapshot "
           f"({c['filled']} values, {c['why']} reasons), {c['pages']} sheets, no overlap, the legend's "
-          f"colours, no console error, no other origin; {len(c['screens'])} screenshots",
+          f"colours; the layout in {c.get('views', 0)} views ({c.get('pads', 0)} pads equal to their pins' "
+          f"labels, {c.get('copper', 0)} copper items in their colours, the back mirrored, every text upright, "
+          f"{c.get('fitted', 0)} values each within its pad and none overlapping); "
+          f"no console error, no other origin; {len(c['screens'])} screenshots",
           "; ".join(p["problems"][:8]))
     return p
+
+
+def pcb_net(page, board, short, mode, side="top"):
+    """The page's layout summary of a net (its pads and copper with their paint classes)."""
+    net = net_named(board, short)
+    d = (((page or {}).get("pcb") or {}).get("main") or {}).get(side, {}).get(mode) or {}
+    return net, (d.get("nets") or {}).get(net), d.get("scale_top_uv")
+
+
+def check_pcb_colours(tag, page, board, short, mode, want, why):
+    """G5: a net's pads and copper (tracks, vias, zones) on the layout's top view all take the paint
+    class `want`; the page has already checked each item's colour against the legend."""
+    net, x, _ = pcb_net(page, board, short, mode)
+    good = (x is not None and x["pads"] > 0 and x["copper"] > 0 and x["pads_cls"] == [want]
+            and x["copper_cls"] == [want])
+    check(good, f"{tag}: on the layout ({mode}), {net}'s {x and x['pads']} pads and {x and x['copper']} copper "
+          f"items are {want} ({why})", json.dumps(x))
 
 
 def test(a):
@@ -806,8 +1075,28 @@ def test(a):
 
     # S: B's checks with the red file, and the page at both stops.
     stops_b(a, res["S"], a.R, res["S.gdb"], analog, red=True)
-    for tag in ("stop1", "stop2"):
-        page_ok(a, res["S"], tag)
+    pages = {tag: page_ok(a, res["S"], tag) for tag in ("stop1", "stop2")}
+    # The layout's colours (Amendment 3), from the page's own summary of what it drew.
+    boardS = json.loads((a.out / "snap" / "S.stop1.board.json").read_bytes())
+    _, sS1 = res["S"].snap("stop1")
+    _, sS2 = res["S"].snap("stop2")
+    if sS1 and sS2:
+        check_pcb_colours("S: stop1", pages["stop1"], boardS, "+3V3", "status", "st-out",
+                          "red: 3V3-RED, the deliberate violation")
+        vled = net_named(boardS, "VLED")
+        for tag, snap, rail in (("stop1", sS1, True), ("stop2", sS2, False)):
+            uv = by(snap["nets"], "net").get(vled, {}).get("uv")
+            top = scale_top(snap, boardS)
+            k = vbin(uv, top) if uv is not None else None
+            _, _, page_top = pcb_net(pages[tag], boardS, "VLED", "voltage")
+            check(page_top == top, f"S: {tag}: the layout's voltage scale tops at {top / 1e6} V, the board's "
+                  "highest value rounded up to 0.5 V", f"the page's {page_top}")
+            check(k is not None and ((k > 0) if rail else (k == 0)),
+                  f"S: {tag}: VLED at {uv} uV is in bin {k} of the ramp "
+                  f"({'its rail value: the rail is on' if rail else 'the lightest: the rail has decayed'})")
+            if k is not None:
+                check_pcb_colours(f"S: {tag}", pages[tag], boardS, "VLED", "voltage", f"vb-{k}",
+                                  f"VLED at {uv} uV, scale top {top} uV")
     srec = {x["name"]: x for x in records(res["S"].out, "assert")}
     check(srec.get("3V3-RED", {}).get("outcome") == "fail",
           "S: the run's 3V3-RED record fails, as the colour showed")
@@ -826,7 +1115,8 @@ def test(a):
         l2 = expect_state(sW, "LSW-2")
         check("settling" in vmarks and l2 and l2["state"] == "settling",
               f"W: VLED's pins carry the settling mark of LSW-2 (status {st}, marks {vmarks})", json.dumps(l2))
-        page_ok(a, res["W"], "stop2")
+        pW = page_ok(a, res["W"], "stop2")
+        check_pcb_colours("W", pW, boardW, "LED_DIN", "status", "st-out", "red: LSW-3 out")
     wrec = {x["name"]: x for x in records(res["W"].out, "assert")}
     check(wrec.get("LSW-3", {}).get("outcome") == "fail",
           f"W: the run's final LSW-3 record fails ({wrec.get('LSW-3', {}).get('msg', '')[:90]})")
@@ -884,8 +1174,8 @@ def main():
     for d in ("snap", "page"):
         (a.out / d).mkdir(parents=True, exist_ok=True)
     t0 = time.monotonic()
-    n = prepare(a.bb, a.work)
-    check(n == 7, f"the project copies in {a.work}, with the main board's {n} sheets")
+    n, layouts = prepare(a.bb, a.work)
+    check(n == 7 and layouts, f"the project copies in {a.work}, with the main board's {n} sheets and its layout")
     try:
         res = api(a)
         a.R = res.get("R")

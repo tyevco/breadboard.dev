@@ -60,6 +60,9 @@ pub enum Route {
     /// "main/4" for `sheet/main/4.svg`: a board and a page's key (its
     /// position in page order, ADR-017 Amendment 1).
     Sheet(String),
+    /// ("main", "top") for `pcb/main/top.svg`: a board and a side of its
+    /// layout, `top` or `bottom` (ADR-017 Amendment 3).
+    Pcb(String, String),
     Snapshot {
         since: Option<String>,
         wait_ms: u64,
@@ -113,15 +116,24 @@ fn host_ok(v: &str) -> bool {
     name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
 }
 
+/// A plain route name: letters, digits, `_`, `-` and `.`, not empty.
+fn plain(x: &str) -> bool {
+    !x.is_empty()
+        && x.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+}
+
 /// A sheet route's key: `<board>/<page>`, each a plain name.
 fn sheet_key(s: &str) -> Option<String> {
     let (b, p) = s.split_once('/')?;
-    let plain = |x: &str| {
-        !x.is_empty()
-            && x.bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
-    };
     (plain(b) && plain(p)).then(|| s.to_string())
+}
+
+/// A layout route's key: `<board>/<side>`, the board a plain name, the
+/// side `top` or `bottom` (ADR-017 Amendment 3).
+fn pcb_key(s: &str) -> Option<(String, String)> {
+    let (b, side) = s.split_once('/')?;
+    (plain(b) && matches!(side, "top" | "bottom")).then(|| (b.to_string(), side.to_string()))
 }
 
 /// Parse one request head against the token; pure. The `Host` check is
@@ -208,14 +220,23 @@ pub fn route(head: &[u8], token: &str) -> Result<(Route, bool), Reject> {
             }
             Route::Snapshot { since, wait_ms }
         }
-        s => match s
-            .strip_prefix("sheet/")
-            .and_then(|x| x.strip_suffix(".svg"))
-            .and_then(sheet_key)
-        {
-            Some(k) => Route::Sheet(k),
-            None => return Err(Reject::NotFound),
-        },
+        s => {
+            if let Some(k) = s
+                .strip_prefix("sheet/")
+                .and_then(|x| x.strip_suffix(".svg"))
+                .and_then(sheet_key)
+            {
+                Route::Sheet(k)
+            } else if let Some((b, side)) = s
+                .strip_prefix("pcb/")
+                .and_then(|x| x.strip_suffix(".svg"))
+                .and_then(pcb_key)
+            {
+                Route::Pcb(b, side)
+            } else {
+                return Err(Reject::NotFound);
+            }
+        }
     };
     Ok((r, is_head))
 }
@@ -273,6 +294,9 @@ pub struct State {
     pub board_json: String,
     /// Route key ("main/4": a board and a page's key) -> SVG.
     pub sheets: std::collections::BTreeMap<String, String>,
+    /// Route key ("main/top": a board and a side) -> the layout's SVG
+    /// (ADR-017 Amendment 3).
+    pub layouts: std::collections::BTreeMap<String, String>,
     pub map: InspectMap,
     pub symbols: crate::image::Symbols,
     pub pin_names: Vec<String>,
@@ -320,7 +344,7 @@ impl State {
 }
 
 /// The response to one routed request.
-fn respond(st: &State, r: Route, head_only: bool) -> Vec<u8> {
+pub(super) fn respond(st: &State, r: Route, head_only: bool) -> Vec<u8> {
     let ok = (200, "OK");
     match r {
         Route::Page => reply(
@@ -352,6 +376,16 @@ fn respond(st: &State, r: Route, head_only: bool) -> Vec<u8> {
             &[],
         ),
         Route::Sheet(k) => match st.sheets.get(&k) {
+            Some(svg) => reply(
+                ok,
+                "image/svg+xml; charset=utf-8",
+                svg.as_bytes(),
+                head_only,
+                &[],
+            ),
+            None => reject(Reject::NotFound, head_only),
+        },
+        Route::Pcb(b, side) => match st.layouts.get(&format!("{b}/{side}")) {
             Some(svg) => reply(
                 ok,
                 "image/svg+xml; charset=utf-8",
@@ -571,6 +605,25 @@ mod tests {
             get(&format!("/{T}/sheet/main/5.svg"), h),
             Ok((Route::Sheet("main/5".into()), false))
         );
+        // ADR-017 Amendment 3: a layout's two views.
+        assert_eq!(
+            get(&format!("/{T}/pcb/main/top.svg"), h),
+            Ok((Route::Pcb("main".into(), "top".into()), false))
+        );
+        assert_eq!(
+            get(&format!("/{T}/pcb/base-2/bottom.svg"), h),
+            Ok((Route::Pcb("base-2".into(), "bottom".into()), false))
+        );
+        assert_eq!(
+            route(
+                &req(
+                    &format!("HEAD /{T}/pcb/main/bottom.svg HTTP/1.1"),
+                    &["Host: localhost"]
+                ),
+                T
+            ),
+            Ok((Route::Pcb("main".into(), "bottom".into()), true))
+        );
         assert_eq!(
             get(&format!("/{T}/snapshot.json"), h),
             Ok((
@@ -608,6 +661,21 @@ mod tests {
             format!("/{T}/sheet/main.svg"),
             format!("/{T}/sheet/main/5/6.svg"),
             format!("/{T}/sheet//5.svg"),
+            // Layout paths: an unknown side, a side in another case, a
+            // board that is not a plain name, a missing or an extra part,
+            // another extension, and a sheet path under pcb/.
+            format!("/{T}/pcb/main/left.svg"),
+            format!("/{T}/pcb/main/Top.svg"),
+            format!("/{T}/pcb/main/top.png"),
+            format!("/{T}/pcb/main/top"),
+            format!("/{T}/pcb/main.svg"),
+            format!("/{T}/pcb//top.svg"),
+            format!("/{T}/pcb/ma:in/top.svg"),
+            format!("/{T}/pcb/main/top/x.svg"),
+            format!("/{T}/pcb/main/top.svg/"),
+            format!("/{T}/pcb/top.svg"),
+            format!("/{T}/sheet/main/top/x.svg"),
+            "/pcb/main/top.svg".to_string(),
             format!("/{T}/board.json/"),
             format!("/{T}"),
             "/".to_string(),
@@ -636,6 +704,14 @@ mod tests {
         );
         assert_eq!(
             get(&format!("/{T}/sheet/..%2f/1.svg"), h),
+            Err(Reject::NotFound)
+        );
+        assert_eq!(
+            get(&format!("/{T}/pcb/..%2fmain/top.svg"), h),
+            Err(Reject::NotFound)
+        );
+        assert_eq!(
+            get(&format!("/{T}/pcb/../top.svg"), h),
             Err(Reject::NotFound)
         );
         assert_eq!(

@@ -2,10 +2,11 @@
 //!
 //! While a `--gdb` run lasts, `bb` serves a read-only view of the whole
 //! board on `127.0.0.1`, behind a per-run token: `board.json` (what does
-//! not change), one SVG per schematic sheet with a stable id per pin, and
-//! `snapshot.json` (the board's state now, with a long-poll). A thin page
-//! (`page/`) reads those three and nothing else; a later viewer panel
-//! reads the same resources (D2).
+//! not change), one SVG per schematic sheet with a stable id per pin, two
+//! SVGs per layout (Amendment 3: the front and the back, a pad per pin),
+//! and `snapshot.json` (the board's state now, with a long-poll). A thin
+//! page (`page/`) reads those and nothing else; a later viewer panel reads
+//! the same resources (D2).
 //!
 //! Passive: the inspector's analog outputs reach no output file and no
 //! engine reads them (D5), its probe adds no boundary and never fails
@@ -17,17 +18,19 @@
 //! - [`snapshot`]: `snapshot.json` from one consistent read;
 //! - [`server`]: the std-only HTTP subset;
 //! - [`schematic`]: locating, drawing and cross-checking the sheets;
+//! - [`pcb`]: the same for the layout (Amendment 3);
 //! - `expect`: the kernel's expectations, read from the run's own
 //!   evaluator (`NetSampler::assertions`, D6).
 
 mod expect;
 pub mod map;
+pub mod pcb;
 pub mod probe;
 pub mod schematic;
 pub mod server;
 pub mod snapshot;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -52,6 +55,9 @@ pub struct Prepared {
     pub board_json: String,
     /// Route ("main/4": a board and a page's key) -> SVG.
     pub sheets: BTreeMap<String, String>,
+    /// Route ("main/top": a board and a side) -> the layout's SVG
+    /// (Amendment 3).
+    pub layouts: BTreeMap<String, String>,
     /// Empty when the image has no usable `.symtab`.
     pub symbols: crate::image::Symbols,
     /// The estimate of D5, in MB (printed at startup).
@@ -91,7 +97,8 @@ fn save_bytes(n: usize, duration: Time, quantum: Time) -> u128 {
 
 /// After elaboration, before any engine starts. Errors only for what
 /// fails the run (an unreadable `board.bbm`, the memory bound); a
-/// schematic or symbol problem gives a table or no symbol.
+/// schematic, layout or symbol problem gives a table, an undrawn layout or
+/// no symbol.
 pub fn prepare(i: &Inputs<'_>) -> Result<Prepared, String> {
     let bbm_path = i.project_dir.join(crate::import::BOARD_FILE);
     let text = std::fs::read_to_string(&bbm_path)
@@ -102,7 +109,7 @@ pub fn prepare(i: &Inputs<'_>) -> Result<Prepared, String> {
 
     // D5: one analog output per deck node of a board net in the scope and
     // per open fault's node, node 0 excepted.
-    let mut nodes: std::collections::BTreeSet<String> = i
+    let mut nodes: BTreeSet<String> = i
         .scope
         .nodes
         .values()
@@ -157,6 +164,34 @@ pub fn prepare(i: &Inputs<'_>) -> Result<Prepared, String> {
         drawings.insert(b.name.clone(), d);
     }
 
+    // Amendment 3: each board's layout, next to its source. Its copper nets
+    // are named as the importer names nets (ADR-007 D7: qualified in a
+    // project of more than one board).
+    let multi = map.boards.len() > 1;
+    let mut pcbs: BTreeMap<String, pcb::Drawing> = BTreeMap::new();
+    let mut layouts = BTreeMap::new();
+    for b in &map.boards {
+        let file = sources.get(&b.name).map(|s| pcb::file_of(i.project_dir, s));
+        let nets: BTreeSet<String> = map
+            .nets
+            .iter()
+            .filter(|(_, n)| n.board == b.name)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut d = pcb::draw(
+            &b.name,
+            file.as_ref().map(|(l, p)| (l.as_str(), p.as_path())),
+            &b.parts,
+            &nets,
+            multi,
+        );
+        // Moved, not copied: a layout's two SVGs are megabytes.
+        for (side, svg) in std::mem::take(&mut d.svgs) {
+            layouts.insert(format!("{}/{side}", b.name), svg);
+        }
+        pcbs.insert(b.name.clone(), d);
+    }
+
     // D11: the image's symbols; a problem is a warning, never an error.
     let mut image_warning = None;
     let symbols = match std::fs::read(i.image)
@@ -182,12 +217,21 @@ pub fn prepare(i: &Inputs<'_>) -> Result<Prepared, String> {
     if let Some(w) = &image_warning {
         eprintln!("bb run: warning: inspector: {w}");
     }
-    let board_json = board_json(&map, &drawings, i, image_warning.as_deref()).to_canonical();
+    let board_json = board_json(
+        &map,
+        &drawings,
+        &pcbs,
+        &layouts,
+        i,
+        image_warning.as_deref(),
+    )
+    .to_canonical();
     Ok(Prepared {
         map,
         outputs,
         board_json,
         sheets,
+        layouts,
         symbols,
         save_mb,
         have_asserts: !i.asserts.is_empty(),
@@ -200,12 +244,111 @@ fn file_name(p: &std::path::Path) -> String {
         .unwrap_or_default()
 }
 
+/// How a file next to a board's source is named in `board.json`, in the
+/// layout's SVGs and in messages: never an absolute path (D11). `file` is
+/// the source's path as `bb.toml` writes it, with the file's extension. A
+/// relative path that stays inside the project directory is kept as
+/// written. An absolute one, or one that leaves the project directory
+/// (`../`), is named by its path relative to the project directory when it
+/// lies inside it, else by its file name alone. Paths are compared as text
+/// (`.` and `..` resolved, no symbolic link followed).
+pub(crate) fn source_label(project_dir: &std::path::Path, file: &std::path::Path) -> String {
+    use std::path::Component;
+    let mut depth = 0usize;
+    let mut inside = true;
+    for c in file.components() {
+        match c {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir if depth > 0 => depth -= 1,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                inside = false;
+                break;
+            }
+        }
+    }
+    if inside {
+        return file.to_string_lossy().into_owned();
+    }
+    let lexical = |p: &std::path::Path| -> std::path::PathBuf {
+        let mut out = std::path::PathBuf::new();
+        for c in p.components() {
+            match c {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                c => out.push(c.as_os_str()),
+            }
+        }
+        out
+    };
+    let (Ok(base), Ok(full)) = (
+        std::path::absolute(project_dir),
+        std::path::absolute(project_dir.join(file)),
+    ) else {
+        return file_name(file);
+    };
+    let (base, full) = (lexical(&base), lexical(&full));
+    match full.strip_prefix(&base) {
+        Ok(rel) if rel.components().next().is_some() => rel.to_string_lossy().into_owned(),
+        _ => file_name(file),
+    }
+}
+
 fn opt_str(v: Option<&str>) -> Json {
     v.map_or(Json::Null, Json::str)
 }
 
 fn strs<'a>(v: impl IntoIterator<Item = &'a str>) -> Json {
     Json::Arr(v.into_iter().map(Json::str).collect())
+}
+
+fn count(n: usize) -> Json {
+    Json::Int(i128::try_from(n).unwrap_or(i128::MAX))
+}
+
+/// A board's `pcb` in `board.json` (Amendment 3): `null` without a layout;
+/// each view's `svg` is its route, or `null` when the layout is not drawn.
+/// `layers` (the copper layers in stack order, F.Cu first) is for the
+/// page's layer switches.
+fn pcb_json(board: &str, d: Option<&pcb::Drawing>, layouts: &BTreeMap<String, String>) -> Json {
+    let Some(d) = d.filter(|d| d.present) else {
+        return Json::Null;
+    };
+    let views = pcb::SIDES
+        .iter()
+        .map(|s| {
+            let key = format!("{board}/{}", s.key());
+            Json::obj([
+                ("side", Json::str(s.key())),
+                (
+                    "svg",
+                    if layouts.contains_key(&key) {
+                        Json::str(format!("pcb/{key}.svg"))
+                    } else {
+                        Json::Null
+                    },
+                ),
+            ])
+        })
+        .collect();
+    Json::obj([
+        ("file", Json::str(&d.file)),
+        ("drawn", Json::Bool(d.drawn)),
+        ("problems", strs(d.problems.iter().map(String::as_str))),
+        ("warnings", strs(d.warnings.iter().map(String::as_str))),
+        ("views", Json::Arr(views)),
+        ("w_nm", Json::Int(i128::from(d.w_nm))),
+        ("h_nm", Json::Int(i128::from(d.h_nm))),
+        ("footprints", count(d.footprints)),
+        ("pads", count(d.pads)),
+        (
+            "extra_footprints",
+            strs(d.extra_footprints.iter().map(String::as_str)),
+        ),
+        ("layers", strs(d.layers.iter().map(String::as_str))),
+    ])
 }
 
 /// A window as text (D11's `expect[].window`), for the page.
@@ -393,6 +536,8 @@ fn expect_json(map: &InspectMap, s: &Spec) -> Json {
 fn board_json(
     map: &InspectMap,
     drawings: &BTreeMap<String, schematic::Drawing>,
+    pcbs: &BTreeMap<String, pcb::Drawing>,
+    layouts: &BTreeMap<String, String>,
     i: &Inputs<'_>,
     image_warning: Option<&str>,
 ) -> Json {
@@ -413,6 +558,7 @@ fn board_json(
                 ("drawn", Json::Bool(d.drawn)),
                 ("problems", strs(d.problems.iter().map(String::as_str))),
                 ("warnings", strs(warnings)),
+                ("pcb", pcb_json(&b.name, pcbs.get(&b.name), layouts)),
                 (
                     "pages",
                     Json::Arr(
@@ -562,6 +708,7 @@ impl Prepared {
             token: token.clone(),
             board_json: self.board_json,
             sheets: self.sheets,
+            layouts: self.layouts,
             map: self.map,
             symbols: self.symbols,
             pin_names: src.pin_names,
@@ -672,7 +819,8 @@ mod tests {
     }
 
     /// `board.json`'s field set and determinism on E1's committed project
-    /// (drawn, seven pages, the image's file name, never a path).
+    /// (drawn, seven pages, the layout's two views (Amendment 3), the
+    /// image's file name, never a path).
     #[test]
     fn board_json_of_e1() {
         let dir =
@@ -715,7 +863,83 @@ mod tests {
             ["boards", "cpu", "expect", "nets", "parts", "pins", "schema"]
         );
         let b = &j.get("boards").unwrap().as_arr().unwrap()[0];
+        let bkeys: Vec<&str> = b
+            .as_obj()
+            .unwrap()
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(
+            bkeys,
+            ["board", "drawn", "ground", "pages", "pcb", "problems", "warnings"]
+        );
         assert_eq!(b.get("drawn").unwrap().as_bool(), Some(true));
+        // Amendment 3: the layout, drawn, both views served.
+        let pcb = b.get("pcb").unwrap();
+        let pkeys: Vec<&str> = pcb
+            .as_obj()
+            .unwrap()
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert_eq!(
+            pkeys,
+            [
+                "drawn",
+                "extra_footprints",
+                "file",
+                "footprints",
+                "h_nm",
+                "layers",
+                "pads",
+                "problems",
+                "views",
+                "w_nm",
+                "warnings",
+            ]
+        );
+        assert_eq!(pcb.get("drawn").unwrap().as_bool(), Some(true));
+        assert_eq!(
+            pcb.get("file").unwrap().as_str(),
+            Some("kicad/main/dial-me-spinner-main.kicad_pcb")
+        );
+        assert_eq!(pcb.get("footprints").unwrap().as_int(), Some(209));
+        assert_eq!(pcb.get("pads").unwrap().as_int(), Some(699));
+        assert_eq!(
+            pcb.get("extra_footprints").unwrap().as_arr().unwrap().len(),
+            8
+        );
+        assert!(pcb.get("problems").unwrap().as_arr().unwrap().is_empty());
+        let layers = pcb.get("layers").unwrap().as_arr().unwrap();
+        assert_eq!(layers.first().and_then(Json::as_str), Some("F.Cu"));
+        assert_eq!(layers.last().and_then(Json::as_str), Some("B.Cu"));
+        assert!(pcb.get("w_nm").unwrap().as_int().unwrap() > 0);
+        let views = pcb.get("views").unwrap().as_arr().unwrap();
+        let sides: Vec<(&str, &str)> = views
+            .iter()
+            .map(|v| {
+                (
+                    v.get("side").unwrap().as_str().unwrap(),
+                    v.get("svg").unwrap().as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sides,
+            [
+                ("top", "pcb/main/top.svg"),
+                ("bottom", "pcb/main/bottom.svg")
+            ]
+        );
+        assert_eq!(
+            p.layouts.keys().collect::<Vec<_>>(),
+            ["main/bottom", "main/top"]
+        );
+        for (k, svg) in &p.layouts {
+            let side = k.rsplit_once('/').unwrap().1;
+            assert!(svg.starts_with("<svg ") && svg.contains(&format!("data-side=\"{side}\"")));
+        }
+        assert_eq!(p.layouts, again.layouts);
         let pages = b.get("pages").unwrap().as_arr().unwrap();
         assert_eq!(pages.len(), 7);
         for (k, pg) in pages.iter().enumerate() {
@@ -758,6 +982,90 @@ mod tests {
         assert!(p.symbols.describe(0x37b4).is_some());
     }
 
+    /// Amendment 3 (review F8): a board of the project with no
+    /// `.kicad_pcb` next to its source has `pcb: null` in `board.json` and
+    /// no view, and its layout routes answer 404 (no socket: the routed
+    /// request through the server's own `route` and `respond`).
+    #[test]
+    fn board_without_a_layout() {
+        let from =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/dial-me-spinner");
+        let dir = std::env::temp_dir().join(format!("bb-inspect-nolayout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The project and its board, and nothing of KiCad's: the board is
+        // a table and has no layout.
+        for f in ["bb.toml", "board.bbm"] {
+            std::fs::copy(from.join(f), dir.join(f)).unwrap();
+        }
+        let scope = crate::elab::InspectScope::default();
+        let elf = from.join("firmware/prebuilt/led_rail.elf");
+        let i = Inputs {
+            project_dir: &dir,
+            target: "main:U10",
+            scope: &scope,
+            asserts: &[],
+            assert_nodes: &[],
+            binds: &[],
+            image: &elf,
+            duration: Time::from_ms(1),
+            quantum: Time::from_us(10),
+        };
+        let p = prepare(&i);
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = p.unwrap();
+        assert!(
+            p.layouts.is_empty(),
+            "{:?}",
+            p.layouts.keys().collect::<Vec<_>>()
+        );
+        let j = Json::parse(&p.board_json).unwrap();
+        let boards = j.get("boards").unwrap().as_arr().unwrap();
+        assert_eq!(boards.len(), 1);
+        let b = &boards[0];
+        assert_eq!(b.get("board").unwrap().as_str(), Some("main"));
+        assert!(
+            matches!(b.get("pcb"), Some(Json::Null)),
+            "{:?}",
+            b.get("pcb")
+        );
+        assert!(!p.board_json.contains(&*dir.to_string_lossy()));
+        const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+        let st = server::State {
+            token: TOKEN.to_string(),
+            board_json: p.board_json,
+            sheets: p.sheets,
+            layouts: p.layouts,
+            map: p.map,
+            symbols: p.symbols,
+            pin_names: Vec::new(),
+            quantum_ns: 10_000,
+            kernel: Arc::new(Mutex::new(KernelView::default())),
+            stop: None,
+            cpu: None,
+            gdb: None,
+            stopping: AtomicBool::new(false),
+            answered: AtomicU64::new(0),
+        };
+        for side in ["top", "bottom"] {
+            let head = format!(
+                "GET /{TOKEN}/pcb/main/{side}.svg HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n"
+            );
+            let (r, head_only) = server::route(head.as_bytes(), TOKEN).unwrap();
+            assert_eq!(r, server::Route::Pcb("main".into(), side.into()));
+            let reply = server::respond(&st, r, head_only);
+            assert!(
+                reply.starts_with(b"HTTP/1.1 404 "),
+                "{side}: {}",
+                String::from_utf8_lossy(&reply)
+            );
+        }
+        // The same state serves what it has (the board's JSON).
+        let head = format!("GET /{TOKEN}/board.json HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n");
+        let (r, head_only) = server::route(head.as_bytes(), TOKEN).unwrap();
+        assert!(server::respond(&st, r, head_only).starts_with(b"HTTP/1.1 200 "));
+    }
+
     /// The server end to end on a loopback port, with no engine: every
     /// route, the token, the host check, a long-poll that returns when
     /// the run ends, and a clean shutdown with the reply count.
@@ -769,6 +1077,9 @@ mod tests {
             outputs: Vec::new(),
             board_json: "{\"schema\":\"bb-inspect-board/0\"}\n".into(),
             sheets: [("main/1".to_string(), "<svg/>".to_string())]
+                .into_iter()
+                .collect(),
+            layouts: [("main/top".to_string(), "<svg class=\"pcb\"/>".to_string())]
                 .into_iter()
                 .collect(),
             symbols: crate::image::Symbols::default(),
@@ -807,6 +1118,14 @@ mod tests {
             .ends_with("{\"schema\":\"bb-inspect-board/0\"}\n"));
         assert!(get(&format!("/{token}/sheet/main/1.svg"), &h).ends_with("<svg/>"));
         assert!(get(&format!("/{token}/sheet/main/2.svg"), &h).starts_with("HTTP/1.1 404 "));
+        // Amendment 3: a layout's view; a side that is not drawn, a side
+        // that is not a side, and the route without the token are 404.
+        let top = get(&format!("/{token}/pcb/main/top.svg"), &h);
+        assert!(top.contains("Content-Type: image/svg+xml; charset=utf-8\r\n"));
+        assert!(top.ends_with("<svg class=\"pcb\"/>"));
+        assert!(get(&format!("/{token}/pcb/main/bottom.svg"), &h).starts_with("HTTP/1.1 404 "));
+        assert!(get(&format!("/{token}/pcb/main/left.svg"), &h).starts_with("HTTP/1.1 404 "));
+        assert!(get("/pcb/main/top.svg", &h).starts_with("HTTP/1.1 404 "));
         assert!(get("/board.json", &h).starts_with("HTTP/1.1 404 "));
         assert!(get(&format!("/{token}/"), "evil.example").starts_with("HTTP/1.1 421 "));
         assert!(get(&format!("/{token}/"), "localhost:1").starts_with("HTTP/1.1 200 "));
@@ -864,7 +1183,7 @@ mod tests {
         let polled = t.join().unwrap();
         assert!(t0.elapsed() < std::time::Duration::from_secs(2));
         assert!(polled.contains("\"state\":\"ended\""), "{polled}");
-        assert_eq!(n, 10, "every request answered, the long-poll included");
+        assert_eq!(n, 14, "every request answered, the long-poll included");
         // The idle connection was closed without a reply.
         let mut rest = Vec::new();
         let mut idle = idle;

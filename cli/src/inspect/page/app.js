@@ -1,9 +1,11 @@
-// The board inspector's page (ADR-017 D12). A client of three resources
-// and nothing else: board.json (static), one SVG per sheet (static, with a
-// stable id and an empty value slot per pin) and snapshot.json (the state
-// now). Every rule lives in bb: this page maps statuses to colours and
-// writes text into the slots. Text from the project goes into the DOM
-// through textContent only; the SVGs come from bb and contain no script.
+// The board inspector's page (ADR-017 D12). A client of bb's resources and
+// nothing else: board.json (static), one SVG per sheet (static, with a
+// stable id and an empty value slot per pin), two SVGs per layout
+// (Amendment 3: the front and the back, a pad per pin with its slot) and
+// snapshot.json (the state now). Every rule lives in bb: this page maps
+// statuses and values to colours and writes text into the slots. Text from
+// the project goes into the DOM through textContent only; the SVGs come
+// from bb and contain no script.
 'use strict';
 
 const GLYPH = { in: '\u2713', out: '\u2717', none: '' };
@@ -17,10 +19,25 @@ const S = {
   nets: new Map(), // net -> board.json net
   expect: new Map(), // name -> board.json expect
   svgs: new Map(), // route -> parsed <svg>
-  cur: null, // {board, sheet} (a page's key in board.json) or {board, table: true}
+  fullOf: new WeakMap(), // parsed <svg> -> its own whole viewBox, as served
+  // {board, sheet} (a page's key in board.json), {board, table: true} or
+  // {board, layout: true, side}
+  cur: null,
   view: null, // the viewBox {x, y, w, h}
-  full: null, // the sheet's whole viewBox
+  full: null, // the shown drawing's whole viewBox (from S.fullOf, never the current one)
   ended: false,
+  // The layout (Amendment 3).
+  side: 'top', // the view: 'top' (the front) or 'bottom' (the back, mirrored)
+  mode: 'status', // the colours: 'status' or 'voltage'
+  values: false, // the values switch (values show by themselves at 20 mm or less)
+  layerOff: new Set(), // `${board}/${layer}` switched off; the inner layers start off
+  layerSeen: new Set(), // boards whose layer switches were set up
+  lay: new WeakMap(), // layout <svg> -> its index (pads, copper by net)
+  top: 500000, // the voltage scale's top, uV
+  hl: null, // the highlighted net
+  sel: null, // the selection the side panel shows: {net, pin, what}
+  pinned: false, // a click holds the selection
+  dragged: false, // the last press panned (its click selects nothing)
 };
 
 const $ = (id) => document.getElementById(id);
@@ -116,9 +133,33 @@ function merge(a, b) {
   return { status: st, marks: [...marks].sort() };
 }
 
+function emptyView() {
+  return { text: '', uv: null, level: null, status: 'none', marks: [], why: '', tip: [] };
+}
+
+// A board net's value (D12), into v: a voltage, a level on a digital-only
+// net, or the reason it has none; and the tooltip's net line.
+function netValue(net, x, v) {
+  v.tip.push(`net ${net.net} (${net.scope.replace('_', ' ')})`);
+  const nv = x.nets.get(net.net);
+  if (net.scope === 'ground') {
+    v.uv = 0;
+    v.text = '0V';
+  } else if (net.scope === 'analog' && nv && nv.uv !== null) {
+    v.uv = nv.uv;
+    v.text = fmtV(nv.uv);
+  } else if (net.scope === 'digital_only' && nv && nv.level !== null) {
+    v.level = nv.level;
+    v.text = level(nv.level);
+  } else {
+    v.why = net.why || net.scope.replace('_', ' ');
+  }
+}
+
 // What one pin shows (D12): its label, value, level, status and tooltip.
+// A sheet's pin and the layout's pad of that pin both show this.
 function pinView(p, x) {
-  const v = { text: '', uv: null, level: null, status: 'none', marks: [], why: '', tip: [] };
+  const v = emptyView();
   v.tip.push(`${p.board}:${p.ref} pin ${p.pin}${p.name ? ' (' + p.name + ')' : ''}`);
   const net = p.net ? S.nets.get(p.net) : null;
   let st = null;
@@ -131,20 +172,7 @@ function pinView(p, x) {
       v.text = fmtV(pv.uv);
     }
   } else if (net) {
-    v.tip.push(`net ${net.net} (${net.scope.replace('_', ' ')})`);
-    const nv = x.nets.get(net.net);
-    if (net.scope === 'ground') {
-      v.uv = 0;
-      v.text = '0V';
-    } else if (net.scope === 'analog' && nv && nv.uv !== null) {
-      v.uv = nv.uv;
-      v.text = fmtV(nv.uv);
-    } else if (net.scope === 'digital_only' && nv && nv.level !== null) {
-      v.level = nv.level;
-      v.text = level(nv.level);
-    } else {
-      v.why = net.why || net.scope.replace('_', ' ');
-    }
+    netValue(net, x, v);
     st = x.status.get(net.net) || null;
   } else {
     v.why = 'no net';
@@ -182,6 +210,31 @@ function pinView(p, x) {
   if (p.net) {
     const hidden = S.board.pins.filter((h) => h.hidden && h.board === p.board && h.ref === p.ref && h.net === p.net && h.id !== p.id);
     for (const h of hidden) v.tip.push(`hidden pin ${h.pin}${h.name ? ' (' + h.name + ')' : ''} on the same net`);
+  }
+  if (!v.text && v.why) v.tip.push(`no value: ${v.why}`);
+  return v;
+}
+
+// What a net's copper shows on the layout (Amendment 3): the net's value
+// and status, with the expectations on the net in its tooltip. `name` is
+// a copper item's data-net: empty when it has no board net.
+function netView(name, x) {
+  const v = emptyView();
+  const net = name ? S.nets.get(name) : null;
+  if (!net) {
+    v.why = 'no net';
+    v.tip.push(name ? `${name}: not a net of board.bbm` : 'copper on no board net');
+    return v;
+  }
+  netValue(net, x, v);
+  if (v.uv !== null) v.tip.push(`value ${exactV(v.uv)} at ${fmtT(S.snap.kernel.t_fs)}`);
+  const m = merge(x.status.get(net.net) || null, null);
+  v.status = m.status;
+  v.marks = m.marks;
+  for (const e of S.board.expect) {
+    if (e.pin_id || !e.nets.includes(net.net)) continue;
+    const es = x.expect.get(e.name);
+    v.tip.push(`${e.name} (${e.kind}): ${es ? stateText(e, es) : 'no state'}`);
   }
   if (!v.text && v.why) v.tip.push(`no value: ${v.why}`);
   return v;
@@ -230,7 +283,9 @@ function slotOf(g) {
   return g.querySelector('text.pv');
 }
 
-function label(slot, p, v) {
+// Fill a value slot: its text and glyph, its status class, and the test
+// hooks of D12 (`id` is the pin's id, empty for a pad that is no pin's).
+function label(slot, id, net, v) {
   slot.textContent = v.text;
   const glyph = v.text ? GLYPH[v.status] + v.marks.map((m) => MARK[m]).join('') : '';
   if (glyph) {
@@ -240,8 +295,8 @@ function label(slot, p, v) {
     slot.appendChild(t);
   }
   slot.setAttribute('class', `pv st-${v.status}`);
-  slot.dataset.id = p.id;
-  slot.dataset.net = p.net || '';
+  slot.dataset.id = id;
+  slot.dataset.net = net || '';
   slot.dataset.uv = v.uv === null ? '' : String(v.uv);
   slot.dataset.level = v.level === null ? '' : String(v.level);
   slot.dataset.status = v.status;
@@ -257,14 +312,37 @@ function labelSheet() {
     const slot = slotOf(g);
     const p = S.pins.get(g.id);
     if (!slot || !p) continue;
-    label(slot, p, pinView(p, x));
+    label(slot, p.id, p.net, pinView(p, x));
   }
+}
+
+// The width the canvas shows of a view, in the drawing's units: the SVG
+// fits the view box into its own box keeping the aspect (the default
+// preserveAspectRatio, meet), so a box wider than the view's aspect shows
+// more than v.w across.
+function visibleW(v, box) {
+  const r = box.getBoundingClientRect();
+  return r.width > 0 && r.height > 0 ? Math.max(v.w, (v.h * r.width) / r.height) : v.w;
 }
 
 function setView(v) {
   S.view = v;
-  const svg = $('canvas').querySelector('svg');
+  const c = $('canvas');
+  const svg = c.querySelector('svg');
   if (svg) svg.setAttribute('viewBox', `${v.x} ${v.y} ${v.w} ${v.h}`);
+  const w = visibleW(v, svg || c);
+  // A test hook: the width the canvas shows, in the drawing's units (mm).
+  c.dataset.viewW = w.toFixed(3);
+  // On the layout, the values show when the canvas shows at most 20 mm
+  // across, or with the values switch (Amendment 3).
+  if (svg && svg.classList.contains('pcb')) svg.classList.toggle('pv-on', S.values || w <= 20);
+}
+
+// A served SVG's own view box, read once when it is parsed: setView
+// rewrites the attribute of the element it shows, which is the cached one.
+function boxOf(svg) {
+  const vb = svg.viewBox.baseVal;
+  return { x: vb.x, y: vb.y, w: vb.width, h: vb.height };
 }
 
 // KiCad's page number, for display only (it is free text and may be empty).
@@ -272,8 +350,19 @@ function pageLabel(pg) {
   return pg.page === '' ? '(no page number)' : pg.page;
 }
 
+// Leave the layout: its tools, side panel, legend and body hooks go, and
+// so does the selection.
+function leaveLayout(view) {
+  layoutChrome(false);
+  document.body.dataset.view = view;
+  S.sel = null;
+  S.pinned = false;
+  S.hl = null;
+}
+
 // A sheet that cannot be shown: the reason in the canvas, never silence.
 function sheetProblem(board, text) {
+  leaveLayout('problem');
   S.view = null;
   S.full = null;
   const p = el('p', 'hint sheet-problem', text);
@@ -285,6 +374,7 @@ function sheetProblem(board, text) {
 // Show the page whose key (board.json's pages[].sheet) is `sheet`.
 async function showSheet(board, sheet) {
   $('sheet-note').hidden = true;
+  leaveLayout('sheet');
   const b = S.board.boards.find((x) => x.board === board);
   const pg = b && b.pages.find((x) => x.sheet === sheet);
   if (!pg || !pg.svg) {
@@ -314,14 +404,14 @@ async function showSheet(board, sheet) {
     svg = document.importNode(doc.documentElement, true);
     svg.removeAttribute('width');
     svg.removeAttribute('height');
+    S.fullOf.set(svg, boxOf(svg));
     S.svgs.set(pg.svg, svg);
   }
   // Another sheet was chosen while this one loaded.
   if (!S.cur || S.cur.board !== board || S.cur.sheet !== sheet) return;
   const c = $('canvas');
   c.replaceChildren(svg);
-  const vb = svg.viewBox.baseVal;
-  S.full = { x: vb.x, y: vb.y, w: vb.width, h: vb.height };
+  S.full = { ...S.fullOf.get(svg) };
   setView({ ...S.full });
   $('sheet-title').textContent = `${board}: ${what}`;
   markTabs();
@@ -346,6 +436,7 @@ function followSheetLink(board, number) {
 }
 
 function showTable(board) {
+  leaveLayout('table');
   S.cur = { board, table: true };
   const b = S.board.boards.find((x) => x.board === board);
   $('sheet-title').textContent = `${board}: a table (the schematic is not drawn)`;
@@ -403,7 +494,10 @@ function labelTable() {
 
 function markTabs() {
   for (const b of $('tabs').querySelectorAll('button')) {
-    const on = S.cur && b.dataset.board === S.cur.board && (S.cur.table ? b.dataset.table === '1' : b.dataset.sheet === S.cur.sheet);
+    let same = b.dataset.sheet === (S.cur && S.cur.sheet);
+    if (S.cur && S.cur.table) same = b.dataset.table === '1';
+    else if (S.cur && S.cur.layout) same = b.dataset.layout === '1';
+    const on = S.cur && b.dataset.board === S.cur.board && same;
     b.classList.toggle('on', !!on);
   }
 }
@@ -432,9 +526,449 @@ function buildTabs() {
       btn.addEventListener('click', () => showTable(b.board));
       box.appendChild(btn);
     }
+    // Amendment 3: the layout, after the sheets.
+    if (b.pcb) {
+      const btn = el('button', 'tab', b.pcb.drawn ? 'layout' : 'layout (not drawn)');
+      btn.type = 'button';
+      btn.title = b.pcb.file;
+      btn.dataset.board = b.board;
+      btn.dataset.layout = '1';
+      btn.addEventListener('click', () => showLayout(b.board));
+      box.appendChild(btn);
+    } else {
+      box.appendChild(el('div', 'hint', "no layout: no .kicad_pcb next to the board's KiCad source"));
+    }
     for (const w of b.warnings) box.appendChild(el('div', 'hint', w));
+    if (b.pcb) for (const w of b.pcb.warnings) box.appendChild(el('div', 'hint', `layout: ${w}`));
     tabs.appendChild(box);
   }
+}
+
+// --- The layout (ADR-017 Amendment 3): the board from the front or the
+// back, its pads labelled like the pins on the sheets, its copper coloured
+// by its net's status or voltage.
+
+function layoutOf(board) {
+  const b = S.board.boards.find((x) => x.board === board);
+  return b ? b.pcb : null;
+}
+
+// The hatch patterns of a digital-only level (light 0, dark 1), made
+// through the DOM: the CSP allows no inline style, and the stylesheet
+// paints with them by class.
+function addHatch(svg) {
+  if (svg.querySelector('pattern#bb-hatch-0')) return;
+  // The SVG's own namespace (no URL is written into the page's assets).
+  const ns = svg.namespaceURI;
+  const defs = document.createElementNS(ns, 'defs');
+  for (const [k, bg, ink] of [
+    [0, '#eef1f4', '#8c959f'],
+    [1, '#6e7781', '#24292f'],
+  ]) {
+    const p = document.createElementNS(ns, 'pattern');
+    p.setAttribute('id', `bb-hatch-${k}`);
+    p.setAttribute('patternUnits', 'userSpaceOnUse');
+    p.setAttribute('width', '0.5');
+    p.setAttribute('height', '0.5');
+    p.setAttribute('patternTransform', 'rotate(45)');
+    const back = document.createElementNS(ns, 'rect');
+    back.setAttribute('width', '0.5');
+    back.setAttribute('height', '0.5');
+    back.setAttribute('fill', bg);
+    const line = document.createElementNS(ns, 'rect');
+    line.setAttribute('width', '0.2');
+    line.setAttribute('height', '0.5');
+    line.setAttribute('fill', ink);
+    p.append(back, line);
+    defs.appendChild(p);
+  }
+  svg.insertBefore(defs, svg.firstChild);
+}
+
+// The layout SVG's index, built once: its pads and its other copper
+// (zones, tracks, vias and copper graphics) by net, with each painted
+// element's own classes.
+function indexLayout(svg) {
+  const lay = { pads: [], copper: new Map(), base: new Map() };
+  for (const g of svg.querySelectorAll('g.pad')) {
+    const cu = [...g.querySelectorAll('.cu')];
+    for (const e of cu) lay.base.set(e, e.getAttribute('class') || '');
+    const slot = g.querySelector('text.pv');
+    lay.pads.push({
+      g,
+      cu,
+      slot,
+      size: slot ? Number(slot.getAttribute('font-size')) : 0,
+      chord: chordOf(cu[0], slot),
+      net: g.getAttribute('data-net') || '',
+      pin: g.getAttribute('data-pin') || '',
+    });
+  }
+  for (const e of svg.querySelectorAll('.zone, .trk, .via, .cug')) {
+    lay.base.set(e, e.getAttribute('class') || '');
+    const n = e.getAttribute('data-net') || '';
+    if (!lay.copper.has(n)) lay.copper.set(n, []);
+    lay.copper.get(n).push(e);
+  }
+  return lay;
+}
+
+// A pad's width along its value's line: the chord through the copper's
+// centre (where the slot is) along the slot's x axis, which the renderer
+// turns upright, from the copper's own size. The slot's transform rotates
+// and mirrors only, so its axis needs no trigonometry. 0 without copper.
+function chordOf(cu, slot) {
+  if (!cu || !slot) return 0;
+  if (cu.tagName.toLowerCase() === 'circle') return 2 * cu.r.baseVal.value;
+  const t = slot.transform.baseVal.consolidate();
+  const ux = Math.abs(t ? t.matrix.a : 1);
+  const uy = Math.abs(t ? t.matrix.b : 0);
+  const k = Math.hypot(ux, uy) || 1;
+  const hw = cu.width.baseVal.value / 2;
+  const hh = cu.height.baseVal.value / 2;
+  return 2 * Math.min(ux > 1e-9 ? (hw * k) / ux : Infinity, uy > 1e-9 ? (hh * k) / uy : Infinity);
+}
+
+// A value text fits its pad: the renderer's size (half the pad's smaller
+// side), made smaller where the text with its glyph would be wider than
+// the pad (a monospace advance of 0.602 em, with a margin), so that the
+// values of neighbouring pads never run into each other.
+const ADVANCE_EM = 0.65;
+function fitSlot(p) {
+  const n = p.slot.textContent.length;
+  const fit = n && p.chord ? (0.95 * p.chord) / (ADVANCE_EM * n) : p.size;
+  p.slot.setAttribute('font-size', String(Math.min(p.size, fit)));
+}
+
+// The voltage scale's top: the highest analog value on the board now,
+// rounded up to 0.5 V (at least 0.5 V).
+function scaleTop(board, x) {
+  let hi = 0;
+  for (const n of S.board.nets) {
+    if (n.board !== board || n.scope !== 'analog') continue;
+    const v = x.nets.get(n.net);
+    if (v && v.uv !== null && v.uv > hi) hi = v.uv;
+  }
+  return Math.max(1, Math.ceil(hi / 500000)) * 500000;
+}
+
+// One of the ramp's 13 bins: 0 V and below in the lightest, the top in the
+// darkest.
+function bin(uv, top) {
+  if (uv <= 0) return 0;
+  return Math.min(12, Math.floor((uv * 13) / top));
+}
+
+// A view's paint class in the current mode.
+function paintOf(v, top) {
+  if (S.mode === 'status') return `st-${v.status}`;
+  if (v.uv !== null) return `vb-${bin(v.uv, top)}`;
+  if (v.level !== null) return `vd-${v.level}`;
+  return 'vn';
+}
+
+function fmtScale(uv) {
+  return `${uv / 1e6} V`;
+}
+
+// The body hooks, the toolbar's switches and the legend of the layout.
+function layoutChrome(on) {
+  const body = document.body;
+  $('pcb-tools').hidden = !on;
+  $('pcb-box').hidden = !on;
+  const volt = on && S.mode === 'voltage';
+  $('legend').hidden = volt;
+  $('legend-v').hidden = !volt;
+  if (on) {
+    body.dataset.view = 'layout';
+    body.dataset.pcbMode = S.mode;
+    body.dataset.pcbSide = S.side;
+  } else {
+    delete body.dataset.pcbMode;
+    delete body.dataset.pcbSide;
+  }
+  const pressed = [
+    ['side-top', S.side === 'top'],
+    ['side-bottom', S.side === 'bottom'],
+    ['mode-status', S.mode === 'status'],
+    ['mode-voltage', S.mode === 'voltage'],
+  ];
+  for (const [id, p] of pressed) $(id).setAttribute('aria-pressed', p ? 'true' : 'false');
+  $('values').checked = S.values;
+  $('fit').title = on ? 'Fit the board to the window' : 'Fit the sheet to the window';
+}
+
+// The layer switches: the board's copper layers in stack order, then Fab
+// and the references. The inner layers start off.
+function buildLayers(board, pcb, svg) {
+  const box = $('layers');
+  box.replaceChildren();
+  let names = pcb.layers || [];
+  if (!names.length) {
+    names = [...svg.querySelectorAll('g.layer')].map((g) => g.getAttribute('data-layer') || '').filter((n) => n.endsWith('.Cu'));
+  }
+  if (!S.layerSeen.has(board)) {
+    S.layerSeen.add(board);
+    for (const n of names) if (n !== 'F.Cu' && n !== 'B.Cu') S.layerOff.add(`${board}/${n}`);
+  }
+  const sw = (key, text, title) => {
+    const l = el('label', 'chk');
+    l.title = title;
+    const i = el('input');
+    i.type = 'checkbox';
+    i.checked = !S.layerOff.has(`${board}/${key}`);
+    i.dataset.layer = key;
+    i.addEventListener('change', () => {
+      if (i.checked) S.layerOff.delete(`${board}/${key}`);
+      else S.layerOff.add(`${board}/${key}`);
+      applyLayers(board);
+    });
+    l.append(i, document.createTextNode(' ' + text));
+    box.appendChild(l);
+  };
+  for (const n of names) sw(n, n, `The copper layer ${n}`);
+  sw('Fab', 'Fab', 'The fabrication layers (part outlines)');
+  sw('refs', 'refs', 'The references');
+}
+
+// The values show on one copper layer, the nearest one shown (drawn last:
+// F.Cu from the front, B.Cu from the back, unless it is switched off), so
+// that a value of the far side never stands over a near pad (class
+// pv-layer).
+function applyLayers(board) {
+  const svg = $('canvas').querySelector('svg.pcb');
+  if (!svg) return;
+  let near = null;
+  for (const g of svg.querySelectorAll('g.layer')) {
+    const n = g.getAttribute('data-layer') || '';
+    const key = n.endsWith('.Fab') ? 'Fab' : n;
+    const off = S.layerOff.has(`${board}/${key}`);
+    g.classList.toggle('off', off);
+    g.classList.remove('pv-layer');
+    if (n.endsWith('.Cu') && !off) near = g;
+  }
+  if (near) near.classList.add('pv-layer');
+}
+
+// A layout that is not drawn: its reasons in place of the drawing.
+function layoutProblem(board, pcb) {
+  S.view = null;
+  S.full = null;
+  const wrap = el('div', 'table-wrap pcb-problem');
+  wrap.appendChild(el('p', 'hint', `The layout ${pcb.file} is not drawn, because:`));
+  const ul = el('ul', 'problems');
+  for (const pr of pcb.problems) ul.appendChild(el('li', '', pr));
+  wrap.appendChild(ul);
+  if (pcb.warnings.length) {
+    wrap.appendChild(el('p', 'hint', 'Warnings:'));
+    const w = el('ul', 'problems');
+    for (const x of pcb.warnings) w.appendChild(el('li', '', x));
+    wrap.appendChild(w);
+  }
+  $('canvas').replaceChildren(wrap);
+  $('sheet-title').textContent = `${board}: the layout is not drawn`;
+  markTabs();
+}
+
+// Show a board's layout from the current side (or `side`). Switching the
+// side keeps the same part of the board in view (the back is mirrored).
+async function showLayout(board, side) {
+  $('sheet-note').hidden = true;
+  $('tip').hidden = true;
+  const pcb = layoutOf(board);
+  if (!pcb) {
+    sheetProblem(board, 'this board has no layout');
+    return;
+  }
+  if (!(S.cur && S.cur.layout && S.cur.board === board)) {
+    S.sel = null;
+    S.pinned = false;
+    S.hl = null;
+  }
+  if (side) S.side = side;
+  S.cur = { board, layout: true, side: S.side };
+  layoutChrome(true);
+  if (!pcb.drawn) {
+    layoutProblem(board, pcb);
+    return;
+  }
+  const want = S.side;
+  const view = pcb.views.find((v) => v.side === want);
+  const what = `layout, ${want === 'top' ? 'front' : 'back (mirrored)'} (${pcb.file})`;
+  if (!view || !view.svg) {
+    sheetProblem(board, `no ${want} view of the layout`);
+    return;
+  }
+  let svg = S.svgs.get(view.svg);
+  if (!svg) {
+    let r;
+    try {
+      r = await fetch(view.svg, { cache: 'no-store' });
+    } catch (e) {
+      sheetProblem(board, `${what} could not be loaded: the inspector is gone`);
+      return;
+    }
+    if (!r.ok) {
+      sheetProblem(board, `${what} could not be loaded: the inspector answered ${r.status}`);
+      return;
+    }
+    const doc = new DOMParser().parseFromString(await r.text(), 'image/svg+xml');
+    if (doc.querySelector('parsererror')) {
+      sheetProblem(board, `${what} could not be loaded: its SVG does not parse`);
+      return;
+    }
+    svg = document.importNode(doc.documentElement, true);
+    svg.removeAttribute('width');
+    svg.removeAttribute('height');
+    S.fullOf.set(svg, boxOf(svg));
+    addHatch(svg);
+    S.svgs.set(view.svg, svg);
+    S.lay.set(svg, indexLayout(svg));
+  }
+  // Another view was chosen while this one loaded.
+  if (!S.cur || !S.cur.layout || S.cur.board !== board || S.side !== want) return;
+  // The view to keep: the drawing on the canvas now, when it is this
+  // board's layout, with its side as the drawing itself says (the side
+  // asked last may still be loading) and its own whole box.
+  const shown = $('canvas').querySelector('svg.pcb');
+  const prev =
+    shown && shown.getAttribute('data-board') === board && S.view && S.full
+      ? { side: shown.getAttribute('data-side'), v: { ...S.view }, full: { ...S.full } }
+      : null;
+  $('canvas').replaceChildren(svg);
+  buildLayers(board, pcb, svg);
+  applyLayers(board);
+  S.full = { ...S.fullOf.get(svg) };
+  if (prev && prev.side !== want) {
+    // The back mirrors the front about the box's vertical centre line.
+    const mid2 = 2 * prev.full.x + prev.full.w;
+    setView({ x: mid2 - prev.v.x - prev.v.w, y: prev.v.y, w: prev.v.w, h: prev.v.h });
+  } else if (prev) setView(prev.v);
+  else setView({ ...S.full });
+  $('sheet-title').textContent = `${board}: ${what}`;
+  markTabs();
+  setHl(S.hl);
+  labelLayout();
+}
+
+// Colour the layout and fill its value slots from the snapshot.
+function labelLayout() {
+  const svg = $('canvas').querySelector('svg.pcb');
+  const lay = svg && S.lay.get(svg);
+  if (!lay || !S.snap || !S.cur || !S.cur.layout) return;
+  const x = idx();
+  const top = scaleTop(S.cur.board, x);
+  S.top = top;
+  $('tick-mid').textContent = fmtScale(top / 2);
+  $('tick-top').textContent = fmtScale(top);
+  const paint = (e, c) => e.setAttribute('class', `${lay.base.get(e)} ${c}`);
+  for (const p of lay.pads) {
+    const pin = p.pin ? S.pins.get(p.pin) : null;
+    const v = pin ? pinView(pin, x) : netView(p.net, x);
+    const c = paintOf(v, top);
+    for (const e of p.cu) paint(e, c);
+    if (p.slot) {
+      label(p.slot, pin ? pin.id : '', pin ? pin.net : p.net, v);
+      fitSlot(p);
+    }
+  }
+  for (const [net, els] of lay.copper) {
+    const c = paintOf(netView(net, x), top) + (S.hl && net === S.hl ? ' hl' : '');
+    for (const e of els) paint(e, c);
+  }
+  // A test hook: labelled from this snapshot, in this mode.
+  svg.setAttribute('data-labelled', `${S.snap.kernel.gen} ${S.mode}`);
+  showSel();
+}
+
+// Highlight a net's copper (class hl); the rest fades.
+function setHl(net) {
+  S.hl = net || null;
+  const svg = $('canvas').querySelector('svg.pcb');
+  const lay = svg && S.lay.get(svg);
+  if (!lay) return;
+  for (const e of [...svg.querySelectorAll('.hl')]) e.classList.remove('hl');
+  svg.classList.toggle('hl-on', !!S.hl);
+  if (!S.hl) return;
+  for (const e of lay.copper.get(S.hl) || []) e.classList.add('hl');
+  for (const p of lay.pads) if (p.net === S.hl) p.g.classList.add('hl');
+}
+
+// What a pointer is on: a pad (its pin, if any) or another copper item.
+function selOf(target) {
+  if (!target || !target.closest) return null;
+  const g = target.closest('svg.pcb g.pad');
+  if (g) {
+    return {
+      net: g.getAttribute('data-net') || '',
+      pin: g.getAttribute('data-pin') || '',
+      what: `pad ${g.getAttribute('data-ref')} ${g.getAttribute('data-pad')}`,
+    };
+  }
+  const c = target.closest('svg.pcb .trk, svg.pcb .zone, svg.pcb .via, svg.pcb .cug');
+  if (!c) return null;
+  const is = (k) => c.classList.contains(k);
+  const kind = is('trk') ? 'track' : is('via') ? 'via' : is('cug') ? 'copper shape' : 'zone';
+  const layer = c.closest('g.layer');
+  return { net: c.getAttribute('data-net') || '', pin: '', what: `${kind}${layer ? ' on ' + layer.getAttribute('data-layer') : ''}` };
+}
+
+function selKey(s) {
+  return s ? `${s.what}|${s.net}|${s.pin}` : '';
+}
+
+function select(s) {
+  S.sel = s;
+  setHl(s ? s.net : null);
+  showSel();
+}
+
+// The side panel's lines for the selection: a pad of a part pin shows its
+// pin's tooltip (D12), other copper its net's.
+function showSel() {
+  const ul = $('pcb-info');
+  ul.replaceChildren();
+  const s = S.sel;
+  if (!s || !S.snap) {
+    ul.appendChild(el('li', 'hint', 'nothing selected'));
+    return;
+  }
+  const x = idx();
+  const p = s.pin ? S.pins.get(s.pin) : null;
+  const v = p ? pinView(p, x) : netView(s.net, x);
+  const lines = [...(s.what ? [s.what] : []), ...v.tip];
+  if (S.mode === 'voltage') {
+    if (v.uv !== null) {
+      const neg = v.uv < 0 ? '; negative: shown as 0 V' : '';
+      lines.push(`colour: step ${bin(v.uv, S.top) + 1} of 13 on the scale from 0 V to ${fmtScale(S.top)}${neg}`);
+    } else if (v.level !== null) lines.push(`colour: the hatch of digital ${v.level}`);
+    else lines.push('colour: grey, no value');
+  }
+  for (const l of lines) ul.appendChild(el('li', '', l));
+}
+
+function setSide(side) {
+  if (S.side === side) return;
+  S.side = side;
+  if (S.cur && S.cur.layout) showLayout(S.cur.board);
+  else layoutChrome(false);
+}
+
+function setMode(mode) {
+  if (S.mode === mode) return;
+  S.mode = mode;
+  if (S.cur && S.cur.layout) {
+    layoutChrome(true);
+    labelLayout();
+  }
+}
+
+// The net list's "layout" link: the layout, with the net held selected.
+async function gotoLayout(board, net) {
+  if (!(S.cur && S.cur.layout && S.cur.board === board)) await showLayout(board);
+  if (!(S.cur && S.cur.layout && S.cur.board === board)) return;
+  S.pinned = true;
+  select({ net, pin: '', what: '' });
 }
 
 // --- The side panel and the header.
@@ -548,6 +1082,15 @@ function renderNets() {
       btn.addEventListener('click', () => showSheet(b, key));
       li.appendChild(btn);
     }
+    const pcb = layoutOf(n.board);
+    if (pcb && pcb.drawn) {
+      const btn = el('button', 'goto', 'layout');
+      btn.type = 'button';
+      btn.title = 'Show the net on the layout';
+      btn.dataset.net = n.net;
+      btn.addEventListener('click', () => gotoLayout(n.board, n.net));
+      li.appendChild(btn);
+    }
     ul.appendChild(li);
   }
   if (hits.length > 200) ul.appendChild(el('li', 'hint', `and ${hits.length - 200} more`));
@@ -569,6 +1112,7 @@ function render() {
   renderNets();
   renderProblems();
   if (S.cur && S.cur.table) labelTable();
+  else if (S.cur && S.cur.layout) labelLayout();
   else labelSheet();
 }
 
@@ -617,7 +1161,7 @@ async function poll() {
   }
 }
 
-// --- Pan, zoom, tooltips, sheet links.
+// --- Pan, zoom, tooltips, sheet links, the layout's selection.
 
 // Zoom by f about the sheet point (ux, uy), in the sheet's own units (the
 // view's centre by default). The point stays where it is on the screen: the
@@ -650,17 +1194,41 @@ function wire() {
     },
     { passive: false },
   );
+  // A press pans once it has moved 3 px; only then is the pointer captured,
+  // so a click without a move reaches what it is on (a sheet link, the
+  // layout's copper). A press ends wherever its button is released (the
+  // window's listeners: before the capture, the release can be outside the
+  // canvas), and a move with the button up drops a press whose release
+  // was not seen, so no hover ever pans.
   let drag = null;
   c.addEventListener('pointerdown', (ev) => {
     if (!S.view || ev.button !== 0) return;
-    drag = { x: ev.clientX, y: ev.clientY, v: { ...S.view } };
-    c.setPointerCapture(ev.pointerId);
+    drag = { x: ev.clientX, y: ev.clientY, v: { ...S.view }, id: ev.pointerId, moved: false };
+    S.dragged = false;
   });
   c.addEventListener('pointermove', (ev) => {
+    if (drag && (ev.buttons & 1) === 0) drag = null;
     if (drag) {
-      const r = c.getBoundingClientRect();
-      const k = Math.max(drag.v.w / r.width, drag.v.h / r.height);
-      setView({ ...drag.v, x: drag.v.x - (ev.clientX - drag.x) * k, y: drag.v.y - (ev.clientY - drag.y) * k });
+      if (!drag.moved && Math.abs(ev.clientX - drag.x) + Math.abs(ev.clientY - drag.y) > 3) {
+        drag.moved = true;
+        try {
+          c.setPointerCapture(drag.id);
+        } catch (e) {
+          // The pointer is gone; the pan still follows its moves.
+        }
+      }
+      if (drag.moved) {
+        const r = c.getBoundingClientRect();
+        const k = Math.max(drag.v.w / r.width, drag.v.h / r.height);
+        setView({ ...drag.v, x: drag.v.x - (ev.clientX - drag.x) * k, y: drag.v.y - (ev.clientY - drag.y) * k });
+        return;
+      }
+    }
+    if (S.cur && S.cur.layout) {
+      $('tip').hidden = true;
+      if (S.pinned || !S.snap) return;
+      const s = selOf(ev.target);
+      if (selKey(s) !== selKey(S.sel)) select(s);
       return;
     }
     const g = ev.target.closest && ev.target.closest('g.pin');
@@ -675,21 +1243,48 @@ function wire() {
     tip.style.left = `${Math.min(ev.clientX + 14, window.innerWidth - 360)}px`;
     tip.style.top = `${Math.min(ev.clientY + 14, window.innerHeight - 160)}px`;
   });
-  const end = () => {
+  // Once per press: the click that follows a pan selects nothing.
+  const end = (ev) => {
+    if (!drag || ev.pointerId !== drag.id) return;
+    S.dragged = drag.moved;
     drag = null;
   };
-  c.addEventListener('pointerup', end);
-  c.addEventListener('pointercancel', end);
+  window.addEventListener('pointerup', end);
+  window.addEventListener('pointercancel', end);
+  c.addEventListener('lostpointercapture', end);
   c.addEventListener('pointerleave', () => {
     $('tip').hidden = true;
+    if (S.cur && S.cur.layout && !S.pinned && S.sel) select(null);
   });
   c.addEventListener('click', (ev) => {
+    if (S.dragged) {
+      S.dragged = false;
+      return;
+    }
+    if (S.cur && S.cur.layout) {
+      // A click holds the selection of what it is on; on the bare board,
+      // it clears it.
+      const s = selOf(ev.target);
+      S.pinned = !!s;
+      select(s);
+      return;
+    }
     const a = ev.target.closest && ev.target.closest('a.sheetlink');
     if (!a) return;
     ev.preventDefault();
     if (S.cur) followSheetLink(S.cur.board, a.getAttribute('data-page'));
   });
+  $('side-top').addEventListener('click', () => setSide('top'));
+  $('side-bottom').addEventListener('click', () => setSide('bottom'));
+  $('mode-status').addEventListener('click', () => setMode('status'));
+  $('mode-voltage').addEventListener('click', () => setMode('voltage'));
+  $('values').addEventListener('change', () => {
+    S.values = $('values').checked;
+    if (S.view) setView(S.view);
+  });
   $('fit').addEventListener('click', () => S.full && setView({ ...S.full }));
+  // The canvas's size decides how much of the view it shows (the 20 mm rule).
+  window.addEventListener('resize', () => S.view && setView(S.view));
   $('zoom-in').addEventListener('click', () => zoom(1 / 1.5));
   $('zoom-out').addEventListener('click', () => zoom(1.5));
   $('search').addEventListener('input', () => S.snap && renderNets());

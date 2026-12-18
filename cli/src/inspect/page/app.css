@@ -373,3 +373,332 @@ g.pin:hover text.pv {
   font-size: 12px;
   pointer-events: none;
 }
+
+/* The layout (ADR-017 Amendment 3). Status mode: the D12 colours for a net
+   or pin with a status, otherwise a neutral copper tone per side (front a
+   warm tan, back a cool grey-blue, inner layers a stone grey; never green
+   or red). Voltage mode: a 13-bin sequential blue ramp from light (0 V) to
+   dark (the scale's top), a hatch for a digital-only level, grey for no
+   value. Every paint is a class (st-*, vb-*, vd-*, vn) that the page sets;
+   value text keeps the normal ink. */
+
+:root {
+  --cu-front: #d2b48c;
+  --cu-back: #9fb2c8;
+  --cu-inner: #c3beb2;
+  --c-substrate: #f4f2ec;
+  --c-outline: #444c56;
+  --c-novalue: #b9bec4;
+}
+
+.st-in {
+  --paint: var(--c-in);
+}
+
+.st-out {
+  --paint: var(--c-out);
+}
+
+.st-none {
+  --paint: var(--cu-inner);
+}
+
+g.layer[data-layer="F.Cu"] .st-none {
+  --paint: var(--cu-front);
+}
+
+g.layer[data-layer="B.Cu"] .st-none {
+  --paint: var(--cu-back);
+}
+
+.cu-f {
+  --paint: var(--cu-front);
+}
+
+.cu-b {
+  --paint: var(--cu-back);
+}
+
+.cu-i {
+  --paint: var(--cu-inner);
+}
+
+.vb-0 { --paint: #cce3fd; }
+.vb-1 { --paint: #b6d5f8; }
+.vb-2 { --paint: #9dc8f7; }
+.vb-3 { --paint: #84b9f3; }
+.vb-4 { --paint: #6aabf1; }
+.vb-5 { --paint: #519ced; }
+.vb-6 { --paint: #338ced; }
+.vb-7 { --paint: #257de0; }
+.vb-8 { --paint: #2370cd; }
+.vb-9 { --paint: #1b64be; }
+.vb-10 { --paint: #1757ac; }
+.vb-11 { --paint: #0f4a96; }
+.vb-12 { --paint: #0e3d7e; }
+
+.vn {
+  --paint: var(--c-novalue);
+}
+
+.canvas > svg.pcb {
+  background: var(--c-substrate);
+}
+
+svg.pcb .cu,
+svg.pcb .zone,
+svg.pcb .via {
+  fill: var(--paint, var(--cu-inner));
+  stroke: none;
+}
+
+svg.pcb .trk {
+  fill: none;
+  stroke: var(--paint, var(--cu-inner));
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* A digital-only level: the hatch patterns the page adds to each layout
+   (bb-hatch-0 light, bb-hatch-1 dark). */
+svg.pcb .cu.vd-0,
+svg.pcb .zone.vd-0,
+svg.pcb .via.vd-0 {
+  fill: url(#bb-hatch-0);
+}
+
+svg.pcb .cu.vd-1,
+svg.pcb .zone.vd-1,
+svg.pcb .via.vd-1 {
+  fill: url(#bb-hatch-1);
+}
+
+svg.pcb .trk.vd-0 {
+  stroke: url(#bb-hatch-0);
+}
+
+svg.pcb .trk.vd-1 {
+  stroke: url(#bb-hatch-1);
+}
+
+/* A copper graphic (a shape drawn on a copper layer, with its net): its
+   outline painted like a track, and its area like a zone unless the
+   drawing leaves it open (the renderer writes fill="none" on a shape the
+   file does not fill, and nothing on one it fills). */
+svg.pcb .cug {
+  fill: none;
+  stroke: var(--paint, var(--cu-inner));
+}
+
+svg.pcb .cug:not([fill="none"]) {
+  fill: var(--paint, var(--cu-inner));
+}
+
+svg.pcb .cug.vd-0 {
+  stroke: url(#bb-hatch-0);
+}
+
+svg.pcb .cug.vd-1 {
+  stroke: url(#bb-hatch-1);
+}
+
+svg.pcb .cug.vd-0:not([fill="none"]) {
+  fill: url(#bb-hatch-0);
+}
+
+svg.pcb .cug.vd-1:not([fill="none"]) {
+  fill: url(#bb-hatch-1);
+}
+
+/* A drill hole is drawn over its via or pad but never takes the pointer:
+   a hover or click there reaches the via or the pad's copper beneath. */
+svg.pcb .hole {
+  fill: #ffffff;
+  stroke: none;
+  pointer-events: none;
+}
+
+svg.pcb .outline {
+  fill: none;
+  stroke: var(--c-outline);
+}
+
+/* The Fab graphics: outlines, and the shapes the file fills keep the
+   renderer's fill (their fill attribute; the others take the group's
+   fill="none"). */
+svg.pcb .fab {
+  stroke: #8c959f;
+}
+
+svg.pcb .fab:not([fill]) {
+  fill: none;
+}
+
+svg.pcb text.ref {
+  fill: var(--c-muted);
+  stroke: none;
+}
+
+svg.pcb g.layer.off {
+  display: none;
+}
+
+/* Values: in the normal ink with a halo, never in a series colour; shown
+   when the view is at most 20 mm across or with the values switch, on the
+   nearest copper layer shown (pv-layer, set by the page). */
+svg.pcb text.pv {
+  display: none;
+  fill: var(--c-text);
+  stroke: #ffffff;
+  stroke-width: 0.22em;
+}
+
+svg.pcb.pv-on g.layer.pv-layer text.pv {
+  display: inline;
+}
+
+/* With the values shown, the Fab lines and the references (drawn after
+   the copper) fade, so that none crosses a value. */
+svg.pcb.pv-on g.layer[data-layer$=".Fab"],
+svg.pcb.pv-on g.layer[data-layer="refs"] {
+  opacity: 0.3;
+}
+
+/* Highlighting: the selected net's copper stays, the rest fades. */
+svg.pcb.hl-on .zone:not(.hl),
+svg.pcb.hl-on .trk:not(.hl),
+svg.pcb.hl-on .via:not(.hl),
+svg.pcb.hl-on .cug:not(.hl),
+svg.pcb.hl-on g.pad:not(.hl) {
+  opacity: 0.25;
+}
+
+svg.pcb g.pad.hl .cu {
+  stroke: var(--c-accent);
+  stroke-width: 0.06px;
+}
+
+svg.pcb g.pad,
+svg.pcb .trk,
+svg.pcb .zone,
+svg.pcb .via,
+svg.pcb .cug {
+  cursor: pointer;
+}
+
+/* The references, the Fab graphics and the outline never take the
+   pointer: a hover reaches the copper under them. */
+svg.pcb text.ref,
+svg.pcb .fab,
+svg.pcb .outline {
+  pointer-events: none;
+}
+
+/* The toolbar's layout controls. */
+.pcb-tools {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: 8px;
+}
+
+.seg {
+  display: inline-flex;
+}
+
+.toolbar .seg-b {
+  border-radius: 0;
+  margin-left: -1px;
+}
+
+.toolbar .seg-b:first-child {
+  border-radius: 4px 0 0 4px;
+  margin-left: 0;
+}
+
+.toolbar .seg-b:last-child {
+  border-radius: 0 4px 4px 0;
+}
+
+.toolbar .seg-b[aria-pressed="true"] {
+  border-color: var(--c-accent);
+  background: #ddf4ff;
+  position: relative;
+}
+
+.chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--c-muted);
+  white-space: nowrap;
+}
+
+.layers {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* The legends: the copper tones only on the layout, where they take the
+   place of the grey of no applying expectation; the ramp with its ticks at
+   0, the middle and the top. */
+body:not([data-view="layout"]) .pcb-only,
+body[data-view="layout"] .sheet-only {
+  display: none;
+}
+
+.sw.cu-f,
+.sw.cu-b,
+.sw.cu-i,
+.sw.v {
+  background: var(--paint);
+}
+
+.sw.vd-0 {
+  background: repeating-linear-gradient(45deg, #8c959f 0 2px, #eef1f4 2px 5px);
+}
+
+.sw.vd-1 {
+  background: repeating-linear-gradient(45deg, #24292f 0 2px, #6e7781 2px 5px);
+}
+
+.ramp {
+  display: inline-grid;
+  grid-template-columns: repeat(13, 16px);
+  column-gap: 0;
+  row-gap: 1px;
+  align-items: center;
+}
+
+.ramp .sw {
+  border-radius: 0;
+}
+
+.tick {
+  grid-row: 2;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--c-text);
+}
+
+.t-lo {
+  grid-column: 1;
+  justify-self: start;
+}
+
+.t-mid {
+  grid-column: 7;
+  justify-self: center;
+}
+
+.t-hi {
+  grid-column: 13;
+  justify-self: end;
+}
+
+.pcb-problem ul {
+  margin: 4px 0 12px;
+}
