@@ -105,7 +105,14 @@ and the O0b spike (`docs/research/o0b-results.md`).
     the first response, one hold per registration), given the byte gates,
     the `renode.log` check with its negative controls, and the pin; a
     Renode upgrade must pass the held gates (as decision 3 does for Part
-    B).
+    B). *(2026-12-18, after held step 1: the static brown-out rule (6)
+    reaches further than W1 and W2, because every nRF52840 at `pi` binds
+    the brown-out view (Amendment 14, departure 8). The approver accepted
+    the clause with that full scope: 20 one-cell references keep the
+    `run-for` drive, W1's 8 (16 000 cells), W2's 4 (44 000), E1 on the
+    system's 2 (24 000), `pi-glue`'s 3 (27 200) and `pi-idd`'s 3 (60 000),
+    171 200 cells in all, in place of W1's and W2's 12 references and
+    60 000 cells. A narrower rule still needs its own amendment.)*
 
 ## Context
 
@@ -3675,7 +3682,10 @@ then killed Renode, and the test failed its 2 s bound.
    the safe side, since whether a brown-out fires depends on the run, and
    a narrower rule (by bench, or by whether `#bor` ever rises) needs its
    own amendment. This wider reach is reported to the approver with this
-   amendment, before held step 1 merges.
+   amendment, before held step 1 merges. *(Accepted by the approver on
+   2026-12-18 with its full scope: the 20 references and 171 200 cells of
+   the table keep the `run-for` drive; an in-place note on decision 13
+   records it.)*
 
 **The text edits, against the adoption's edit list.** Every edit of
 Amendment 13's step 1 was applied word for word except these:
