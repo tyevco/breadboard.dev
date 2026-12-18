@@ -1842,8 +1842,9 @@ measured-setup-cache-cost:
 	bash scripts/setup_cache_cost.sh $(SETUP_CACHE_OUT) $(SETUP_CACHE_N)
 # make workflows-check: the local structural check of .github/workflows and the bb-setup action
 # (scripts/check_workflows.py: YAML, jobs and steps, the matrix/steps/inputs names in expressions,
-# and every `make <target>` a Makefile target), the stand-in for actionlint, which is not
-# installed here. A few seconds; not in make test.
+# every `make <target>` a Makefile target, and nightly.yml's matrix running exactly NIGHTLY_STEPS
+# in order, with three edited copies of it as negative controls), the stand-in for actionlint,
+# which is not installed here. A few seconds; not in make test.
 .PHONY: workflows-check
 workflows-check:
 	$(PYTHON) scripts/check_workflows.py
@@ -1855,7 +1856,8 @@ workflows-check:
 # budget: ADR-017 approver decision 3); .github/workflows/nightly.yml runs the same targets, one
 # job each. Every step runs even when an earlier one failed; their wall times go to
 # $(NIGHTLY_TIMING) and make nightly fails if any step did. A nightly failure blocks the next
-# milestone merge (D11). make test's dms-*-test targets stay in the PR tier.
+# milestone merge (D11). make test's dms-*-test targets stay in the PR tier. make workflows-check
+# requires nightly.yml's matrix to run exactly NIGHTLY_STEPS, in this order.
 NIGHTLY_TIMING ?= out/nightly-timing.tsv
 NIGHTLY_STEPS  ?= nightly-fresh ec-long ngspice-stall dms-home dms-vsense held-equiv inspect-api
 .PHONY: nightly nightly-fresh

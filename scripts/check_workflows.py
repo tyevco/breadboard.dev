@@ -12,7 +12,10 @@ workflow change is first checked by this script:
 - every `${{ ... }}` expression is closed, every `matrix.<key>` names a key of the job's matrix,
   every `steps.<id>` names an earlier step's id, and every `inputs.<name>` an input of the action;
 - every `make <target>` in a `run:` step (the matrix values substituted) names a target the
-  Makefile defines (from `make -qp`).
+  Makefile defines (from `make -qp`);
+- nightly.yml's matrix runs exactly the Makefile's NIGHTLY_STEPS (`make nightly`), in order: the
+  targets of its run steps that use the matrix, row by row. Three edited copies of it (a target
+  dropped, two swapped, one added) are its negative controls: each must fail that check alone.
 
 It is not actionlint: it does not type-check expressions or know every action's inputs. The
 first push confirms the workflows on GitHub (AGENTS.md "Gate budgets").
@@ -32,13 +35,22 @@ EXPR = re.compile(r"\$\{\{(.*?)\}\}", re.S)
 MAKE = re.compile(r"(?:^|[;&|(]\s*|\s)make\s+([^\n;&|)]*)")
 
 
+# The Makefile's own values: no make flags or variables from the caller.
+MAKE_ENV_DROP = ("MAKEFLAGS", "MFLAGS", "NIGHTLY_STEPS")
+NIGHTLY = "nightly.yml"
+
+
+def make_env():
+    return {k: v for k, v in os.environ.items() if k not in MAKE_ENV_DROP}
+
+
 def make_targets():
     out = subprocess.run(
         ["make", "-qp", "--no-print-directory"],
         cwd=ROOT,
         capture_output=True,
         text=True,
-        env={k: v for k, v in os.environ.items() if k not in ("MAKEFLAGS", "MFLAGS")},
+        env=make_env(),
     ).stdout
     targets = set()
     for line in out.splitlines():
@@ -46,6 +58,21 @@ def make_targets():
         if m:
             targets.add(m.group(1))
     return targets
+
+
+def nightly_steps():
+    """The Makefile's NIGHTLY_STEPS, expanded (`make print-NIGHTLY_STEPS`)."""
+    r = subprocess.run(
+        ["make", "-s", "--no-print-directory", "print-NIGHTLY_STEPS"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        env=make_env(),
+    )
+    steps = r.stdout.split()
+    if r.returncode != 0 or not steps:
+        raise ValueError(f"make print-NIGHTLY_STEPS: exit {r.returncode}, {r.stdout!r} {r.stderr!r}")
+    return steps
 
 
 def expressions(text):
@@ -119,26 +146,65 @@ def check_steps(errors, where, steps, targets, rows, mkeys, composite=False, inp
                         errors.append(f"{sw}: inputs.{k} is not an input")
         if "run" in s:
             for row in rows:
-                run = EXPR.sub(
-                    lambda m: str(row.get(m.group(1).strip()[len("matrix."):], m.group(0)))
-                    if m.group(1).strip().startswith("matrix.")
-                    else "$EXPR",  # any other expression: a value, never a target
-                    s["run"],
-                )
-                for args in MAKE.findall(run):
-                    for tok in args.split():
-                        if tok.startswith("-") or "=" in tok or tok.startswith("$") or tok.startswith("#"):
-                            if tok.startswith("#"):
-                                break
-                            continue
-                        if tok not in targets:
-                            errors.append(f"{sw}: make {tok}: no such Makefile target")
+                for tok in make_goals(s["run"], row):
+                    if tok not in targets:
+                        errors.append(f"{sw}: make {tok}: no such Makefile target")
         if "id" in s:
             ids.add(s["id"])
 
 
-def check_workflow(path, targets, errors):
+def make_goals(run, row):
+    """The `make` goals of a run step, with the matrix row's values substituted."""
+    run = EXPR.sub(
+        lambda m: str(row.get(m.group(1).strip()[len("matrix."):], m.group(0)))
+        if m.group(1).strip().startswith("matrix.")
+        else "$EXPR",  # any other expression: a value, never a target
+        run,
+    )
+    goals = []
+    for args in MAKE.findall(run):
+        for tok in args.split():
+            if tok.startswith("#"):
+                break
+            if tok.startswith("-") or "=" in tok or tok.startswith("$"):
+                continue
+            goals.append(tok)
+    return goals
+
+
+def matrix_goals(doc):
+    """The goals a workflow's matrix runs, in order: for each job with a matrix, row by row,
+    the `make` goals of its run steps that use the matrix."""
+    goals = []
+    for job in (doc.get("jobs") or {}).values():
+        if not (job.get("strategy") or {}).get("matrix"):
+            continue
+        rows, _ = matrix_rows(job)
+        steps = [s for s in job.get("steps") or [] if "matrix." in str(s.get("run", ""))]
+        for row in rows:
+            for s in steps:
+                goals.extend(make_goals(s["run"], row))
+    return goals
+
+
+def check_nightly(where, doc, steps, errors):
+    """nightly.yml runs the Makefile's NIGHTLY_STEPS, in order (`make nightly`)."""
+    goals = matrix_goals(doc)
+    if goals != steps:
+        errors.append(
+            f"{where}: its matrix runs {' '.join(goals) or '(nothing)'}, but the Makefile's "
+            f"NIGHTLY_STEPS (make nightly) is {' '.join(steps)}: the two must name the same "
+            f"targets in the same order"
+        )
+
+
+def check_workflow(path, targets, errors, steps=None):
     doc = yaml.safe_load(open(path))
+    return check_workflow_doc(path, doc, targets, errors, steps)
+
+
+def check_workflow_doc(path, doc, targets, errors, steps=None):
+    """The checks of one workflow; with `steps` (nightly.yml), its matrix against them."""
     # YAML 1.1 reads the key `on` as True.
     if not isinstance(doc, dict) or ("on" not in doc and True not in doc) or "jobs" not in doc:
         errors.append(f"{path}: needs on and jobs")
@@ -162,7 +228,46 @@ def check_workflow(path, targets, errors):
                     if mkeys is not None and k not in mkeys:
                         errors.append(f"{where}: matrix.{k} is not a matrix key")
         check_steps(errors, where, job.get("steps"), targets, rows, mkeys)
+    if steps is not None:
+        check_nightly(path, doc, steps, errors)
     return len(jobs)
+
+
+def nightly_controls(path, targets, steps):
+    """The parity check's negative controls: edited copies of nightly.yml (the last target
+    dropped, the first two swapped, a Makefile target added), each of which must fail exactly
+    that check. Returns the problems with the controls themselves."""
+    doc = yaml.safe_load(open(path))
+    job = next(
+        (j for j in doc["jobs"].values() if ((j.get("strategy") or {}).get("matrix") or {}).get("include")),
+        None,
+    )
+    if job is None:
+        return [f"{path}: no job with a matrix include list for the controls"]
+    extra = next((t for t in ("workflows-check", "doctor") if t in targets and t not in steps), None)
+    if extra is None:
+        return [f"{path}: no Makefile target outside NIGHTLY_STEPS to add in a control"]
+    edits = {
+        "the last target dropped": lambda inc: inc.pop(),
+        "the first two swapped": lambda inc: inc.__setitem__(slice(0, 2), [inc[1], inc[0]]),
+        f"{extra} added": lambda inc: inc.append({k: extra for k in inc[-1]}),
+    }
+    problems = []
+    for name, edit in edits.items():
+        copy = copy_doc(doc)
+        inc = next(
+            j for j in copy["jobs"].values() if ((j.get("strategy") or {}).get("matrix") or {}).get("include")
+        )["strategy"]["matrix"]["include"]
+        edit(inc)
+        errs = []
+        check_workflow_doc(f"{path} ({name})", copy, targets, errs, steps)
+        if len(errs) != 1 or "NIGHTLY_STEPS" not in errs[0]:
+            problems.append(f"{path}: the control with {name} gave {errs}, expected the NIGHTLY_STEPS check alone")
+    return problems
+
+
+def copy_doc(doc):
+    return yaml.safe_load(yaml.safe_dump(doc))
 
 
 def check_action(path, targets, errors):
@@ -189,11 +294,22 @@ def main(argv):
                         files.append(os.path.join(act, d, n))
     targets = make_targets()
     errors = []
+    steps = None
     for f in files:
         try:
             if os.path.basename(f) in ("action.yml", "action.yaml"):
                 n = check_action(f, targets, errors)
                 print(f"check-workflows: {os.path.relpath(f, ROOT)}: {n} steps")
+            elif os.path.basename(f) == NIGHTLY:
+                steps = steps or nightly_steps()
+                n = check_workflow(f, targets, errors, steps)
+                problems = nightly_controls(f, targets, steps)
+                errors.extend(problems)
+                print(
+                    f"check-workflows: {os.path.relpath(f, ROOT)}: {n} jobs; its matrix against "
+                    f"NIGHTLY_STEPS ({len(steps)} targets, in order), with 3 edited copies as "
+                    f"controls ({'each refused' if not problems else 'FAILED'})"
+                )
             else:
                 n = check_workflow(f, targets, errors)
                 print(f"check-workflows: {os.path.relpath(f, ROOT)}: {n} jobs")
