@@ -1071,6 +1071,9 @@ pub struct RenodeConfig {
     /// without the JIT startup profile, and its External Control reads have
     /// no timeout (a halted CPU holds a `RUN_FOR` open).
     pub gdb: Option<gdb::GdbConfig>,
+    /// ADR-017: publish the stop view (with `gdb`) and the grant mirror.
+    /// Every constructor sets it to `false`.
+    pub inspect: bool,
     /// Called with the listener's port each time the engine is about to
     /// have Renode connect to it ([`EcPhase`]): before Renode is spawned or
     /// the leased process runs the script, and before each reconnect. The
@@ -1155,6 +1158,7 @@ impl RenodeConfig {
             regulator_dcdc: None,
             pwm: false,
             gdb: None,
+            inspect: false,
             ec_hook: None,
         }
     }
@@ -1779,6 +1783,120 @@ fn arbitrate(
     out
 }
 
+/// The grant the CPU engine is advancing and the GPIO events it has
+/// received in it (ADR-017 D4). Written only on the kernel thread: reset at
+/// the start of each advance, and one event pushed per GPIO event the
+/// External Control client receives ([`protocol::Client::set_mirror`]).
+#[derive(Clone, Debug, Default)]
+pub struct CpuInspect {
+    /// Incremented on every change below (a consistency key, D10; it is
+    /// never in a response body).
+    pub seq: u64,
+    /// The grant `(p, g]` in ns; `None` before the first advance.
+    pub grant_ns: Option<(u64, u64)>,
+    /// Each pin's GPIO level at `p`, by GPIO descriptor.
+    pub start_levels: Vec<bbcore::Level>,
+    /// Whether a PWM channel drives each pin at `p` (ADR-008 Amendment
+    /// 9), by GPIO descriptor.
+    pub start_pwm_owned: Vec<bool>,
+    /// This grant's raw events so far: the carried ones, then the ones
+    /// the client had received before the grant, then the ones received
+    /// in it, in arrival (emulation) order.
+    pub events: Vec<protocol::GpioEvent>,
+}
+
+impl CpuInspect {
+    /// The mirror at the start of an advance over `grant` (ADR-017 D4):
+    /// each pin's `(GPIO level, PWM-owned)` by descriptor, then the events
+    /// carried from the last grant end and those the client received
+    /// between the grants (a brown-out's reset events, ADR-009 D7).
+    fn reset(
+        &mut self,
+        grant: (u64, u64),
+        pins: impl Iterator<Item = (Level, bool)>,
+        carried: &[protocol::GpioEvent],
+        buffered: &[protocol::GpioEvent],
+    ) {
+        self.grant_ns = Some(grant);
+        self.start_levels.clear();
+        self.start_pwm_owned.clear();
+        for (level, owned) in pins {
+            self.start_levels.push(level);
+            self.start_pwm_owned.push(owned);
+        }
+        self.events.clear();
+        self.events.extend_from_slice(carried);
+        self.events.extend_from_slice(buffered);
+        self.seq += 1;
+    }
+}
+
+/// A GPIO change the kernel has not been given yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingEdge {
+    /// The GPIO descriptor (the index into `RenodeEngine::pin_names`).
+    pub pin: usize,
+    pub t: bbcore::Time,
+    pub level: bbcore::Level,
+}
+
+/// The pending changes of `v`, converted as `advance_inner` will convert
+/// them (ADR-017 D4): `lattice_edge_time`, then `arbitrate` per pin from
+/// `start_levels` and `start_pwm_owned`. `t` equals the later `pin_edge`
+/// record's time.
+///
+/// The UART, SAADC, PWM and state descriptors are skipped, and so is an
+/// event outside `[p, g)` (one stamped at the grant end belongs to the
+/// next grant, lattice rule 3). A re-write of the level a pin already has
+/// is not a change, two changes at one instant cancel, and a pin a PWM
+/// channel drives at `p` shows no GPIO change. PWM and `#oe` changes are
+/// read after the `RUN_FOR`, so they are never pending.
+pub fn pending_edges(v: &CpuInspect, quantum_ns: u64) -> Vec<PendingEdge> {
+    let Some((p, g)) = v.grant_ns else {
+        return Vec::new();
+    };
+    if quantum_ns == 0 {
+        return Vec::new();
+    }
+    let n = v.start_levels.len();
+    let mut gpio_now = v.start_levels.clone();
+    let mut per_pin: Vec<Vec<(Time, usize, PinChange)>> = vec![Vec::new(); n];
+    for (seq, ev) in v.events.iter().enumerate() {
+        if matches!(
+            ev.descriptor,
+            UART_EVENT_DESC | SAADC_EVENT_DESC | PWM_EVENT_DESC | STATE_EVENT_DESC
+        ) {
+            continue;
+        }
+        let Some(i) = usize::try_from(ev.descriptor).ok().filter(|i| *i < n) else {
+            continue;
+        };
+        if ev.time_ns < p || ev.time_ns >= g {
+            continue;
+        }
+        let level = Level::from_bool(ev.state);
+        if level == gpio_now[i] {
+            continue;
+        }
+        gpio_now[i] = level;
+        let t = lattice_edge_time(ev.time_ns, quantum_ns);
+        per_pin[i].push((t, seq, PinChange::Gpio(level)));
+    }
+    let mut out: Vec<(Time, usize, PendingEdge)> = Vec::new();
+    for (i, list) in per_pin.iter().enumerate() {
+        if list.is_empty() {
+            continue;
+        }
+        let mut gpio = v.start_levels[i];
+        let mut owned = v.start_pwm_owned.get(i).copied().unwrap_or(false);
+        for (t, seq, level) in arbitrate(v.start_levels[i], &mut gpio, &mut owned, list) {
+            out.push((t, seq, PendingEdge { pin: i, t, level }));
+        }
+    }
+    out.sort_by_key(|e| (e.0, e.1));
+    out.into_iter().map(|e| e.2).collect()
+}
+
 /// The UARTE tap's reader (ADR-008 D8): bytes consumed and the open line
 /// of each UART.
 struct UartPoll {
@@ -1867,6 +1985,8 @@ pub struct RenodeEngine {
     state: Option<StatePoll>,
     /// ADR-008 D10: the GDB proxy (`bb run --gdb`).
     gdb: Option<gdb::GdbProxy>,
+    /// ADR-017 D4: the grant mirror, with `inspect`.
+    inspect: Option<std::sync::Arc<Mutex<CpuInspect>>>,
     /// The debug mark (a `warn` log record) has been emitted.
     gdb_marked: bool,
     /// ADR-009 D7 (Phase 2 P5): the machine is held in reset (`#bor` high).
@@ -2506,6 +2626,7 @@ impl RenodeEngine {
                     g,
                     &gdb_handshake,
                     Instant::now() + cfg.startup_timeout,
+                    cfg.inspect,
                 ) {
                     Ok(px) => Some(px),
                     Err(e) => return Err(fail(&mut host, format!("GDB: {e}"))),
@@ -2519,6 +2640,12 @@ impl RenodeEngine {
                 format!("Renode virtual time is {t0} ns at start, expected 0"),
             ));
         }
+        // ADR-017 D4: the grant mirror. Events received before the first
+        // advance stay in the client's buffer, which seeds the mirror there.
+        let inspect = cfg
+            .inspect
+            .then(|| std::sync::Arc::new(Mutex::new(CpuInspect::default())));
+        client.set_mirror(inspect.clone());
         let mut sysbus = None;
         let mut startup = None;
         if let Some((sb, w)) = la_words {
@@ -2632,6 +2759,7 @@ impl RenodeEngine {
                 carried: Vec::new(),
             }),
             gdb,
+            inspect,
             gdb_marked: false,
             bor_held: false,
             resets: Vec::new(),
@@ -2648,6 +2776,26 @@ impl RenodeEngine {
     /// `--gdb`.
     pub fn gdb_status(&self) -> Option<std::sync::Arc<Mutex<gdb::GdbStatus>>> {
         self.gdb.as_ref().map(|g| g.status())
+    }
+
+    /// With `inspect` and `gdb`: the proxy's stop view (ADR-017 D3).
+    pub fn gdb_stop_view(&self) -> Option<gdb::SharedStopView> {
+        self.gdb.as_ref().and_then(|g| g.stop_view())
+    }
+
+    /// With `inspect`: the grant mirror (ADR-017 D4).
+    pub fn cpu_inspect(&self) -> Option<std::sync::Arc<Mutex<CpuInspect>>> {
+        self.inspect.clone()
+    }
+
+    /// The engine-side pin names, by GPIO descriptor.
+    pub fn pin_names(&self) -> Vec<String> {
+        self.pins.iter().map(|p| p.spec.name.clone()).collect()
+    }
+
+    /// The lattice cell (`--renode-quantum`) in ns.
+    pub fn quantum_ns(&self) -> u64 {
+        self.quantum_ns
     }
 
     /// ADR-008 D7, after an advance to `target_ns`: fail on the host port's
@@ -3861,7 +4009,7 @@ impl RenodeEngine {
         }
         self.reconnect_if_due()?;
         if let Some(g) = &self.gdb {
-            g.before_run_for(to_ns)
+            g.before_run_for(self.renode_ns, to_ns)
                 .map_err(|e| EngineError::Protocol(format!("GDB: {e}")))?;
         }
         let r = self.client.run_for(ns).map_err(proto);
@@ -3982,6 +4130,9 @@ impl RenodeEngine {
                 ))
             })?;
         let mut client = Client::reverse(stream, self.ec.io_timeout).map_err(proto)?;
+        // ADR-017 D4: before the new client makes any request. The events
+        // restored below are already in the mirror.
+        client.set_mirror(self.inspect.clone());
         if self.ec.no_read_timeout {
             client.set_read_timeout(None).map_err(proto)?;
         }
@@ -4104,6 +4255,17 @@ impl RenodeEngine {
     fn advance_inner(&mut self, t: Time) -> Result<(), EngineError> {
         let start_ns = self.renode_ns;
         let target_ns = t.as_fs() / FS_PER_NS;
+        // ADR-017 D4: the grant mirror starts over: this grant, the pins'
+        // GPIO levels and PWM ownership at its start, and the events it
+        // begins with (carried, then received between the grants).
+        if let Some(m) = &self.inspect {
+            m.lock().unwrap_or_else(|e| e.into_inner()).reset(
+                (start_ns, target_ns),
+                self.pins.iter().map(|p| (p.gpio_level, p.pwm_owned)),
+                &self.carried,
+                self.client.buffered_events(),
+            );
+        }
         // Events carried over from the previous grant end come first: they
         // are stamped `start_ns` (lattice rule 3).
         let mut events = std::mem::take(&mut self.carried);
@@ -4643,6 +4805,94 @@ impl Drop for RenodeEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ADR-017 D4: the pending edges are the engine's own conversion of the
+    /// mirrored events: `lattice_edge_time` (a stamp on a lattice point is
+    /// reported 1 fs after it), then `arbitrate` per pin from the grant
+    /// start's GPIO levels and PWM ownership. Carried and buffered events
+    /// come first; a re-write is not a change; two changes at one instant
+    /// cancel; a PWM-owned pin shows no GPIO change; the UART, SAADC, PWM
+    /// and state descriptors, unknown descriptors and a stamp at the grant
+    /// end (lattice rule 3) are skipped.
+    #[test]
+    fn pending_edges_follow_the_engine_conversion() {
+        let ev = |descriptor, time_ns, state| protocol::GpioEvent {
+            descriptor,
+            time_ns,
+            state,
+        };
+        let (lo, hi) = (Level::Low, Level::High);
+        let mut v = CpuInspect::default();
+        v.reset(
+            (100_000, 130_000),
+            [(lo, false), (hi, false), (lo, true), (lo, false)].into_iter(),
+            &[ev(0, 100_000, true)],
+            &[ev(3, 100_000, true)],
+        );
+        v.events.extend([
+            ev(1, 101_234, true),
+            ev(UART_EVENT_DESC, 102_000, true),
+            ev(SAADC_EVENT_DESC, 102_000, true),
+            ev(PWM_EVENT_DESC, 102_000, true),
+            ev(STATE_EVENT_DESC, 102_000, true),
+            ev(2, 103_000, true),
+            ev(9, 104_000, true),
+            ev(-1, 104_000, true),
+            ev(1, 110_000, false),
+            ev(3, 115_500, false),
+            ev(3, 115_500, true),
+            ev(0, 120_001, false),
+            ev(1, 130_000, true),
+        ]);
+        let at = |ns: u64, fs: u64| Time::from_ns(ns) + Time::from_fs(fs);
+        assert_eq!(
+            pending_edges(&v, 10_000),
+            [
+                PendingEdge {
+                    pin: 0,
+                    t: at(100_000, 1),
+                    level: hi
+                },
+                PendingEdge {
+                    pin: 3,
+                    t: at(100_000, 1),
+                    level: hi
+                },
+                PendingEdge {
+                    pin: 1,
+                    t: at(110_000, 1),
+                    level: lo
+                },
+                PendingEdge {
+                    pin: 0,
+                    t: at(120_001, 0),
+                    level: lo
+                },
+            ]
+        );
+        // The same events with the lattice at 1 us: 101_234 ns is no
+        // lattice point either, 120_001 ns neither.
+        assert_eq!(pending_edges(&v, 1_000)[2].t, at(110_000, 1));
+        // A pin released by its PWM channel at the grant start shows its
+        // GPIO changes again.
+        let mut free = v.clone();
+        free.start_pwm_owned[2] = false;
+        assert!(pending_edges(&free, 10_000).contains(&PendingEdge {
+            pin: 2,
+            t: at(103_000, 0),
+            level: hi
+        }));
+        // Nothing before the first advance.
+        assert!(pending_edges(&CpuInspect::default(), 10_000).is_empty());
+        // The reset starts over: a new grant, new start levels, the new
+        // carried and buffered events only, and `seq` moved on.
+        let seq = v.seq;
+        v.reset((130_000, 140_000), [(hi, false)].into_iter(), &[], &[]);
+        assert_eq!(
+            (v.grant_ns, v.start_levels.len(), v.events.len(), v.seq),
+            (Some((130_000, 140_000)), 1, 0, seq + 1)
+        );
+    }
 
     #[test]
     fn stm32_pin_names() {

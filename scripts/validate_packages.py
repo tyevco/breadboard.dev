@@ -4,8 +4,10 @@
     python3 scripts/validate_packages.py [<root> ...]
 
 Default roots: packages/ (first-party), spec/examples/packages/ (the
-spec's example packages), examples/ (the bb.lock files and the projects)
-and tests/fixtures/kicad/ (the import fixtures). Every part.toml, the
+spec's example packages), examples/ (the bb.lock files and the projects),
+tests/fixtures/kicad/ (the import fixtures), tests/bb-test/ (bb test's own
+files) and tests/inspect/ (the board inspector's test-only assertion file,
+ADR-017 G5). Every part.toml, the
 pins.toml it names, every test vector in its [tests] dir, every bb.lock,
 every project file bb.toml, bench file (bench/*.toml, asserts/**/*.toml and
 any other .toml whose schema is bb-bench/...) and bb test file (a .toml
@@ -158,6 +160,7 @@ def main(argv):
         REPO / "examples",
         REPO / "tests" / "fixtures" / "kicad",
         REPO / "tests" / "bb-test",
+        REPO / "tests" / "inspect",
     ]
     checked, failed = 0, 0
 

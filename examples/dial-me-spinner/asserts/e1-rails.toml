@@ -1,0 +1,35 @@
+# examples/dial-me-spinner/asserts/e1-rails.toml: E1's supply rails as range assertions over the
+# whole run, for the board inspector (ADR-017 D8). asserts/e1.toml colours only LED_DIN (LSW-3)
+# and VLED (LSW-2, after a fall), so a debug session passes this file as a second --assert to
+# colour the rails too:
+#   bb run --project ... --bench bench/cold.toml --gdb 0 --inspect 0 \
+#     --assert asserts/e1.toml --assert asserts/e1-rails.toml
+# The limits are the design's rules, never a run's values. Every assertion passes on E1 cold with
+# the correct-order firmware (make inspect-api, run R). Only the inspector's gates and the docs
+# read this file, so no committed hash depends on it.
+#
+# Not here: VSYS_SENSE against +3V3 (the nRF52840's I/O absolute maximum, VDD + 0.3 V). ADR-017
+# D8 asks for its PS section, which could not be checked when this file was written, so the
+# assertion is left out as D8 allows.
+schema = "bb-bench/1"
+
+# 3V3-VDD: +3V3 is the nRF52840's VDD. At least 1.7 V (nRF52840 PS v1.1 section 5.3.8.1, VDD
+# normal voltage mode operating voltage, the package's vdd_min) and at most 3.366 V (the
+# dial-me-spinner suite's +3V3 maximum, which asserts/e1.toml's LED-DATA-V4 already uses).
+[[assert]]
+name = "3V3-VDD"
+kind = "range"
+net = "+3V3"
+min = "1.7V"
+max = "3.366V"
+msg = "+3V3 inside the nRF52840's VDD range"
+
+# VSYS-VIN: VSYS is the TPS22917's VIN, 1 V to 5.5 V (SLVSDW8B, as ti/tps22917's description
+# gives it: "1-5.5 V, 2 A load switch").
+[[assert]]
+name = "VSYS-VIN"
+kind = "range"
+net = "VSYS"
+min = "1.0V"
+max = "5.5V"
+msg = "VSYS inside the TPS22917's VIN range"

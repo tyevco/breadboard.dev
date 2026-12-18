@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Breadboard board inspector</title>
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+</head>
+<body data-state="starting" data-settled="0" data-gen="0">
+<header id="top">
+  <div class="line">
+    <span id="badge" class="badge">loading</span>
+    <span id="cpu-line" class="cpu-line">Loading the board</span>
+  </div>
+  <div id="circuit-line" class="circuit-line"></div>
+  <div id="note" class="note" hidden></div>
+  <div id="banner" class="banner" hidden></div>
+</header>
+<main id="main">
+  <nav id="side" aria-label="Boards, pending changes, expectations and nets">
+    <section>
+      <h2>Boards and sheets</h2>
+      <div id="tabs" class="tabs"></div>
+    </section>
+    <section>
+      <h2>Pending CPU pin changes</h2>
+      <p class="hint">After the circuit's last exchange, not yet seen by the circuit. GPIO writes only; pins driven by PWM excluded.</p>
+      <ul id="pending" class="list"></ul>
+    </section>
+    <section>
+      <h2>Expectations</h2>
+      <p class="hint">The run's assertions at the circuit's time; those that apply first.</p>
+      <ul id="expect" class="list"></ul>
+    </section>
+    <section>
+      <h2>Nets</h2>
+      <input id="search" class="search" type="search" placeholder="Search nets" autocomplete="off" spellcheck="false" aria-label="Search nets">
+      <ul id="nets" class="list"></ul>
+    </section>
+    <section id="problems-box" hidden>
+      <h2>Problems</h2>
+      <ul id="problems" class="list"></ul>
+    </section>
+  </nav>
+  <div id="view">
+    <div id="toolbar" class="toolbar">
+      <button id="fit" type="button" title="Fit the sheet to the window">Fit</button>
+      <button id="zoom-in" type="button" title="Zoom in">+</button>
+      <button id="zoom-out" type="button" title="Zoom out">&#8722;</button>
+      <span id="sheet-title" class="sheet-title"></span>
+      <span id="sheet-note" class="sheet-note" hidden></span>
+    </div>
+    <div id="canvas" class="canvas"></div>
+    <div id="legend" class="legend">
+      <span class="item"><span class="sw st-in">&#10003;</span> in the expected range</span>
+      <span class="item"><span class="sw st-out">&#10007;</span> outside it</span>
+      <span class="item"><span class="sw st-none">&#8226;</span> no expectation applies</span>
+      <span class="item"><span class="mk">!</span> failed earlier</span>
+      <span class="item"><span class="mk">~</span> settling</span>
+      <span class="item"><span class="mk">H&gt;L</span> pending CPU change</span>
+      <span class="item"><span class="mk">Hi-Z</span> output disabled</span>
+      <span class="item">Values: the circuit at its last exchange</span>
+    </div>
+  </div>
+</main>
+<div id="tip" class="tip" hidden></div>
+</body>
+</html>

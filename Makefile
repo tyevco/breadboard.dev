@@ -140,8 +140,8 @@ TEST_STEPS := measure-lock-test cargo-test spike determinism golden feedback fee
               nrf-feedback adc adc-order adc-model nrf-saadc-model nrf-power-model nrf-pwm-model \
               device-smoke multi-producer adc-kicad dms-rail-test dms-vsense-test dms-home-test \
               bench-test assert-test ec-reconnect packages pi-static-test pi-glue-test pi-idd-test \
-              gdb-test vscode-templates dms-system dms-e1-system-test dms-w1-test dms-w2-test registry-test \
-              limits-test docs-sync
+              gdb-test inspect-api vscode-templates dms-system dms-e1-system-test dms-w1-test dms-w2-test \
+              registry-test limits-test docs-sync
 TEST_SKIP ?=
 pooled-test:
 	@mkdir -p $(dir $(TEST_TIMING)) && : > $(TEST_TIMING)
@@ -1632,6 +1632,43 @@ gdb gdb-test: firmware bb
 	DMS_RAIL_WORK=$(GDB_WORK) bash scripts/dms_rail.sh prepare $(BB)
 	$(PYTHON) scripts/gdb_gate.py $(if $(filter gdb,$@),gate,test) --bb $(BB) --gdb $(GDB) \
 	    --out $(GDB_OUT)/$(if $(filter gdb,$@),gate,test) --work $(GDB_WORK)
+
+# ADR-017: the board inspector (bb run --gdb <port> --inspect <port>), on copies of E1's project
+# (dms_rail.sh prepare's files plus the main board's seven .kicad_sch sheets) in $(INSPECT_WORK)-api
+# and -test (scripts/inspect_test.py; fetches at a stop from GDB's shell, scripts/inspect_fetch.py).
+# make inspect-api (G4, in make test): five E1 runs in parallel. Passivity: --inspect without a stop
+# gives the four committed ok-cold hashes and every file of --out equal to the run without it, while
+# a client reads snapshot.json in a tight loop; a breakpoint session (regulator_disable, then
+# regulator_enable) with and without --inspect gives the same files; at each stop the snapshot is
+# settled, the halt and PC are GDB's, every analog value equals the reference run's nets.csv at t_a
+# to the uV, the MCU levels and the pending CPU edges are the run's pin_edge records, every pin has a
+# value or a reason, and the colours are the assertions' (asserts/e1.toml and asserts/e1-rails.toml);
+# the listener's rules (127.0.0.1 only, the token, Host, methods, no CORS). make inspect-test (G5,
+# local only: Playwright with Chromium; it refuses with a hint without them; about 2-3 min): that,
+# plus the page in headless Chromium at each stop (labels equal to the snapshot, no overlap, the
+# legend's colours, no console error, no other origin; screenshots at deviceScaleFactor 2 of the page
+# and of every sheet an expectation reads, in $(INSPECT_TEST_OUT)/screens or INSPECT_SCREENS), with the
+# deliberately violated tests/inspect/e1-red.toml (red pins), the wrong-order negative control (LSW-3
+# out, LED_DIN red, VLED settling), an attach halt mid-run (unmarked, the committed hashes) and the
+# breakpoint session INSPECT_REPEATS (5) times with each stop's snapshot.json byte-identical.
+# make stop-view-test (G7, local): the CPU engine's stop view with Renode and GDB and no CLI.
+# make schematic-golden-update: rewrite tests/golden/schematic/dms-main.sha256 (review the SVGs).
+.PHONY: inspect-api inspect-test stop-view-test schematic-golden-update
+INSPECT_API_OUT  ?= out/inspect-api
+INSPECT_TEST_OUT ?= out/inspect-test
+INSPECT_WORK     ?= $(BB_SCRATCH)/bb-inspect
+INSPECT_REPEATS  ?= 5
+INSPECT_SCREENS  ?=
+inspect-api inspect-test: firmware bb
+	@test -n "$(GDB)" || { echo "$@: no GDB found (make setup installs gdb-multiarch; or pass GDB=<path>)"; exit 1; }
+	$(PYTHON) scripts/inspect_test.py $(if $(filter inspect-test,$@),test,api) --bb $(BB) --gdb $(GDB) \
+	    --out $(if $(filter inspect-test,$@),$(INSPECT_TEST_OUT),$(INSPECT_API_OUT)) \
+	    --work $(INSPECT_WORK)-$(if $(filter inspect-test,$@),test,api) --repeats $(INSPECT_REPEATS) \
+	    $(if $(INSPECT_SCREENS),--screens $(INSPECT_SCREENS))
+stop-view-test:
+	BB_REQUIRE_RENODE=1 $(CARGO) test -p bb-cpu-renode --test stop_view -- --ignored
+schematic-golden-update:
+	BB_SCHEMATIC_GOLDEN_UPDATE=1 $(CARGO) test -p bb-kicad --test schematic
 
 # --- Phase 2 E4: viewers and VS Code (ADR-016) ----------------------------------------------------
 # make vcd-check (G1; CI job dms-rail, about 30 s after the demo): tools/vcd-check (wellen 0.25.7,

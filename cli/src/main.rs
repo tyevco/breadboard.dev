@@ -55,6 +55,7 @@ mod elab;
 mod flash;
 mod image;
 mod import;
+mod inspect;
 mod names;
 mod open;
 mod pkg;
@@ -93,7 +94,8 @@ usage: bb run --netlist <board.cir> --firmware <elf> --target <ref> --for <time>
               [--max-quantum 10ms] [--renode-quantum 10us] [--sample-rate 100kHz] [--seed 0]
               [--renode <path>] [--verify edges] [--no-verify] [--engine-order mcu-first]
               [--lookahead on|off] [--adc-push change|every]
-              [--renode-pool env|off] [--uart-log on|off] [--gdb <port> [--gdb-wait on|off]]
+              [--renode-pool env|off] [--uart-log on|off]
+              [--gdb <port> [--gdb-wait on|off] [--inspect <port>]]
               [--ngspice-watchdog 200000,10000] [--ngspice-lattice-snap on|off]
               [--assert <file.toml> ...] [--image <instance>=<file.elf> ...]
               [--pi-oe pin-cnf|fixed] [--operating-point] [--limits]
@@ -233,6 +235,16 @@ usage: bb run --netlist <board.cir> --firmware <elf> --target <ref> --for <time>
                  attached and continued (or detached), like QEMU's -S; off:
                  the run starts at once and a debugger may attach at any
                  time (the CPU halts at its next slice boundary)
+  --inspect      with --gdb, on a project: while the run lasts, serve a
+                 read-only view of the board at
+                 http://127.0.0.1:<port>/<token>/ (0: a free port; the URL
+                 with its per-run token is printed). Its KiCad sheets with
+                 each pin labelled by its net's value at the last exchange,
+                 coloured by the run's assertions, and the CPU's halt
+                 (reason, virtual time, PC and symbol), for reading while
+                 GDB holds the CPU (ADR-017). Reads only: the outputs are
+                 those of the same run without it, and run.json does not
+                 record it
   --ngspice-watchdog
                  <points per cell>,<points without progress> (default
                  200000,10000): ngspice's progress watchdog (ADR-015 D1). A
@@ -284,6 +296,8 @@ struct RunArgs {
     gdb: Option<u16>,
     /// `--gdb-wait on` (true, the default) or `off`.
     gdb_wait: bool,
+    /// `--inspect <port>` (ADR-017 D1).
+    inspect: Option<u16>,
     /// `--ngspice-watchdog` (ADR-015 D1).
     watchdog: Watchdog,
     /// `--ngspice-lattice-snap on` (true, the default) or `off` (ADR-015
@@ -461,6 +475,7 @@ fn parse_args(args: &[String]) -> Result<RunArgs, String> {
     let mut renode_pool = true;
     let mut gdb = None;
     let mut gdb_wait = None;
+    let mut inspect = None;
     let mut watchdog = Watchdog::default();
     let mut lattice_snap = true;
     let mut asserts = Vec::new();
@@ -570,6 +585,13 @@ fn parse_args(args: &[String]) -> Result<RunArgs, String> {
             "--gdb-wait" => {
                 gdb_wait = Some(parse_on_off(&val(a)?).map_err(|e| format!("--gdb-wait: {e}"))?)
             }
+            "--inspect" => {
+                inspect = Some(
+                    val(a)?
+                        .parse::<u16>()
+                        .map_err(|_| "--inspect: expected a TCP port (0-65535)".to_string())?,
+                )
+            }
             "--ngspice-watchdog" => {
                 watchdog =
                     parse_watchdog(&val(a)?).map_err(|e| format!("--ngspice-watchdog: {e}"))?
@@ -649,6 +671,39 @@ fn parse_args(args: &[String]) -> Result<RunArgs, String> {
     if gdb.is_none() && gdb_wait.is_some() {
         return Err("--gdb-wait needs --gdb".into());
     }
+    // ADR-017 D1: the board inspector shows a project's board while GDB
+    // holds the CPU.
+    if let Some(ip) = inspect {
+        if gdb.is_none() {
+            return Err(
+                "--inspect needs --gdb: it shows the board while the firmware is halted (ADR-017 D1)"
+                    .into(),
+            );
+        }
+        if netlist.is_some() {
+            return Err(
+                "--inspect: a board file has neither a schematic nor board.bbm; the inspector \
+                 shows a project (ADR-017 D1)"
+                    .into(),
+            );
+        }
+        if elaborate_only || operating_point {
+            return Err(format!(
+                "--inspect: {} starts no run, so there is nothing to inspect (ADR-017 D1)",
+                if elaborate_only {
+                    "--elaborate-only"
+                } else {
+                    "--operating-point"
+                }
+            ));
+        }
+        if ip != 0 && gdb == Some(ip) {
+            return Err(format!(
+                "--inspect {ip}: the same port as --gdb; give another, or 0 for a free one \
+                 (ADR-017 D1)"
+            ));
+        }
+    }
     if limits && netlist.is_some() {
         return Err(
             "--limits: a project's package limits (ADR-009 D3); a board file has none".into(),
@@ -680,6 +735,7 @@ fn parse_args(args: &[String]) -> Result<RunArgs, String> {
         uart_log,
         gdb,
         gdb_wait: gdb_wait.unwrap_or(true),
+        inspect,
         watchdog,
         lattice_snap,
         asserts,
@@ -1196,6 +1252,8 @@ fn run(a: RunArgs) -> Result<(), String> {
         port,
         wait: a.gdb_wait,
     });
+    // ADR-017 D3, D4: the stop view and the grant mirror, for --inspect.
+    rcfg.inspect = a.inspect.is_some();
     // The STM32F072's ADC: Breadboard's model on its overlay (ADR-005 D6:
     // bbAdc, BbStm32Timer TRGO; pushes keyed by code12 and delivered as
     // timed inputs). Renode's stock platform (`--adc-model stock`) was
@@ -1718,6 +1776,46 @@ fn run(a: RunArgs) -> Result<(), String> {
             node: node.clone(),
         });
     }
+    // ADR-017 D5: the board inspector's analog outputs, one per deck node
+    // of a board net in the scope (and per open fault's node), after every
+    // other output and in no output file; and D1's memory bound, before any
+    // engine starts.
+    let prepared = match a.inspect {
+        Some(_) => {
+            let fi = fe
+                .inspect
+                .as_ref()
+                .ok_or("internal: --inspect without a project (ADR-017 D1)")?;
+            let p = inspect::prepare(&inspect::Inputs {
+                project_dir: &fi.dir,
+                target: &fi.target,
+                scope: &fi.scope,
+                asserts: &assert_specs,
+                assert_nodes: &assert_nodes,
+                binds: &binds,
+                image: &firmware,
+                duration: a.duration,
+                quantum: a.renode_quantum,
+            })?;
+            for o in &p.outputs {
+                let taken = binds.iter().any(|b| b.net == o.pin)
+                    || analog_probes.iter().any(|(n, _)| **n == o.pin)
+                    || assert_outputs.iter().any(|(k, _)| *k == o.pin);
+                if taken {
+                    return Err(format!(
+                        "internal: the kernel net {} exists already (ADR-017 D5)",
+                        o.pin
+                    ));
+                }
+                ncfg.outputs.push(OutputBinding {
+                    pin: o.pin.clone(),
+                    node: o.node.clone(),
+                });
+            }
+            Some(p)
+        }
+        None => None,
+    };
 
     if a.operating_point {
         // ADR-009 G9 (milestone P2) with ADR-015 D4's fail-fast: the deck's
@@ -1768,6 +1866,36 @@ fn run(a: RunArgs) -> Result<(), String> {
             }
         );
     }
+    // ADR-017 D1, D10: the inspector's server, once the CPU engine (and
+    // with it the GDB proxy's stop view) exists; its line after GDB's, and
+    // never with GDB's `listening on` (gdb_gate.py and the VS Code
+    // template match that).
+    let inspect_outputs: Vec<String> = prepared
+        .as_ref()
+        .map(|p| p.outputs.iter().map(|o| o.pin.clone()).collect())
+        .unwrap_or_default();
+    let inspector = match prepared {
+        Some(p) => {
+            let (n, mb) = (p.outputs.len(), p.save_mb);
+            let i = p.start(
+                a.inspect.unwrap_or(0),
+                inspect::Sources {
+                    stop: cpu.gdb_stop_view(),
+                    cpu: cpu.cpu_inspect(),
+                    pin_names: cpu.pin_names(),
+                    quantum_ns: cpu.quantum_ns(),
+                    gdb: cpu.gdb_status(),
+                },
+            )?;
+            eprintln!("bb run: inspector: {} (read-only; ADR-017)", i.url());
+            eprintln!(
+                "bb run: inspector: {n} node vectors saved, at least {mb} MB over the run \
+                 (ADR-017 D5)"
+            );
+            Some(i)
+        }
+        None => None,
+    };
     let renode_how = if cpu.leased() {
         format!("leased from the pool (pid {})", cpu.renode_pid())
     } else {
@@ -1849,6 +1977,11 @@ fn run(a: RunArgs) -> Result<(), String> {
     for (k, _) in &assert_outputs {
         bind(&mut sched, an_id, k, k, Direction::Output)?;
     }
+    // ADR-017 D5: the inspector's outputs, after the assertions'; no
+    // engine reads them, so the plan and every grant stay the same.
+    for k in &inspect_outputs {
+        bind(&mut sched, an_id, k, k, Direction::Output)?;
+    }
     let with_asserts = !assert_specs.is_empty();
     if with_asserts {
         let a8s = bbcore::assert::Assertions::new(assert_specs, a.duration, &fe.fidelity)?;
@@ -1892,9 +2025,14 @@ fn run(a: RunArgs) -> Result<(), String> {
         .and_then(|v| v.with_references(&vcd_refs))
         .map_err(|e| e.to_string())?;
 
+    // ADR-017 D6: the inspector's probe, last; it adds no boundary.
+    let mut inspect_probe = inspector.as_ref().map(inspect::Inspector::probe);
     let t_run = Instant::now();
     let summary = {
-        let mut probes: [&mut dyn Probe; 2] = [&mut csv, &mut vcd];
+        let mut probes: Vec<&mut dyn Probe> = vec![&mut csv, &mut vcd];
+        if let Some(p) = inspect_probe.as_mut() {
+            probes.push(p);
+        }
         let r = sched.run(a.duration, &mut sink, &mut probes);
         // On an error, the records of every completed grant are written
         // before the error is reported (ADR-003 D4).
@@ -1981,6 +2119,9 @@ fn run(a: RunArgs) -> Result<(), String> {
         .collect::<Vec<_>>()
         .join(", ");
     drop(sched); // stops Renode and releases ngspice
+
+    // ADR-017 D1: the inspector's server stops with the run.
+    let inspect_answered = inspector.map(inspect::Inspector::shutdown);
     let total_s = wall.elapsed().as_secs_f64();
 
     // ADR-008 D10: what the debugger did.
@@ -2140,6 +2281,9 @@ fn run(a: RunArgs) -> Result<(), String> {
             );
         }
     }
+    if let Some(n) = inspect_answered {
+        let _ = writeln!(so, "bb run: inspector: {n} requests answered (reads only)");
+    }
     if with_asserts {
         // The verdicts (ADR-010 D7), read back from the stream.
         let text = fs::read_to_string(a.out.join("events.jsonl"))
@@ -2276,6 +2420,17 @@ struct FrontEnd {
     /// The rung the run is at: `--fidelity`, else the bench's, else `fast`
     /// (ADR-009 D1).
     fidelity: String,
+    /// A project's view for the board inspector (ADR-017); `None` for a
+    /// board file.
+    inspect: Option<InspectFront>,
+}
+
+/// What the board inspector needs from a project's front end (ADR-017).
+struct InspectFront {
+    dir: PathBuf,
+    /// The CPU target, qualified (`main:U10`).
+    target: String,
+    scope: elab::InspectScope,
 }
 
 /// The `--assert` files: their assertions, and `(file name, text)` for
@@ -2412,6 +2567,7 @@ fn front_end(a: &RunArgs) -> Result<FrontEnd, String> {
             flagged: Vec::new(),
             stimulus: elab::Stimulus::default(),
             fidelity,
+            inspect: None,
         });
     }
     // A project: read-only (ADR-007 D7). board.bbm and bb.lock must be what
@@ -2490,7 +2646,13 @@ fn front_end(a: &RunArgs) -> Result<FrontEnd, String> {
             bbcore::cjson::Json::Arr(files_json),
         ));
     }
+    let inspect = InspectFront {
+        dir: dir.clone(),
+        target: format!("{}:{}", p.simulate, plan.target),
+        scope: plan.inspect_scope,
+    };
     Ok(FrontEnd {
+        inspect: Some(inspect),
         asserts: plan.asserts,
         assert_nodes: Some(plan.assert_nodes),
         board: plan.board,
@@ -2876,5 +3038,57 @@ mod tests {
         let mut wo = v.clone();
         wo.extend(["--gdb-wait".into(), "on".into()]);
         assert!(parse_args(&wo).is_err(), "--gdb-wait without --gdb");
+    }
+
+    /// ADR-017 D1: `--inspect <port>` and its refusals, beside `--gdb`'s.
+    /// (The memory bound is refused after elaboration, `inspect::prepare`;
+    /// its test is in `inspect`.)
+    #[test]
+    fn inspect_option_and_refusals() {
+        let with = |extra: &str| {
+            let v: Vec<String> = format!("--for 1ms --out out {extra}")
+                .split(' ')
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            parse_args(&v)
+        };
+        assert_eq!(with("").unwrap().inspect, None);
+        let a = with("--gdb 0 --inspect 0").unwrap();
+        assert_eq!((a.gdb, a.inspect), (Some(0), Some(0)), "both free ports");
+        let a = with("--gdb 3333 --inspect 3334 --gdb-wait off").unwrap();
+        assert_eq!(
+            (a.gdb, a.inspect, a.gdb_wait),
+            (Some(3333), Some(3334), false)
+        );
+        let err = |extra: &str, want: &str| {
+            let e = with(extra)
+                .err()
+                .unwrap_or_else(|| panic!("{extra}: accepted"));
+            assert!(e.contains(want), "{extra}: {e}");
+        };
+        err(
+            "--inspect 0",
+            "--inspect needs --gdb: it shows the board while the firmware is halted",
+        );
+        err("--inspect 0", "ADR-017 D1");
+        err("--gdb 0 --inspect 70000", "--inspect: expected a TCP port");
+        err("--gdb 0 --inspect", "--inspect needs a value");
+        err("--gdb 3333 --inspect 3333", "the same port as --gdb");
+        err(
+            "--gdb 0 --inspect 0 --elaborate-only",
+            "--elaborate-only starts no run",
+        );
+        err(
+            "--gdb 0 --inspect 0 --operating-point",
+            "--operating-point starts no run",
+        );
+        err(
+            "--gdb 0 --inspect 0 --netlist b.cir --firmware f.elf --target U1 --probe net:A",
+            "a board file has neither a schematic nor board.bbm",
+        );
+        // The usage names the option; the URL line (`bb run: inspector:
+        // http://...`) is printed by `run`, never in the usage.
+        assert!(!USAGE.contains("inspector: http") && USAGE.contains("[--inspect <port>]"));
     }
 }

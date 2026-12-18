@@ -114,6 +114,25 @@ order they run in):
     the CLI reference, every `make test` step in this list and in the
     README.
 
+The board inspector (ADR-017, after Phase 2's technical exit) added one
+step, which runs right after `gdb-test`:
+
+33. **`inspect-api`**: `bb run --gdb --inspect` on E1, over HTTP (see
+    [Inspect the board at a breakpoint](./debugging#inspect-the-board-at-a-breakpoint)).
+    With no debugger stop the inspector is passive: the committed ok-cold
+    hashes, and every output file equal to the same run without
+    `--inspect`, while a client reads the snapshot in a tight loop. At
+    two breakpoints, every value equals the reference run's `nets.csv` at
+    the circuit's time to the µV, the halt, the PC and the pending CPU
+    changes are checked against GDB and the run's `pin_edge` records, the
+    colours against the assertions, and the same session without
+    `--inspect` gives the same files. Its local companion, `make
+    inspect-test`, adds the page in headless Chromium (Playwright, not
+    installed by `make setup`) with screenshots, a deliberately violated
+    assertion, the wrong-order negative control, an attach halt and five
+    repeats; `make stop-view-test` checks the CPU engine's stop view with
+    Renode and GDB alone.
+
 ## Pooled or fresh: `POOL=0`
 
 `make test` and the gate targets run on a **warm Renode pool** by default

@@ -54,6 +54,37 @@ pub struct RunPlan {
     pub asserts: Vec<bbcore::assert::Spec>,
     /// The analog nets they read: `(kernel net, SPICE node)`.
     pub assert_nodes: Vec<(String, String)>,
+    /// What the board inspector needs from the elaboration (ADR-017 D5,
+    /// Interfaces E); read only by `inspect::prepare`.
+    pub inspect_scope: InspectScope,
+}
+
+/// The elaboration's analog scope, as the board inspector reads it (ADR-017
+/// D5, D8, Interfaces E). Filled on every project run by an infallible
+/// builder ([`inspect_scope`]): only inserts of data the elaborator already
+/// holds, no error and no panic path.
+#[derive(Clone, Debug, Default)]
+pub struct InspectScope {
+    /// Board net (display name) -> its lower-case deck node, for every net
+    /// in the analog scope (`nodes_used`), node `0` included.
+    pub nodes: BTreeMap<String, String>,
+    /// Digital-only net (ADR-014 D4) -> its driver's kernel net.
+    pub digital_only: BTreeMap<String, String>,
+    /// Board net -> why it has no deck node.
+    pub out_of_scope: BTreeMap<String, String>,
+    /// Package-limit assertion name -> (board, reference, pin number),
+    /// recorded where the assertion is generated (`limit_assertions`).
+    pub limit_pins: BTreeMap<String, (String, String, String)>,
+    /// (board, reference, pin number) -> the node a bench open fault moved
+    /// the pin onto (`bb_fault<k>`), recorded where `opened` is built.
+    pub opened: BTreeMap<(String, String, String), String>,
+    /// (board, reference) -> `("analog", None)` for an instance in the deck,
+    /// or `("out_of_scope", Some(reason))` for one the elaborator left out
+    /// (run.json's `analog` and `out_of_scope`). Not in Interfaces E as
+    /// first written: `MapPart::status` needs the elaborator's own decision
+    /// (a bench exclusion, no view at the rung), which board.bbm alone does
+    /// not give.
+    pub parts: BTreeMap<(String, String), (String, Option<String>)>,
 }
 
 /// What a `bb-bench/1` bench drives at run time (ADR-010 D3, D4).
@@ -3261,10 +3292,10 @@ pub fn plan(a: &PlanArgs) -> Result<RunPlan, String> {
     // ADR-009 D3 (Amendment 11): package limits as automatic assertions, at
     // pi and with `bb run --limits`; never at fast by default, so no fast
     // event stream changes.
-    let (limit_specs, limit_nodes, limit_json) = if a.fidelity == "pi" || a.limits {
+    let (limit_specs, limit_nodes, limit_json, limit_pins) = if a.fidelity == "pi" || a.limits {
         limit_assertions(board, simset, &excluded, a.imp, &nodes_used)?
     } else {
-        (Vec::new(), Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new(), BTreeMap::new())
     };
     // D6: a net an ideal bench source forces is a tautology to check.
     let mut forced: Vec<(String, String)> = Vec::new();
@@ -3298,6 +3329,20 @@ pub fn plan(a: &PlanArgs) -> Result<RunPlan, String> {
             assert_nodes.push((k, n));
         }
     }
+
+    // ADR-017 D5: the inspector's view of the scope (infallible).
+    let inspect_scope = inspect_scope(&ScopeArgs {
+        board,
+        simset,
+        in_scope: in_scope.as_ref(),
+        nodes_used: &nodes_used,
+        digital_only_names: &digital_only_names,
+        drivers: pins.iter().chain(dev_pins.iter()),
+        opened: &opened,
+        limit_pins,
+        emitted: &emitted,
+        out_of_scope: &out_of_scope,
+    });
 
     // --- run.json (static part).
     let not_simulated: Vec<Json> = board
@@ -3513,7 +3558,98 @@ pub fn plan(a: &PlanArgs) -> Result<RunPlan, String> {
         stimulus: stim,
         asserts,
         assert_nodes,
+        inspect_scope,
     })
+}
+
+/// What [`inspect_scope`] reads: data the elaborator already holds.
+struct ScopeArgs<'a, I> {
+    board: &'a Board,
+    simset: &'a [String],
+    /// The bench's `[analog] nets` (display names); `None`: every net.
+    in_scope: Option<&'a BTreeSet<String>>,
+    nodes_used: &'a BTreeSet<String>,
+    digital_only_names: &'a BTreeSet<String>,
+    /// The bound MCU and device pins (an output drives a digital-only net).
+    drivers: I,
+    opened: &'a BTreeMap<(String, String), BTreeMap<String, String>>,
+    limit_pins: BTreeMap<String, (String, String, String)>,
+    /// The instances in the deck.
+    emitted: &'a BTreeSet<(String, String)>,
+    /// run.json's `out_of_scope` entries (`{ref: "<board>:<ref>", reason}`).
+    out_of_scope: &'a [Json],
+}
+
+/// The board inspector's scope (ADR-017 D5, Interfaces E). Infallible: a
+/// net the elaborator cannot place gets a reason, never an error.
+fn inspect_scope<'a, I>(a: &ScopeArgs<'a, I>) -> InspectScope
+where
+    I: Iterator<Item = &'a PinBinding> + Clone,
+{
+    let mut s = InspectScope {
+        limit_pins: a.limit_pins.clone(),
+        ..InspectScope::default()
+    };
+    for ((b, r), pins) in a.opened {
+        for (number, node) in pins {
+            s.opened
+                .insert((b.clone(), r.clone(), number.clone()), node.clone());
+        }
+    }
+    for (b, r) in a.emitted {
+        s.parts
+            .insert((b.clone(), r.clone()), ("analog".to_string(), None));
+    }
+    for o in a.out_of_scope {
+        let q = o.get("ref").and_then(Json::as_str).unwrap_or_default();
+        let why = o.get("reason").and_then(Json::as_str).map(str::to_string);
+        if let Some((b, r)) = q.split_once(':') {
+            s.parts.insert(
+                (b.to_string(), r.to_string()),
+                ("out_of_scope".to_string(), why),
+            );
+        }
+    }
+    let simulated = |b: &str| a.simset.iter().any(|x| x == b);
+    for n in &a.board.nets {
+        if simulated(&n.board) && a.nodes_used.contains(&n.spice) {
+            s.nodes.insert(n.name.clone(), n.spice.to_ascii_lowercase());
+            continue;
+        }
+        if simulated(&n.board) && a.digital_only_names.contains(&n.name) {
+            let driver = a.drivers.clone().find(
+                |p| matches!(&p.kind, PinKind::Out { net, .. } if net.eq_ignore_ascii_case(&n.spice)),
+            );
+            match driver {
+                Some(d) => {
+                    s.digital_only.insert(n.name.clone(), d.kernel_net());
+                }
+                None => {
+                    s.out_of_scope.insert(
+                        n.name.clone(),
+                        "a digital-only net (ADR-014 D4) that no bound output drives".into(),
+                    );
+                }
+            }
+            continue;
+        }
+        let why = if !simulated(&n.board) {
+            format!(
+                "board {} is not simulated (the run simulates {})",
+                n.board,
+                a.simset.join(", ")
+            )
+        } else if n.unconnected {
+            "an unconnected pin (a KiCad unconnected-(...) net)".to_string()
+        } else if a.in_scope.is_some_and(|x| !x.contains(&n.name)) {
+            "outside the bench's [analog] nets".to_string()
+        } else {
+            "nothing in the analog deck (only unmodelled, excluded or unsimulated parts on it)"
+                .to_string()
+        };
+        s.out_of_scope.insert(n.name.clone(), why);
+    }
+    s
 }
 
 /// The SPICE nodes of a view's ports for one instance, in port order.
@@ -3592,7 +3728,12 @@ fn port_nodes(
 
 /// The limit assertions of a run, their analog nets and run.json's
 /// `limits` entries.
-type LimitAssertions = (Vec<bbcore::assert::Spec>, Vec<(String, String)>, Vec<Json>);
+type LimitAssertions = (
+    Vec<bbcore::assert::Spec>,
+    Vec<(String, String)>,
+    Vec<Json>,
+    BTreeMap<String, (String, String, String)>,
+);
 
 /// ADR-009 D3 (Amendment 11): every package limit of an instance on a
 /// simulated board as an automatic `range` assertion over the whole run,
@@ -3621,6 +3762,8 @@ fn limit_assertions(
     let mut specs: Vec<Spec> = Vec::new();
     let mut nodes: Vec<(String, String)> = Vec::new();
     let mut json: Vec<Json> = Vec::new();
+    // ADR-017 D8: each asserted limit's pin (board, reference, number).
+    let mut pins_of: BTreeMap<String, (String, String, String)> = BTreeMap::new();
     let clean = |s: &str| -> String {
         s.chars()
             .map(|c| {
@@ -3659,9 +3802,9 @@ fn limit_assertions(
         }
         let q = format!("{}:{}", i.board, i.reference);
         let ex = excluded.contains(&(i.board.clone(), i.reference.clone()));
-        // The net of a package pin (by name, through its numbers), if
-        // connected.
-        let net_of = |name: &str| -> Option<String> {
+        // The instance pin number and net of a package pin (by name,
+        // through its numbers), if connected.
+        let pin_net_of = |name: &str| -> Option<(String, String)> {
             pkg.pins
                 .pins
                 .iter()
@@ -3670,10 +3813,11 @@ fn limit_assertions(
                     i.pins
                         .iter()
                         .find(|x| x.number == p.number)
-                        .and_then(|x| x.net.clone())
-                        .filter(|n| board.net(n).is_some_and(|nn| !nn.unconnected))
+                        .and_then(|x| x.net.clone().map(|n| (x.number.clone(), n)))
+                        .filter(|(_, n)| board.net(n).is_some_and(|nn| !nn.unconnected))
                 })
         };
+        let net_of = |name: &str| -> Option<String> { pin_net_of(name).map(|(_, n)| n) };
         // The part's ground: its first ground pin's net, None on node 0.
         let ground = pkg
             .pins
@@ -3741,6 +3885,10 @@ fn limit_assertions(
             let msg = Some(format!("{pkg_at} {text}{prov}"));
             let (kind, not_evaluable) = match lim {
                 Some(lim) => {
+                    if let Some((number, _)) = pin_net_of(pin) {
+                        pins_of
+                            .insert(name.clone(), (i.board.clone(), i.reference.clone(), number));
+                    }
                     let n = net.expect("checked");
                     for x in std::iter::once(&n).chain(minus.iter()) {
                         if !nodes.iter().any(|(k, _)| k == x) {
@@ -3850,7 +3998,7 @@ fn limit_assertions(
             }
         }
     }
-    Ok((specs, nodes, json))
+    Ok((specs, nodes, json, pins_of))
 }
 
 /// The SPICE node of a net (its display name).

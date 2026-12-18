@@ -41,7 +41,8 @@ usage: bb run --netlist <board.cir> --firmware <elf> --target <ref> --for <time>
               [--max-quantum 10ms] [--renode-quantum 10us] [--sample-rate 100kHz] [--seed 0]
               [--renode <path>] [--verify edges] [--no-verify] [--engine-order mcu-first]
               [--lookahead on|off] [--adc-push change|every]
-              [--renode-pool env|off] [--uart-log on|off] [--gdb <port> [--gdb-wait on|off]]
+              [--renode-pool env|off] [--uart-log on|off]
+              [--gdb <port> [--gdb-wait on|off] [--inspect <port>]]
               [--ngspice-watchdog 200000,10000] [--ngspice-lattice-snap on|off]
               [--assert <file.toml> ...] [--image <instance>=<file.elf> ...]
               [--pi-oe pin-cnf|fixed] [--operating-point] [--limits]
@@ -95,6 +96,7 @@ There are two front ends:
 | `--uart-log on\|off` | `on` (default): on the nRF52840, every line the firmware writes to UARTE0/1 becomes an `info` log record at the time of its last byte. |
 | `--gdb <port>` | Debug the firmware with GDB: a GDB remote server on `127.0.0.1:<port>` (`0`: a free port, printed). Forces lookahead off and starts Renode fresh. A breakpoint, a step, a write or a peripheral read can change the results, and the first one marks the run; attaching, halting, reading and detaching do not. See [Debugging with GDB](../guide/debugging). |
 | `--gdb-wait on\|off` | `on` (default): the CPU waits at reset until a debugger attaches and continues. `off`: the run starts at once; attach at any time. |
+| `--inspect <port>` | With `--gdb`, on a project: while the run lasts, serve a read-only view of the board (ADR-017) at `http://127.0.0.1:<port>/<token>/` (`0`: a free port; the URL with its per-run token is printed on stderr). It draws the project's KiCad sheets with each pin labelled by its net's value at the circuit's last exchange, coloured by the run's assertions, and shows the CPU's halt (reason, virtual time, PC and symbol) and its pin changes the circuit has not seen yet. Reads only: a run with `--inspect` gives the same outputs as without it, and `run.json` does not record it. Refused without `--gdb`, on a board file, with `--elaborate-only` or `--operating-point`, on `--gdb`'s own port, and when the node values it saves would exceed 2048 MB. See [Inspect the board at a breakpoint](../guide/debugging#inspect-the-board-at-a-breakpoint). |
 
 The full help text (`bb --help`) explains each option in more detail.
 

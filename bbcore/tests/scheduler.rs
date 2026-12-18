@@ -1213,3 +1213,141 @@ fn reset_records_sort_like_logs() {
         ]
     );
 }
+
+/// ADR-017 D6: a probe's `on_window` gets a sampler whose `assertions()`
+/// is the run's own evaluator (`None` without assertions) at every
+/// exchange, the initial one included; reading it changes no record and
+/// no other probe's output.
+#[test]
+fn a_probe_reads_the_assertions_through_its_sampler() {
+    use bbcore::assert::{Assertions, ExpectState, Kind, Limits, Spec, Window};
+    use bbcore::probe::NetSampler;
+    use bbcore::NetValues;
+
+    /// What the observer saw: per exchange, `now` and each assertion's
+    /// state (or `None` when the sampler gave no evaluator).
+    type Seen = Vec<(Time, Option<Vec<ExpectState>>)>;
+    struct Observer(Seen);
+    impl Probe for Observer {
+        fn next_sample_time(&self, _now: Time) -> Option<Time> {
+            None
+        }
+        fn on_boundary(&mut self, _p: Time, _n: Time, _nets: &NetValues) -> std::io::Result<()> {
+            panic!("the scheduler calls on_window")
+        }
+        fn on_window(
+            &mut self,
+            _prev: Time,
+            now: Time,
+            nets: &NetValues,
+            sampler: &dyn NetSampler,
+        ) -> std::io::Result<()> {
+            let states = sampler.assertions().map(|a| {
+                a.expectations(now, nets)
+                    .into_iter()
+                    .map(|e| e.state)
+                    .collect()
+            });
+            self.0.push((now, states));
+            Ok(())
+        }
+        fn finish(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // PA5 toggles every 50 ms; the assertion counts its rises in the first
+    // 120 ms (one, at 50 ms; the next, at 150 ms, is outside), so it passes,
+    // decided at the first exchange after its close.
+    let run = |asserts: bool, observe: bool| -> (Vec<u8>, Vec<u8>, Vec<u8>, Seen) {
+        let j: Journal = Rc::default();
+        let mut s = Scheduler::new(cfg(Time::from_ms(10))).unwrap();
+        let mut mcu = Mock::new("mcu", &j, |now| {
+            let p = Time::from_ms(50).as_fs();
+            Time::from_fs((now.as_fs() / p + 1) * p)
+        });
+        mcu.toggle = Some(("PA5".into(), Time::from_ms(50)));
+        let mut analog = Mock::new("analog", &j, |_| Time::MAX);
+        analog.follow = Some(("IN".into(), "OUT".into()));
+        let mcu = s.add_engine(Box::new(mcu)).unwrap();
+        let an = s.add_engine(Box::new(analog)).unwrap();
+        s.bind(mcu, "PA5", "PA5", Direction::Output).unwrap();
+        s.bind(an, "IN", "PA5", Direction::Input).unwrap();
+        s.bind(an, "OUT", "LED_A", Direction::Output).unwrap();
+        if asserts {
+            let spec = Spec {
+                name: "rises".into(),
+                kind: Kind::Count {
+                    net: "PA5".into(),
+                    level: Some(1),
+                    lim: Limits {
+                        min: Some(1),
+                        max: Some(1),
+                    },
+                },
+                window: Window {
+                    to: Some(Time::from_ms(120)),
+                    ..Window::default()
+                },
+                requires: None,
+                msg: None,
+                not_evaluable: None,
+            };
+            let a = Assertions::new(vec![spec], Time::from_ms(200), "fast").unwrap();
+            s.set_assertions(a).unwrap();
+        }
+        let mut csv = CsvWriter::sampled(
+            Vec::new(),
+            Time::from_ms(1),
+            vec!["PA5".into(), "LED_A".into()],
+        )
+        .unwrap();
+        let mut vcd = VcdWriter::new(
+            Vec::new(),
+            &[("PA5", VcdKind::Wire), ("LED_A", VcdKind::Real)],
+        );
+        let mut obs = Observer(Vec::new());
+        let mut sink = EventSink::new(Vec::new());
+        {
+            let mut probes: Vec<&mut dyn Probe> = vec![&mut csv, &mut vcd];
+            if observe {
+                probes.push(&mut obs);
+            }
+            s.run(Time::from_ms(200), &mut sink, &mut probes).unwrap();
+            for p in probes.iter_mut() {
+                p.finish().unwrap();
+            }
+        }
+        (sink.into_inner(), csv.into_inner(), vcd.into_inner(), obs.0)
+    };
+
+    let (ev0, csv0, vcd0, _) = run(true, false);
+    let (ev1, csv1, vcd1, seen) = run(true, true);
+    assert_eq!(ev0, ev1, "the records change with the observer");
+    assert_eq!(csv0, csv1);
+    assert_eq!(vcd0, vcd1);
+    let text = String::from_utf8(ev1).unwrap();
+    assert!(
+        text.contains(r#""type":"assert","t_fs":120000000000000,"name":"rises","outcome":"pass""#),
+        "{text}"
+    );
+    // Every exchange, the initial one first, with the evaluator.
+    assert_eq!(seen.first().map(|x| x.0), Some(Time::ZERO));
+    assert!(seen.len() > 2, "{seen:?}");
+    assert!(seen.iter().all(|(_, s)| s.is_some()), "{seen:?}");
+    for (now, s) in &seen {
+        let st = &s.as_ref().unwrap()[0];
+        if *now <= Time::from_ms(120) {
+            assert_eq!(*st, ExpectState::Records, "at {now}");
+        } else {
+            assert_eq!(
+                *st,
+                ExpectState::Decided(bbcore::event::AssertOutcome::Pass),
+                "at {now}"
+            );
+        }
+    }
+    // Without assertions the sampler gives none, at every exchange.
+    let (_, _, _, none) = run(false, true);
+    assert!(!none.is_empty() && none.iter().all(|(_, s)| s.is_none()));
+}

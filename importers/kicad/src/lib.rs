@@ -9,7 +9,11 @@
 //! Resolution, `board.bbm` and the project file are in `bb` (`cli/src`),
 //! which has the packages.
 
+pub mod check;
 pub mod cli;
+pub mod geom;
 pub mod netlist;
 pub mod schematic;
 pub mod sexp;
+pub mod sheet;
+pub mod svg;

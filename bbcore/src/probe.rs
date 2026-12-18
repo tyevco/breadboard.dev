@@ -25,6 +25,12 @@ pub trait NetSampler {
     fn digital_changes(&self, _net: &str) -> Vec<PinSignal> {
         Vec::new()
     }
+
+    /// The run's assertion evaluator, for an observer that is not an output
+    /// (the board inspector, ADR-017 D6); a pure read. Default: `None`.
+    fn assertions(&self) -> Option<&crate::assert::Assertions> {
+        None
+    }
 }
 
 /// Something that observes net values at exchange boundaries.

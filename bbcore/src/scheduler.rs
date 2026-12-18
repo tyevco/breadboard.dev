@@ -1327,6 +1327,7 @@ impl Scheduler {
             nets: &self.nets,
             prev_nets: &self.prev_nets,
             changes: &self.changes,
+            assertions: self.assertions.as_ref(),
         };
         for p in probes.iter_mut() {
             p.on_window(prev, now, &self.nets, &sampler)?;
@@ -1497,6 +1498,8 @@ struct WindowSampler<'a> {
     nets: &'a NetValues,
     prev_nets: &'a NetValues,
     changes: &'a NetChanges,
+    /// The run's evaluator, read-only (ADR-017 D6).
+    assertions: Option<&'a Assertions>,
 }
 
 impl WindowSampler<'_> {
@@ -1528,6 +1531,10 @@ impl NetSampler for WindowSampler<'_> {
         self.digital(net)
             .map(|ch| ch.iter().map(|(_, s)| *s).collect())
             .unwrap_or_default()
+    }
+
+    fn assertions(&self) -> Option<&Assertions> {
+        self.assertions
     }
 }
 

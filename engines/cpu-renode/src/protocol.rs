@@ -152,6 +152,8 @@ pub struct Client {
     /// Messages sent on this connection (requests and event answers): what
     /// Renode's receive thread has received.
     sent: u64,
+    /// ADR-017 D4: the grant mirror every received GPIO event goes to too.
+    mirror: Option<std::sync::Arc<std::sync::Mutex<crate::CpuInspect>>>,
 }
 
 impl Client {
@@ -165,6 +167,7 @@ impl Client {
             next_id: 0,
             events: Vec::new(),
             sent: 0,
+            mirror: None,
         })
     }
 
@@ -405,6 +408,18 @@ impl Client {
         Ok(u64::from_le_bytes(b))
     }
 
+    /// Mirror every GPIO event received into `m` too (ADR-017 D4); the
+    /// only push is in `server_request`, and `restore_events` does not
+    /// push.
+    pub fn set_mirror(&mut self, m: Option<std::sync::Arc<std::sync::Mutex<crate::CpuInspect>>>) {
+        self.mirror = m;
+    }
+
+    /// The events received and not yet taken (`take_events`), in order.
+    pub fn buffered_events(&self) -> &[GpioEvent] {
+        &self.events
+    }
+
     /// GPIO events received since the last call, in arrival (emulation) order.
     pub fn take_events(&mut self) -> Vec<GpioEvent> {
         std::mem::take(&mut self.events)
@@ -500,11 +515,17 @@ impl Client {
         let descriptor = i32::from_le_bytes(data[0..4].try_into().expect("4 bytes"));
         let time_ns = u64::from_le_bytes(data[4..12].try_into().expect("8 bytes"));
         let state = data[12] != 0;
-        self.events.push(GpioEvent {
+        let ev = GpioEvent {
             descriptor,
             time_ns,
             state,
-        });
+        };
+        if let Some(m) = &self.mirror {
+            let mut v = m.lock().unwrap_or_else(|e| e.into_inner());
+            v.events.push(ev);
+            v.seq += 1;
+        }
+        self.events.push(ev);
         self.send(mid, &response_header(cmd, TYPE_SUCCESS))
     }
 
@@ -788,6 +809,81 @@ mod tests {
             .to_string();
         assert!(e.contains("version"), "{e}");
         renode.join().unwrap();
+    }
+
+    /// ADR-017 D4: with a mirror, every GPIO event the client receives
+    /// goes to it too, where it arrives (one `seq` step each); an event
+    /// received before the mirror existed reaches it only through the
+    /// advance's seeding from `buffered_events`; `restore_events` (a
+    /// reconnect) does not push.
+    #[test]
+    fn events_are_mirrored_where_they_arrive() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            read_frame(&mut s);
+            s.write_all(&frame(0x8000, CMD_CHECK_VERSION, TYPE_SUCCESS, &[]))
+                .unwrap();
+            for (id, (d, t)) in [(0x8001u16, (2i32, 100_000u64)), (0x8002, (3, 105_000))] {
+                assert_eq!(
+                    read_frame(&mut s),
+                    frame(id, CMD_RUN_FOR, TYPE_REQUEST, &10_000u64.to_le_bytes())
+                );
+                let mut ev = Vec::new();
+                ev.extend_from_slice(&d.to_le_bytes());
+                ev.extend_from_slice(&t.to_le_bytes());
+                ev.push(1);
+                ev.extend_from_slice(&[0u8; 7]);
+                s.write_all(&frame(0x8010, CMD_GPIO, TYPE_EVENT_REQUEST, &ev))
+                    .unwrap();
+                assert_eq!(
+                    read_frame(&mut s),
+                    frame(0x8010, CMD_GPIO, TYPE_SUCCESS, &[])
+                );
+                s.write_all(&frame(id, CMD_RUN_FOR, TYPE_SUCCESS, &[]))
+                    .unwrap();
+            }
+        });
+        let ev = |descriptor, time_ns| GpioEvent {
+            descriptor,
+            time_ns,
+            state: true,
+        };
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut c = Client::handshake(stream, Duration::from_secs(10)).unwrap();
+        // Received between two grants, before the mirror exists (as a
+        // brown-out's reset events arrive while Renode is paused).
+        c.run_for(10_000).unwrap();
+        let m = std::sync::Arc::new(std::sync::Mutex::new(crate::CpuInspect::default()));
+        c.set_mirror(Some(m.clone()));
+        assert_eq!(c.buffered_events(), [ev(2, 100_000)]);
+        assert!(m.lock().unwrap().events.is_empty());
+        // The advance seeds the mirror: carried events, then the buffer.
+        let carried = [ev(1, 100_000)];
+        m.lock().unwrap().reset(
+            (100_000, 110_000),
+            [(bbcore::Level::Low, false); 4].into_iter(),
+            &carried,
+            c.buffered_events(),
+        );
+        c.run_for(10_000).unwrap();
+        {
+            let v = m.lock().unwrap();
+            assert_eq!(v.events, [ev(1, 100_000), ev(2, 100_000), ev(3, 105_000)]);
+            assert_eq!(v.seq, 2);
+            assert_eq!(v.grant_ns, Some((100_000, 110_000)));
+        }
+        assert_eq!(c.take_events(), [ev(2, 100_000), ev(3, 105_000)]);
+        c.restore_events(vec![ev(0, 104_000)]);
+        assert_eq!(c.buffered_events(), [ev(0, 104_000)]);
+        let v = m.lock().unwrap().clone();
+        assert_eq!(
+            (v.events.len(), v.seq),
+            (3, 2),
+            "restore_events pushes nothing"
+        );
+        server.join().unwrap();
     }
 
     /// ADR-004 Amendment 8: at [`EC_MESSAGE_LIMIT`] a request fails with a

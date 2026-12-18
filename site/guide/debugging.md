@@ -92,6 +92,167 @@ times on E1.
 - **No timeouts.** A halted CPU can hold a grant open for as long as you
   like.
 
+## Inspect the board at a breakpoint
+
+`bb run --gdb <port> --inspect <port>` serves, while the run lasts, a
+read-only view of the whole board in your browser (ADR-017). It is meant
+to be read while GDB holds the CPU at a breakpoint: the project's KiCad
+sheets, with every part pin labelled by its net's voltage (or digital
+level), coloured against what the run's assertions expect there, and the
+halt: its reason, the CPU's virtual time, the program counter and its
+symbol.
+
+```sh
+cd examples/dial-me-spinner
+bb run --gdb 3333 --inspect 0 --for 120ms --bench bench/cold.toml \
+    --assert asserts/e1.toml --out out/debug
+```
+
+`bb` prints the inspector's address on stderr, right after GDB's line:
+
+```text
+bb run: inspector: http://127.0.0.1:41235/5f0c...e9/ (read-only; ADR-017)
+bb run: inspector: 58 node vectors saved, at least 5 MB over the run (ADR-017 D5)
+```
+
+Open that address in a browser on the same machine. `--inspect 0` picks a
+free port. The path carries a token that `bb` draws for every run; the
+inspector answers nothing without it, and it listens on `127.0.0.1` only.
+It needs a project (a board file has no schematic) and `--gdb`.
+
+### What the page shows
+
+- **The header.** The CPU line, for example `CPU main:U10 halted at
+  35.229 ms: breakpoint (sw), PC 0x000037b4 regulator_disable+0x4` (E1
+  with `break regulator_disable`), and the circuit line, `Circuit at 35.22
+  ms, the last exchange of every engine, 9 µs before the CPU`. A banner
+  says when the run carries a debug mark.
+- **The sheets.** Each sheet of each board, drawn from the project's own
+  `.kicad_sch` files, with pan and zoom (drag, the mouse wheel, and Fit).
+  Every pin has a label of at most six characters: a voltage (`3.30V`,
+  `321mV`), a level on a digital-only net (`H`, `L`), `Hi-Z` for an MCU
+  output whose output enable is off, or `H>L` for a pin the CPU has
+  changed since the circuit's last exchange. A pin without a value (off
+  the analog scope, unconnected) has an empty label; hover over it for the
+  reason. Hovering over a pin shows its net, the exact value in volts, the
+  MCU's level, the pending changes and every expectation on the net,
+  digital ones included (an edge on `U10.P1.04` is listed on the pins of
+  `LED_PWR_EN`). A sheet box in a drawing opens the sheet it names when
+  exactly one sheet of the board carries that KiCad page number; when the
+  number is missing or repeated, the page says so, and the sheet is chosen
+  in the side panel.
+- **The side panel.** The boards and their sheets, the CPU's pending pin
+  changes, the expectations (those that apply now first, with their
+  values against their limits and their windows), and a search over the
+  board's nets: type part of a net's name to see its value and the sheets
+  its pins are on.
+
+A sheet whose drawing does not match `board.bbm` (a stale schematic, or a
+part missing from it) is shown as a table of parts and pins instead, with
+the same labels, and the reasons. So is a board with no `.kicad_sch` next
+to its netlist or KiCad project.
+
+### Circuit time and halt time
+
+Every value on the page is the circuit's value at the **last exchange** of
+all engines, `t_a`. The CPU halted later, at `t_h`, inside the grant it
+was running. The page never shows a value as if it were the value at
+`t_h`: no engine computed one there.
+
+Under `--gdb` a board with a feedback loop runs in one-cell grants, so the
+two are at most one lattice cell (10 µs) apart. On a board without a loop
+the gap can reach `--max-quantum` (10 ms by default); pass `--max-quantum
+10us` to keep it at one cell. `--inspect` cannot do that for you: it
+would change the grant records, and the inspector changes nothing.
+
+The CPU's GPIO writes between `t_a` and `t_h` have not reached the circuit
+yet. The page lists them as **pending** (`P0.06 to 0 at 35.221375 ms`),
+at the time the run's `pin_edge` record will later carry, and labels the
+pin `H>L`. Pins that a PWM channel drives are not in that list.
+
+A step that executes `wfi` leaves the CPU asleep. GDB shows it stopped,
+but virtual time flows until an interrupt wakes it, so the board keeps
+running. The page says so, and settles again when the CPU parks at its
+wake.
+
+### Colours
+
+The colours come from the run's own assertions (the bench's `[[assert]]`
+and the `--assert` files), read from the kernel's evaluator at `t_a`, so
+they never disagree with the `assert` records:
+
+- **green with a check mark**: every expectation that applies to the net
+  holds now;
+- **red with a cross**: one does not;
+- **grey**: none applies (no assertion on the net, its window is closed
+  or not yet open, its `while` level does not hold, or it is an `at` or a
+  record kind, which bound a value only at instants);
+- **`!`** after the mark: the net is in range now, but its assertion has
+  already failed in this run;
+- **`~`**: a `settle` assertion on the net is before its deadline.
+
+A `range` colours the pins of its `net`, not of its `ref`. A package
+limit (`limit:<board>:<ref>.<pin>:<key>`, at `pi` or with `--limits`)
+colours its one pin. A pin that a bench open fault moved off its net shows
+its own node's value and no colour of the net.
+
+E1's own `asserts/e1.toml` colours few nets (LSW-3 colours LED_DIN, LSW-2
+colours VLED after a fall). To colour more of the board, pass a second
+`--assert` file of `range` assertions over the whole run, for example the
+rails, each limit taken from a datasheet and never from a run's values
+(`asserts/e1-rails.toml` is such a file for E1: `--assert asserts/e1.toml
+--assert asserts/e1-rails.toml`):
+
+```toml
+schema = "bb-bench/1"
+
+[[assert]]
+name = "3V3-VDD"
+kind = "range"
+net = "+3V3"
+min = "1.7V"
+max = "3.366V"
+msg = "+3V3 within the nRF52840's VDD range"
+```
+
+### Memory
+
+The inspector reads every node of the analog scope at every exchange,
+through the same route the assertions use, and in no output file.
+ngspice keeps those vectors for the whole run, so `bb` prints an estimate
+(at least one point per lattice cell, 8 bytes a point) and refuses a run
+whose estimate exceeds 2048 MB. E1 cold's 58 nodes over 120 ms take about
+6 MB; a 2.7 s run with 100 nodes about 216 MB.
+
+### What it does not change, and what it cannot do
+
+A run with `--inspect` and no debugger stop gives `nets.csv`, `nets.vcd`,
+`events.jsonl` and `run.json` byte-identical to the same run without it.
+A session with breakpoints gives the same files with and without it.
+`--inspect` is not recorded in `run.json`, and the inspector writes
+nothing to `--out` or into the project. When the run ends, the summary
+says how many requests it answered, and the server stops.
+
+Its gates: `make inspect-api` (in `make test`) checks this passivity, two
+breakpoint stops on E1 over HTTP and the listener's rules; `make
+inspect-test` (local: it needs Playwright with Chromium, which `make
+setup` does not install) loads this page in headless Chromium at each
+stop, with screenshots, a deliberately violated assertion
+(`tests/inspect/e1-red.toml`), the wrong-order firmware's negative
+control, an attach halt and repeats.
+
+It cannot:
+
+- control the run: continue and step stay with GDB;
+- show values between exchanges, values interpolated to the halt, or
+  history (read `nets.vcd` in a viewer after the run, see
+  [Viewers](./viewing));
+- show peripheral registers (reading them can change the results);
+- draw the PCB, colour wires, or highlight a net across sheets;
+- run without `--gdb`, on a board file, or with more than one CPU;
+- be reached from another machine (it has no TLS and listens on
+  `127.0.0.1` only).
+
 ## What GDB cannot do here
 
 - **`monitor` is refused.** GDB's `monitor` reaches Renode's own monitor,

@@ -368,6 +368,19 @@ make gdb-test   # in make test: attach without a stop is identical, a breakpoint
 make gdb        # the M9 gate, about 5 min
 ```
 
+While GDB holds the CPU, `bb run --gdb <port> --inspect 0` shows the
+whole board in a browser (ADR-017): the project's KiCad sheets with every
+pin labelled by its net's voltage or level at the circuit's last exchange,
+green or red against the run's assertions (grey where none applies), and
+the halt's reason, virtual time, PC and symbol. `bb` prints the address
+(on `127.0.0.1`, with a per-run token); the inspector changes no output.
+See [Inspect the board at a breakpoint](https://tyevco.github.io/breadboard.dev/guide/debugging#inspect-the-board-at-a-breakpoint).
+
+```sh
+make inspect-api    # in make test: passive without a stop, and two breakpoints checked over HTTP
+make inspect-test   # local (Playwright and Chromium): the page at each stop, with screenshots
+```
+
 ## Systems: the main and base boards
 
 dial-me-spinner is two KiCad projects, the main board and the base board,
@@ -571,6 +584,13 @@ The run writes these files to `out/spike/`:
     against local fixtures), `make limits-test` (package limits as
     automatic assertions, ADR-009 D3) and `make docs-sync` (the quickstart
     page, the CLI reference and these lists in step with the code).
+12. `make inspect-api` (ADR-017, the board inspector): `bb run --gdb
+    --inspect` on E1. Without a debugger stop every output file equals the
+    run without `--inspect` and the committed hashes; at two breakpoints
+    the served values equal the reference run's `nets.csv` at the
+    circuit's time to the µV, and the halt, the pending CPU changes and
+    the colours are checked against GDB, the `pin_edge` records and the
+    assertions.
 
 The example boards take their MCU and its pin models from component
 packages (`packages/`, `spec/package.md`): `*bb part U1

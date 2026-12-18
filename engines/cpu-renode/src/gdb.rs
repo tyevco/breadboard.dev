@@ -90,6 +90,23 @@
 //! can have side effects). The engine turns the first one into a `warn` log
 //! record; attaching, halting at a slice boundary, reading registers and
 //! RAM and detaching change nothing and leave no mark.
+//!
+//! # The stop view (ADR-017 D3)
+//!
+//! Started with `inspect` (`bb run --inspect`), the brain also publishes
+//! what it has decided about the CPU's stop state as a [`StopView`]: the
+//! phase, the open `RUN_FOR`, and the current halt with its reason, the
+//! CPU's virtual time while it is parked in it, whether the CPU sleeps in
+//! WFI, and its PC from the debugger's own register reads and writes. Only
+//! the brain writes the view; a reader locks, clones and unlocks. In a
+//! breakpoint, watchpoint or step epoch (each of which marks the run) the
+//! brain sends one more state read after the park, the *info read*: R1's
+//! monitor command under its own tag, repeated every 2 ms while the CPU
+//! sleeps and at the next `RUN_FOR` after an end park. It never decides a
+//! resume, and it never calls R1's read or forwards a `c` or `s`. Attach,
+//! reset and Ctrl-C halts take their time from R1's own read and add no
+//! packet. Without `inspect` the brain publishes nothing and sends no
+//! packet it would not send otherwise.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{Read, Write};
@@ -146,6 +163,199 @@ pub struct GdbStatus {
     /// Connections to Renode's internal stub port other than the proxy's,
     /// shut down before Renode read a byte of them (`addr:port`).
     pub refused: Vec<String>,
+}
+
+/// What the proxy knows about the CPU's stop state (ADR-017 D3).
+/// Written only by the proxy's brain thread; readers lock, clone, unlock.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StopView {
+    /// Incremented on every change of a field below (a long-poll and
+    /// consistency key, D10; it is never in a response body).
+    pub seq: u64,
+    pub phase: StopPhase,
+    /// A debugger is attached.
+    pub debugger: bool,
+    /// The open `RUN_FOR`, `(from, to]` in ns.
+    pub run_for: Option<(u64, u64)>,
+    /// The current halt; `None` unless `phase` is `Waiting` or `Halted`.
+    pub halt: Option<HaltView>,
+    /// Halts so far (the last halt's epoch).
+    pub halts: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StopPhase {
+    /// Before the first `RUN_FOR`.
+    #[default]
+    Starting,
+    /// Held at reset with no debugger yet (`--gdb-wait on`).
+    Waiting,
+    Running,
+    /// A step was forwarded and has not finished.
+    Stepping,
+    Halted,
+    /// The proxy stopped (the run ended, or Renode closed the stub).
+    Ended,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HaltView {
+    /// Equal to `StopView::halts` when this halt began.
+    pub epoch: u64,
+    pub reason: HaltReason,
+    /// The stop packet as Renode sent it (`T05swbreak:;`), ASCII; `None`
+    /// for a halt without a `T` packet (reset, attach, interrupt, step).
+    pub stop: Option<String>,
+    /// The CPU's virtual time (ns) while it is parked in this halt; `None`
+    /// until a state read shows it parked, and again after an end park or
+    /// while it sleeps.
+    pub t_ns: Option<u64>,
+    /// Asleep in WFI at the last state read; `None` if not read.
+    pub asleep: Option<bool>,
+    /// r15, from the debugger's own register read or write; `None` until
+    /// then.
+    pub pc: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HaltReason {
+    /// Held at the start of the first `RUN_FOR`.
+    Reset,
+    /// Parked by R3 after a debugger attached to a running CPU.
+    Attach,
+    /// Parked by R3 after Ctrl-C.
+    Interrupt,
+    /// A `T` stop with `swbreak` (`hw: false`) or `hwbreak` (`hw: true`).
+    Breakpoint { hw: bool },
+    /// A `T` stop with `watch`, `rwatch` or `awatch` and its address.
+    Watchpoint { kind: WatchKind, addr: u64 },
+    /// A single-step finished (the proxy's own `S05`).
+    Step,
+    /// A `T` stop this build cannot parse; its text is in `HaltView::stop`.
+    Other,
+}
+
+impl HaltReason {
+    /// The epochs whose time the info read finds: those that mark the run
+    /// anyway (ADR-008 Amendment 7). Reset, attach and Ctrl-C halts take
+    /// their time from R1's read and never add a packet.
+    fn reads_info(self) -> bool {
+        matches!(
+            self,
+            HaltReason::Breakpoint { .. }
+                | HaltReason::Watchpoint { .. }
+                | HaltReason::Step
+                | HaltReason::Other
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchKind {
+    Write,
+    Read,
+    Access,
+}
+
+pub type SharedStopView = Arc<Mutex<StopView>>;
+
+/// The reason of a `T` packet; `HaltReason::Other` for one it cannot parse.
+/// The packet is `T` with a two-digit signal, then `name:value;` pairs; the
+/// stop reasons are `swbreak:`, `hwbreak:` and `watch:`, `rwatch:`,
+/// `awatch:` with the data address in hex (GDB's "Stop Reply Packets").
+fn parse_halt_reason(t_packet: &[u8]) -> HaltReason {
+    let Some(rest) = t_packet.strip_prefix(b"T") else {
+        return HaltReason::Other;
+    };
+    if rest.len() < 2 || !rest[..2].iter().all(u8::is_ascii_hexdigit) {
+        return HaltReason::Other;
+    }
+    let Ok(pairs) = std::str::from_utf8(&rest[2..]) else {
+        return HaltReason::Other;
+    };
+    for pair in pairs.split(';').filter(|p| !p.is_empty()) {
+        let Some((name, value)) = pair.split_once(':') else {
+            return HaltReason::Other;
+        };
+        let kind = match name {
+            "swbreak" => return HaltReason::Breakpoint { hw: false },
+            "hwbreak" => return HaltReason::Breakpoint { hw: true },
+            "watch" => WatchKind::Write,
+            "rwatch" => WatchKind::Read,
+            "awatch" => WatchKind::Access,
+            _ => continue,
+        };
+        if !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return HaltReason::Other;
+        }
+        return match u64::from_str_radix(value, 16) {
+            Ok(addr) => HaltReason::Watchpoint { kind, addr },
+            Err(_) => HaltReason::Other,
+        };
+    }
+    HaltReason::Other
+}
+
+/// A 32-bit register value as the remote protocol writes it: eight hex
+/// digits in target byte order (little-endian on Cortex-M); `None` for
+/// anything else (`xxxxxxxx`, an unavailable register, included).
+fn le_word(hex: &[u8]) -> Option<u32> {
+    if hex.len() != 8 || !hex.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let b = hex_decode(hex);
+    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// r15 from a `g` reply (after `unrle`): hex characters 120..128, word 15
+/// of Renode's `org.gnu.gdb.arm.m-profile` layout. `None` for an error
+/// (`E01`), a short reply or an unavailable value.
+fn parse_pc_g(reply: &[u8]) -> Option<u32> {
+    let r = unrle(reply);
+    le_word(r.get(120..128)?)
+}
+
+/// r15 from a `pf` reply (after `unrle`). `None` for an error or an
+/// unavailable value.
+fn parse_pc_p(reply: &[u8]) -> Option<u32> {
+    le_word(&unrle(reply))
+}
+
+/// The r15 a debugger writes: a `P f=<v>` packet, or word 15 of `G <regs>`.
+/// `None` for another register or a value it cannot parse.
+fn parse_pc_write(packet: &[u8]) -> Option<u32> {
+    match packet.first()? {
+        b'P' => {
+            let s = std::str::from_utf8(&packet[1..]).ok()?;
+            let (reg, value) = s.split_once('=')?;
+            (u32::from_str_radix(reg, 16).ok()? == 15)
+                .then(|| le_word(value.as_bytes()))
+                .flatten()
+        }
+        b'G' => le_word(packet.get(121..129)?),
+        _ => None,
+    }
+}
+
+/// A debugger packet that reads or writes r15 (ADR-017 D3): `g`, `pf`,
+/// `Pf=<v>` and `G <regs>`, with the value a write sets.
+fn reg_access(p: &[u8]) -> Option<RegRead> {
+    let reg15 = |s: &[u8]| {
+        std::str::from_utf8(s)
+            .ok()
+            .and_then(|s| u32::from_str_radix(s, 16).ok())
+            == Some(15)
+    };
+    match p.first()? {
+        b'g' if p.len() == 1 => Some(RegRead::G),
+        b'p' if reg15(&p[1..]) => Some(RegRead::Pc),
+        b'P' => {
+            let eq = p.iter().position(|&b| b == b'=')?;
+            reg15(&p[1..eq]).then(|| RegRead::WritePc(parse_pc_write(p)))
+        }
+        b'G' => Some(RegRead::WritePc(parse_pc_write(p))),
+        _ => None,
+    }
 }
 
 /// The hook's decision so far, from its log ("Who gets the stub").
@@ -273,6 +483,8 @@ pub struct GdbProxy {
     brain: Option<JoinHandle<()>>,
     listener: Option<JoinHandle<()>>,
     stop: Arc<AtomicBool>,
+    /// ADR-017 D3: the stop view, with `inspect`.
+    view: Option<SharedStopView>,
 }
 
 /// The monitor command that reads the CPU's state for R1:
@@ -283,20 +495,26 @@ const STATE_QUERY: &str = "python \"c = monitor.Machine.SystemBus.GetCPUs()[0]; 
 const HALT_COMMAND: &str = "sysbus.cpu ExecutionMode SingleStep";
 /// The ping: a read with a one-packet reply and no effect.
 const PING: &[u8] = b"qC";
-/// How often R1 reads the CPU's state again while a resume is held.
+/// How often R1 reads the CPU's state again while a resume is held, and
+/// how often the info read repeats while the CPU sleeps (ADR-017 D3).
 const RETRY: Duration = Duration::from_millis(2);
+/// How long after a `T` the info read waits for the park's `S05` before it
+/// is sent anyway (ADR-017 D3).
+const INFO_AFTER_T: Duration = Duration::from_millis(50);
 
 impl GdbProxy {
     /// Connect to Renode's stub on `127.0.0.1:stub_port`, make sure it is
     /// this connection's and no other's ("Who gets the stub"), and listen
     /// for a debugger. Renode switches the CPU to single-step mode when it
     /// creates the stub, so the CPU parks at the start of the first
-    /// `RUN_FOR`.
+    /// `RUN_FOR`. With `inspect` (`bb run --inspect`, ADR-017 D3) the brain
+    /// also publishes the [`StopView`]; without it nothing of that exists.
     pub fn start(
         stub_port: u16,
         cfg: &GdbConfig,
         hs: &StubHandshake,
         deadline: Instant,
+        inspect: bool,
     ) -> Result<GdbProxy, String> {
         let (renode, refused) = claim_stub(stub_port, hs, deadline)?;
         for peer in &refused {
@@ -325,12 +543,14 @@ impl GdbProxy {
             )?)),
             None => None,
         };
+        let trace = trace.map(|w| Box::new(w) as Box<dyn Write + Send>);
         let (tx, rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(GdbStatus {
             refused,
             ..GdbStatus::default()
         }));
         let stop = Arc::new(AtomicBool::new(false));
+        let view = inspect.then(SharedStopView::default);
 
         let r = renode.try_clone().map_err(|e| e.to_string())?;
         let txr = tx.clone();
@@ -357,28 +577,14 @@ impl GdbProxy {
             })
             .map_err(|e| e.to_string())?;
 
-        let brain = Brain {
+        let brain = Brain::new(
             renode,
-            renode_ok: true,
-            tx: tx.clone(),
-            expect: VecDeque::new(),
-            client: None,
-            next_client: 0,
-            wait_for_first: cfg.wait,
-            run_for: None,
-            gen: 0,
-            stepping: true,
-            parked: false,
-            held: None,
-            checking: false,
-            retry_at: None,
-            halt: Halt::None,
-            engine: None,
-            perturbed: None,
-            status: status.clone(),
+            tx.clone(),
+            cfg.wait,
+            status.clone(),
             trace,
-            t0: Instant::now(),
-        };
+            view.clone(),
+        );
         let brain = std::thread::Builder::new()
             .name("bb-gdb".into())
             .spawn(move || brain.run(rx))
@@ -390,6 +596,7 @@ impl GdbProxy {
             brain: Some(brain),
             listener: Some(listener),
             stop,
+            view,
         })
     }
 
@@ -403,12 +610,22 @@ impl GdbProxy {
         self.status.clone()
     }
 
-    /// Called right before a `RUN_FOR` that ends at `g_ns`. Applies a pending
-    /// halt (Ctrl-C, attach) while Renode is paused.
-    pub fn before_run_for(&self, g_ns: u64) -> Result<(), String> {
+    /// The stop view (ADR-017 D3); `None` unless started with `inspect`.
+    pub fn stop_view(&self) -> Option<SharedStopView> {
+        self.view.clone()
+    }
+
+    /// Called right before a `RUN_FOR` from `from_ns` (Renode's time) to
+    /// `g_ns`. Applies a pending halt (Ctrl-C, attach) while Renode is
+    /// paused.
+    pub fn before_run_for(&self, from_ns: u64, g_ns: u64) -> Result<(), String> {
         let (reply, rx) = mpsc::sync_channel(1);
         self.tx
-            .send(Ev::Before { g_ns, reply })
+            .send(Ev::Before {
+                from_ns,
+                g_ns,
+                reply,
+            })
             .map_err(|_| "GDB proxy stopped".to_string())?;
         rx.recv().map_err(|_| "GDB proxy stopped".to_string())?
     }
@@ -453,6 +670,7 @@ enum Ev {
     Accept(TcpStream),
     Client(u64, Wire),
     Before {
+        from_ns: u64,
         g_ns: u64,
         reply: SyncSender<Result<(), String>>,
     },
@@ -782,12 +1000,128 @@ enum Expect {
     Drop,
     StepDone(u64),
     Rcmd(RcmdFor, Vec<u8>),
+    /// ADR-017 D3: a read or write of r15 by the debugger with this id, in
+    /// the halt epoch `.2`. The reply goes to the debugger unchanged, then
+    /// sets the stop view's PC.
+    ClientRegs(u64, RegRead, u64),
 }
 
 #[derive(Clone, Copy)]
 enum RcmdFor {
     Halt,
     State(u64),
+    /// ADR-017 D3: the info read, sent at the brain's `gen` in the halt
+    /// epoch `epoch`.
+    Info {
+        gen: u64,
+        epoch: u64,
+    },
+}
+
+/// What a register packet of the debugger tells about r15 (ADR-017 D3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegRead {
+    /// `g`: r15 is word 15 of the reply.
+    G,
+    /// `pf`: the reply is r15.
+    Pc,
+    /// `Pf=<v>` or `G <regs>`: r15 is the written value once Renode answers
+    /// `OK` (`None`: the value could not be parsed).
+    WritePc(Option<u32>),
+}
+
+/// The stop view's state on the brain (ADR-017 D3). Exists only with
+/// `inspect`; every write point goes through it, so without `inspect` the
+/// brain behaves exactly as before.
+struct Track {
+    shared: SharedStopView,
+    /// The brain's copy; its `seq` is the published one's.
+    view: StopView,
+    /// True until the first `RUN_FOR`.
+    first_run_for: bool,
+    /// A resume has been forwarded at least once.
+    resumed: bool,
+    /// A step was forwarded and its `StepDone` has not arrived. The phase
+    /// cannot stand in for it: a `T` during a step sets `Halted` while the
+    /// step's reply is still outstanding (and Renode's `Step` blocks the
+    /// stub's receive thread).
+    step_in_flight: bool,
+    /// The current epoch wants an info read at the next trigger.
+    info_due: bool,
+    info_in_flight: bool,
+    /// The info read's own timer: 50 ms after a `T` (if no `S05` follows),
+    /// 2 ms while the CPU sleeps or after a reply that came too early.
+    info_at: Option<Instant>,
+}
+
+impl Track {
+    fn new(shared: SharedStopView) -> Track {
+        Track {
+            shared,
+            view: StopView::default(),
+            first_run_for: true,
+            resumed: false,
+            step_in_flight: false,
+            info_due: false,
+            info_in_flight: false,
+            info_at: None,
+        }
+    }
+
+    /// A new halt epoch, in phase `Halted`. Whatever the old epoch wanted
+    /// of the info read is dropped (a reply still in flight is dropped by
+    /// its epoch).
+    fn begin(
+        &mut self,
+        reason: HaltReason,
+        stop: Option<String>,
+        t_ns: Option<u64>,
+        asleep: Option<bool>,
+    ) {
+        self.view.halts += 1;
+        self.view.halt = Some(HaltView {
+            epoch: self.view.halts,
+            reason,
+            stop,
+            t_ns,
+            asleep,
+            pc: None,
+        });
+        self.view.phase = StopPhase::Halted;
+        self.info_due = false;
+        self.info_at = None;
+    }
+
+    /// The current halt if the CPU is halted in epoch `epoch`.
+    fn halted_in(&mut self, epoch: u64) -> Option<&mut HaltView> {
+        if self.view.phase != StopPhase::Halted {
+            return None;
+        }
+        self.view.halt.as_mut().filter(|h| h.epoch == epoch)
+    }
+
+    /// The current epoch still needs its time from an info read.
+    fn wants_time(&self) -> bool {
+        self.view.phase == StopPhase::Halted
+            && self
+                .view
+                .halt
+                .as_ref()
+                .is_some_and(|h| h.t_ns.is_none() && h.reason.reads_info())
+    }
+
+    /// Lock, copy if a field changed (`seq + 1`), unlock. Returns whether it
+    /// published.
+    fn publish(&mut self) -> bool {
+        let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        self.view.seq = s.seq;
+        if *s == self.view {
+            return false;
+        }
+        self.view.seq = s.seq + 1;
+        *s = self.view.clone();
+        true
+    }
 }
 
 struct Brain {
@@ -819,21 +1153,56 @@ struct Brain {
     /// The first change-of-results operation since the last `RUN_FOR` end.
     perturbed: Option<String>,
     status: Arc<Mutex<GdbStatus>>,
-    trace: Option<std::io::BufWriter<std::fs::File>>,
+    trace: Option<Box<dyn Write + Send>>,
     t0: Instant,
+    /// ADR-017 D3: the stop view, with `inspect`.
+    track: Option<Track>,
 }
 
 impl Brain {
+    fn new(
+        renode: TcpStream,
+        tx: Sender<Ev>,
+        wait: bool,
+        status: Arc<Mutex<GdbStatus>>,
+        trace: Option<Box<dyn Write + Send>>,
+        view: Option<SharedStopView>,
+    ) -> Brain {
+        Brain {
+            renode,
+            renode_ok: true,
+            tx,
+            expect: VecDeque::new(),
+            client: None,
+            next_client: 0,
+            wait_for_first: wait,
+            run_for: None,
+            gen: 0,
+            stepping: true,
+            parked: false,
+            held: None,
+            checking: false,
+            retry_at: None,
+            halt: Halt::None,
+            engine: None,
+            perturbed: None,
+            status,
+            trace,
+            t0: Instant::now(),
+            track: view.map(Track::new),
+        }
+    }
+
     fn run(mut self, rx: Receiver<Ev>) {
         loop {
-            let ev = match self.retry_at {
+            let ev = match self.next_timer() {
                 Some(at) => {
                     let wait = at.saturating_duration_since(Instant::now());
                     match rx.recv_timeout(wait) {
                         Ok(ev) => ev,
                         Err(RecvTimeoutError::Timeout) => {
-                            self.retry_at = None;
-                            self.try_settle();
+                            self.on_timers(Instant::now());
+                            self.publish();
                             continue;
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -844,31 +1213,11 @@ impl Brain {
                     Err(_) => break,
                 },
             };
-            match ev {
-                Ev::Renode(Wire::Packet(p)) => self.on_renode(p),
-                Ev::Renode(Wire::Eof) => {
-                    self.log("renode", b"EOF");
-                    self.renode_ok = false;
-                    if let Some(r) = self.engine.take() {
-                        let _ = r.send(Err("Renode closed the GDB stub connection".into()));
-                    }
-                }
-                Ev::Renode(Wire::Interrupt) => {}
-                Ev::Accept(s) => self.on_accept(s),
-                Ev::Client(id, w) => {
-                    if self.client.as_ref().is_some_and(|c| c.id == id) {
-                        match w {
-                            Wire::Packet(p) => self.on_client(p),
-                            Wire::Interrupt => self.on_interrupt(),
-                            Wire::Eof => self.release("connection closed"),
-                        }
-                    }
-                }
-                Ev::Before { g_ns, reply } => self.on_before(g_ns, reply),
-                Ev::After { reply } => self.on_after(reply),
-                Ev::Shutdown => break,
+            if !self.handle(ev) {
+                break;
             }
         }
+        self.ended();
         if let Some(mut c) = self.client.take() {
             if matches!(c.state, CState::Running(_)) {
                 let _ = c.out.write_all(&frame(b"W00"));
@@ -877,6 +1226,91 @@ impl Brain {
             let _ = c.out.shutdown(Shutdown::Both);
         }
         let _ = self.renode.shutdown(Shutdown::Both);
+    }
+
+    /// One event of the loop; false to stop. Publishes the stop view after
+    /// it (ADR-017 D3).
+    fn handle(&mut self, ev: Ev) -> bool {
+        match ev {
+            Ev::Renode(Wire::Packet(p)) => self.on_renode(p),
+            Ev::Renode(Wire::Eof) => {
+                self.log("renode", b"EOF");
+                self.renode_ok = false;
+                if let Some(r) = self.engine.take() {
+                    let _ = r.send(Err("Renode closed the GDB stub connection".into()));
+                }
+                self.ended();
+            }
+            Ev::Renode(Wire::Interrupt) => {}
+            Ev::Accept(s) => self.on_accept(s),
+            Ev::Client(id, w) => {
+                if self.client.as_ref().is_some_and(|c| c.id == id) {
+                    match w {
+                        Wire::Packet(p) => self.on_client(p),
+                        Wire::Interrupt => self.on_interrupt(),
+                        Wire::Eof => self.release("connection closed"),
+                    }
+                }
+            }
+            Ev::Before {
+                from_ns,
+                g_ns,
+                reply,
+            } => self.on_before(from_ns, g_ns, reply),
+            Ev::After { reply } => self.on_after(reply),
+            Ev::Shutdown => return false,
+        }
+        self.publish();
+        true
+    }
+
+    /// The earlier of R1's retry and the info read's timer.
+    fn next_timer(&self) -> Option<Instant> {
+        let info = self.track.as_ref().and_then(|t| t.info_at);
+        match (self.retry_at, info) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Handle only the timers that expired at `now`: R1's retry reads the
+    /// state for R1 (as before ADR-017); the info timer sends the info read
+    /// and never calls `try_settle`, `settled` or `forward`.
+    fn on_timers(&mut self, now: Instant) {
+        if self.retry_at.is_some_and(|at| at <= now) {
+            self.retry_at = None;
+            self.try_settle();
+        }
+        let mut info = false;
+        if let Some(t) = self.track.as_mut() {
+            if t.info_at.is_some_and(|at| at <= now) {
+                t.info_at = None;
+                t.info_due = true;
+                info = true;
+            }
+        }
+        if info {
+            self.try_info();
+        }
+    }
+
+    /// The proxy stopped (ADR-017 D3: `phase = Ended`).
+    fn ended(&mut self) {
+        if let Some(t) = self.track.as_mut() {
+            t.view.phase = StopPhase::Ended;
+            t.view.halt = None;
+            t.info_due = false;
+            t.info_at = None;
+        }
+        self.publish();
+    }
+
+    fn publish(&mut self) {
+        let Some(t) = self.track.as_mut() else { return };
+        if t.publish() {
+            let v = format!("{:?}", t.view);
+            self.log("view", v.as_bytes());
+        }
     }
 
     fn log(&mut self, dir: &str, p: &[u8]) {
@@ -945,11 +1379,34 @@ impl Brain {
         }
     }
 
-    fn on_before(&mut self, g_ns: u64, reply: SyncSender<Result<(), String>>) {
+    fn on_before(&mut self, from_ns: u64, g_ns: u64, reply: SyncSender<Result<(), String>>) {
         self.log("engine", format!("before RUN_FOR to {g_ns} ns").as_bytes());
         if !self.renode_ok {
             let _ = reply.send(Err("Renode's GDB stub connection is closed".into()));
             return;
+        }
+        // ADR-017 D3. The first RUN_FOR: with no automatic continue due
+        // (the negation of the condition under which `settled` queues it),
+        // the CPU, in single-step mode since the stub's creation, parks at
+        // its start having executed nothing: a reset halt.
+        let auto_due = !(self.wait_for_first || self.client.is_some());
+        let debugger = self.client.is_some();
+        if let Some(t) = self.track.as_mut() {
+            t.view.run_for = Some((from_ns, g_ns));
+            if t.first_run_for {
+                t.first_run_for = false;
+                if auto_due {
+                    t.view.phase = StopPhase::Running;
+                } else {
+                    t.begin(HaltReason::Reset, None, Some(from_ns), Some(false));
+                    if !debugger {
+                        t.view.phase = StopPhase::Waiting;
+                    }
+                }
+            } else if t.wants_time() {
+                // An end park, or a CPU asleep through the last RUN_FOR.
+                t.info_due = true;
+            }
         }
         self.gen += 1;
         self.run_for = Some(g_ns);
@@ -967,6 +1424,7 @@ impl Brain {
             let _ = reply.send(Ok(()));
             self.try_settle();
         }
+        self.try_info();
     }
 
     fn on_after(&mut self, reply: SyncSender<Result<Option<String>, String>>) {
@@ -975,6 +1433,16 @@ impl Brain {
         self.run_for = None;
         self.parked = false;
         self.retry_at = None;
+        if let Some(t) = self.track.as_mut() {
+            t.view.run_for = None;
+            // An end park, or a CPU asleep through the RUN_FOR: either way
+            // virtual time moved.
+            if t.view.phase == StopPhase::Halted {
+                if let Some(h) = t.view.halt.as_mut() {
+                    h.t_ns = None;
+                }
+            }
+        }
         let _ = reply.send(if self.renode_ok {
             Ok(self.perturbed.take())
         } else {
@@ -1022,6 +1490,14 @@ impl Brain {
         if !self.stepping && self.halt == Halt::None {
             self.halt = Halt::Requested;
         }
+        // ADR-017 D3: the debugger now holds a CPU waiting at reset (the
+        // same epoch).
+        if let Some(t) = self.track.as_mut() {
+            t.view.debugger = true;
+            if t.view.phase == StopPhase::Waiting {
+                t.view.phase = StopPhase::Halted;
+            }
+        }
     }
 
     fn on_client(&mut self, p: Vec<u8>) {
@@ -1030,6 +1506,15 @@ impl Brain {
             let _ = c.out.write_all(b"+");
         }
         let id = self.client.as_ref().map(|c| c.id).unwrap_or(0);
+        // ADR-017 D3: a read or write of r15 tells the stop view the PC.
+        let regs = self
+            .track
+            .as_ref()
+            .and_then(|t| reg_access(&p).map(|r| (r, t.view.halts)));
+        let client_expect = |id| match regs {
+            Some((r, epoch)) => Expect::ClientRegs(id, r, epoch),
+            None => Expect::Client(id),
+        };
         let class = classify(&p);
         match class {
             Class::Question => {
@@ -1087,12 +1572,12 @@ impl Brain {
             }
             Class::ForwardPerturbing(what) => {
                 self.note(what);
-                self.send_renode(&p, Some(Expect::Client(id)));
+                self.send_renode(&p, Some(client_expect(id)));
             }
             Class::Forward if p.starts_with(b"qSupported") => {
                 self.send_renode(&p, Some(Expect::Supported(id)))
             }
-            Class::Forward => self.send_renode(&p, Some(Expect::Client(id))),
+            Class::Forward => self.send_renode(&p, Some(client_expect(id))),
         }
     }
 
@@ -1120,6 +1605,9 @@ impl Brain {
     fn release(&mut self, why: &str) {
         let Some(c) = self.client.take() else { return };
         self.log("release", why.as_bytes());
+        if let Some(t) = self.track.as_mut() {
+            t.view.debugger = false;
+        }
         let _ = c.out.shutdown(Shutdown::Both);
         for spec in &c.points {
             let z = format!("z{spec}");
@@ -1161,6 +1649,19 @@ impl Brain {
                     self.send_client(&p);
                 }
             }
+            Expect::ClientRegs(id, r, epoch) => {
+                if self.client.as_ref().is_some_and(|c| c.id == id) {
+                    self.send_client(&p);
+                }
+                if let Some(h) = self.track.as_mut().and_then(|t| t.halted_in(epoch)) {
+                    match r {
+                        RegRead::G => h.pc = parse_pc_g(&p).or(h.pc),
+                        RegRead::Pc => h.pc = parse_pc_p(&p).or(h.pc),
+                        RegRead::WritePc(v) if p == b"OK" => h.pc = v,
+                        RegRead::WritePc(_) => {}
+                    }
+                }
+            }
             Expect::Supported(id) => {
                 if self.client.as_ref().is_some_and(|c| c.id == id) {
                     let reply = supported_reply(&p);
@@ -1185,6 +1686,13 @@ impl Brain {
             }
             Expect::Drop => {}
             Expect::StepDone(id) => {
+                // ADR-017 D3: a new epoch; the parks arrived before this
+                // reply (measured), so the info read is sent at once.
+                if let Some(t) = self.track.as_mut() {
+                    t.step_in_flight = false;
+                    t.begin(HaltReason::Step, None, None, None);
+                    t.info_due = true;
+                }
                 // Renode's `Step` has returned: the instruction executed.
                 let stepping_client = self
                     .client
@@ -1194,6 +1702,7 @@ impl Brain {
                     self.tell_stop(b"S05");
                 }
                 self.try_settle();
+                self.try_info();
             }
             Expect::Rcmd(RcmdFor::Halt, _) => {
                 self.halt = Halt::Applied;
@@ -1228,7 +1737,7 @@ impl Brain {
                     return;
                 };
                 if may_resume(st, g) {
-                    self.settled();
+                    self.settled(st);
                 } else if st.active && st.t_ns >= g {
                     // An end park: the CPU parks again at the start of the
                     // next RUN_FOR (`on_before` reads again).
@@ -1237,12 +1746,50 @@ impl Brain {
                     self.retry_at = Some(Instant::now() + RETRY);
                 }
             }
+            Expect::Rcmd(RcmdFor::Info { gen, epoch }, out) => self.on_info(gen, epoch, &out),
         }
     }
 
-    /// The CPU is parked in the open RUN_FOR: answer `?`, finish a halt,
-    /// forward the held resume.
-    fn settled(&mut self) {
+    /// ADR-017 D3: the info read's reply. It sets the epoch's time only
+    /// under R1's own park predicate, and never calls `settled`, `forward`
+    /// or `try_settle`.
+    fn on_info(&mut self, gen: u64, epoch: u64, out: &[u8]) {
+        let st = parse_state(out);
+        self.log(
+            "cpu-info",
+            format!("{st:?} (gen {gen}, now {}, epoch {epoch})", self.gen).as_bytes(),
+        );
+        let (now_gen, g) = (self.gen, self.run_for);
+        let Some(t) = self.track.as_mut() else { return };
+        t.info_in_flight = false;
+        let current = match (st, g) {
+            (Some(st), Some(g)) if gen == now_gen => t.halted_in(epoch).map(|h| (h, st, g)),
+            _ => None,
+        };
+        let Some((h, st, g)) = current else {
+            // Dropped: another RUN_FOR, another epoch, not halted, or no
+            // parse. Read again later if this epoch still lacks its time.
+            if t.wants_time() {
+                t.info_at = Some(Instant::now() + RETRY);
+            }
+            return;
+        };
+        h.asleep = Some(st.halted);
+        if may_resume(st, g) {
+            // Parked inside the running RUN_FOR before its end.
+            h.t_ns = Some(st.t_ns);
+        } else if st.active && !st.halted && st.t_ns >= g {
+            // An end park: the next RUN_FOR's `on_before` reads again.
+        } else {
+            // Asleep in WFI (the board runs until the CPU wakes), or the
+            // RUN_FOR has not started: read again in 2 ms.
+            t.info_at = Some(Instant::now() + RETRY);
+        }
+    }
+
+    /// The CPU is parked in the open RUN_FOR (R1's read `st`): answer `?`,
+    /// finish a halt, forward the held resume.
+    fn settled(&mut self, st: CpuState) {
         self.parked = true;
         if self.halt == Halt::Applied {
             self.halt = Halt::None;
@@ -1250,8 +1797,34 @@ impl Brain {
                 .client
                 .as_ref()
                 .is_some_and(|c| c.state == CState::Running(Resume::Continue { auto: false }));
+            // ADR-017 D3: the halt R3 applied begins an epoch.
+            if let Some(t) = self.track.as_mut() {
+                let reason = if ctrl_c {
+                    HaltReason::Interrupt
+                } else {
+                    HaltReason::Attach
+                };
+                t.begin(reason, None, Some(st.t_ns), Some(false));
+            }
             if ctrl_c {
                 self.tell_stop(b"S02");
+            }
+        }
+        // ADR-017 D3, the fallback: a stopped debugger holds a parked CPU
+        // that no epoch describes.
+        let stopped = self
+            .client
+            .as_ref()
+            .is_some_and(|c| c.state == CState::Stopped);
+        if let Some(t) = self.track.as_mut() {
+            let shown = matches!(t.view.phase, StopPhase::Halted | StopPhase::Waiting);
+            if stopped && !shown {
+                let reason = if t.resumed {
+                    HaltReason::Attach
+                } else {
+                    HaltReason::Reset
+                };
+                t.begin(reason, None, Some(st.t_ns), Some(false));
             }
         }
         if self.client.as_ref().is_some_and(|c| c.question) {
@@ -1273,6 +1846,14 @@ impl Brain {
     fn on_stop(&mut self, p: Vec<u8>) {
         match p[0] {
             b'T' => {
+                // ADR-017 D3: a new epoch; the info read waits for the
+                // park's S05 (at most 50 ms).
+                if let Some(t) = self.track.as_mut() {
+                    let text = String::from_utf8_lossy(&p).into_owned();
+                    t.begin(parse_halt_reason(&p), Some(text), None, None);
+                    t.info_due = true;
+                    t.info_at = Some(Instant::now() + INFO_AFTER_T);
+                }
                 // A breakpoint or watchpoint: the CPU is in single-step mode
                 // and parks next.
                 self.stepping = true;
@@ -1294,6 +1875,7 @@ impl Brain {
                 // A park (S05) is only a hint to read the CPU's state; a
                 // pause (S02) never comes from a debugger request.
                 self.try_settle();
+                self.try_info();
             }
             _ => {
                 // W/X: the target ended (Renode sends these only on an abort).
@@ -1337,8 +1919,54 @@ impl Brain {
         );
     }
 
+    /// ADR-017 D3: send the info read if it is due and may be sent: Renode's
+    /// connection is up, a `RUN_FOR` is open, the CPU is halted in an epoch
+    /// whose time only this read finds and is still unknown, no step is in
+    /// flight (Renode's `Step` blocks the stub's receive thread) and no
+    /// info read is. Otherwise it stays due for the next trigger (an `S05`,
+    /// its timer, the next `RUN_FOR`). It is R1's monitor command, so
+    /// Renode sees nothing it does not see in every `--gdb` run.
+    fn try_info(&mut self) {
+        let (renode_ok, run_for, gen) = (self.renode_ok, self.run_for, self.gen);
+        let Some(t) = self.track.as_mut() else { return };
+        if !t.info_due || t.info_in_flight || t.step_in_flight || !renode_ok || run_for.is_none() {
+            return;
+        }
+        if !t.wants_time() {
+            // Halted with its time known, or not an epoch the info read
+            // serves: nothing to read.
+            if t.view.phase == StopPhase::Halted {
+                t.info_due = false;
+            }
+            return;
+        }
+        let epoch = t.view.halts;
+        t.info_due = false;
+        t.info_in_flight = true;
+        t.info_at = None;
+        let cmd = format!("qRcmd,{}", hex_encode(STATE_QUERY));
+        self.send_renode(
+            cmd.as_bytes(),
+            Some(Expect::Rcmd(RcmdFor::Info { gen, epoch }, Vec::new())),
+        );
+    }
+
     fn forward(&mut self, r: Resume) {
         self.parked = false;
+        // ADR-017 D3: the halt ends.
+        if let Some(t) = self.track.as_mut() {
+            t.view.halt = None;
+            t.view.phase = match r {
+                Resume::Continue { .. } => StopPhase::Running,
+                Resume::Step => StopPhase::Stepping,
+            };
+            t.resumed = true;
+            t.info_due = false;
+            t.info_at = None;
+            if r == Resume::Step {
+                t.step_in_flight = true;
+            }
+        }
         match r {
             Resume::Continue { .. } => {
                 self.stepping = false;
@@ -1522,5 +2150,962 @@ mod tests {
         let wfi = parse_state(b"140000 True True").unwrap();
         assert!(!may_resume(wfi, 150_000), "asleep in WFI");
         assert!(parse_state(b"Traceback").is_none());
+    }
+
+    // ---- ADR-017 D3: the stop view ------------------------------------
+
+    /// The `T` stop reasons, and `Other` for a packet this build cannot
+    /// parse.
+    #[test]
+    fn halt_reasons() {
+        assert_eq!(
+            parse_halt_reason(b"T05swbreak:;"),
+            HaltReason::Breakpoint { hw: false }
+        );
+        assert_eq!(
+            parse_halt_reason(b"T05hwbreak:;"),
+            HaltReason::Breakpoint { hw: true }
+        );
+        assert_eq!(
+            parse_halt_reason(b"T05watch:20000000;"),
+            HaltReason::Watchpoint {
+                kind: WatchKind::Write,
+                addr: 0x2000_0000
+            }
+        );
+        assert_eq!(
+            parse_halt_reason(b"T05thread:01;rwatch:2000a4f0;"),
+            HaltReason::Watchpoint {
+                kind: WatchKind::Read,
+                addr: 0x2000_a4f0
+            }
+        );
+        assert_eq!(
+            parse_halt_reason(b"T05awatch:40010810;"),
+            HaltReason::Watchpoint {
+                kind: WatchKind::Access,
+                addr: 0x4001_0810
+            }
+        );
+        for other in [
+            &b"T05"[..],
+            b"T05thread:01;",
+            b"T05watch:;",
+            b"T05watch:zz;",
+            b"T05watch:+20;",
+            b"T05swbreak",
+            b"TX5swbreak:;",
+            b"T",
+            b"S05",
+        ] {
+            assert_eq!(
+                parse_halt_reason(other),
+                HaltReason::Other,
+                "{}",
+                String::from_utf8_lossy(other)
+            );
+        }
+    }
+
+    /// GDB's run-length encoding of a reply (`x*n`), for the tests: runs of
+    /// 4 to 97 copies, avoiding the counts that would encode as `#` or `$`.
+    fn rle(s: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < s.len() {
+            let mut n = 1;
+            while i + n < s.len() && s[i + n] == s[i] && n < 97 {
+                n += 1;
+            }
+            let n = if n == 7 || n == 8 { 6 } else { n };
+            out.push(s[i]);
+            if n >= 4 {
+                out.push(b'*');
+                out.push(29 + (n - 1) as u8);
+            } else {
+                out.extend(std::iter::repeat_n(s[i], n - 1));
+            }
+            i += n;
+        }
+        out
+    }
+
+    /// The PC of the spike trace's real `g` reply, of the same reply
+    /// run-length encoded, of `pf` replies, and of writes; none of an error
+    /// or an unavailable value.
+    #[test]
+    fn pc_from_register_packets() {
+        let g = b"00000000000000002000000000000140000000000000000000000000000000000000000000000000000000000000000000000000d84f0020f9ffffff94000008";
+        assert_eq!(parse_pc_g(g), Some(0x0800_0094));
+        let packed = rle(g);
+        assert!(packed.len() < g.len() && packed.contains(&b'*'));
+        assert_eq!(unrle(&packed), g.to_vec());
+        assert_eq!(parse_pc_g(&packed), Some(0x0800_0094));
+        assert_eq!(parse_pc_g(b"E01"), None);
+        assert_eq!(parse_pc_g(&g[..120]), None);
+        let mut x = g.to_vec();
+        x[120..128].copy_from_slice(b"xxxxxxxx");
+        assert_eq!(parse_pc_g(&x), None);
+        assert_eq!(parse_pc_p(b"94000008"), Some(0x0800_0094));
+        assert_eq!(parse_pc_p(b"b4370000"), Some(0x37b4));
+        assert_eq!(parse_pc_p(b"E01"), None);
+        assert_eq!(parse_pc_p(b"xxxxxxxx"), None);
+        assert_eq!(parse_pc_write(b"Pf=98000008"), Some(0x0800_0098));
+        assert_eq!(parse_pc_write(b"P0f=98000008"), Some(0x0800_0098));
+        assert_eq!(parse_pc_write(b"P1f=98000008"), None);
+        assert_eq!(parse_pc_write(b"Pf=9800"), None);
+        let mut gw = b"G".to_vec();
+        gw.extend_from_slice(g);
+        assert_eq!(parse_pc_write(&gw), Some(0x0800_0094));
+        assert_eq!(parse_pc_write(b"G0000"), None);
+        assert_eq!(reg_access(b"g"), Some(RegRead::G));
+        assert_eq!(reg_access(b"pf"), Some(RegRead::Pc));
+        assert_eq!(reg_access(b"p1f"), None);
+        assert_eq!(reg_access(b"p19"), None);
+        assert_eq!(
+            reg_access(b"Pf=a0000008"),
+            Some(RegRead::WritePc(Some(0x0800_00a0)))
+        );
+        assert_eq!(reg_access(b"Pf=zz"), Some(RegRead::WritePc(None)));
+        assert_eq!(reg_access(b"P0=00000000"), None);
+        assert_eq!(reg_access(&gw), Some(RegRead::WritePc(Some(0x0800_0094))));
+        assert_eq!(reg_access(b"m8000094,4"), None);
+        assert_eq!(reg_access(b"qC"), None);
+    }
+
+    /// The brain's trace log, in memory.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Log {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A connected loopback pair: the near end for the brain, the far end
+    /// read and discarded by a thread, so that the brain's writes never
+    /// block (the fake stub and the fake debugger).
+    fn pair() -> (TcpStream, JoinHandle<()>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let near = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (mut far, _) = l.accept().unwrap();
+        let drain = std::thread::spawn(move || {
+            let mut b = [0u8; 4096];
+            while matches!(far.read(&mut b), Ok(n) if n > 0) {}
+        });
+        (near, drain)
+    }
+
+    /// One trace line: its direction or event and its packet (as the log
+    /// writes it: escaped, at most 200 bytes). The wall time and the state
+    /// suffix are optional.
+    fn trace_line(line: &str) -> (&str, &str) {
+        let mut rest = line.trim_start();
+        if let Some((first, r)) = rest.split_once(' ') {
+            if first.parse::<f64>().is_ok() {
+                rest = r;
+            }
+        }
+        if let Some(i) = rest.rfind(" [run_for=") {
+            rest = &rest[..i];
+        }
+        rest.split_once(' ').unwrap_or((rest, ""))
+    }
+
+    /// The inverse of `str::escape_debug` (as `Brain::log` writes packets).
+    fn unescape(s: &str) -> Vec<u8> {
+        let mut out = String::new();
+        let mut it = s.chars();
+        while let Some(c) = it.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match it.next().expect("escape") {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '0' => out.push('\0'),
+                'u' => {
+                    assert_eq!(it.next(), Some('{'));
+                    let hex: String = it.by_ref().take_while(|c| *c != '}').collect();
+                    let v = u32::from_str_radix(&hex, 16).expect("hex");
+                    out.push(char::from_u32(v).expect("char"));
+                }
+                other => out.push(other),
+            }
+        }
+        out.into_bytes()
+    }
+
+    /// The state query's text as Renode answers it (`O<hex>`, then `OK`).
+    fn rcmd_output(text: &str) -> Vec<u8> {
+        let hex: String = format!("{text}\r\r\n")
+            .bytes()
+            .map(|b| format!("{b:02X}"))
+            .collect();
+        format!("O{hex}").into_bytes()
+    }
+
+    /// A brain driven synchronously through `Brain::handle`, with a fake
+    /// stub: every packet it sends is in its own trace log (read back
+    /// here), and Renode's replies are fed by the test.
+    struct Harness {
+        brain: Brain,
+        _rx: Receiver<Ev>,
+        log: Log,
+        view: Option<SharedStopView>,
+        /// Every published view, in order.
+        views: Vec<StopView>,
+        drains: Vec<JoinHandle<()>>,
+        client: u64,
+        last_to: u64,
+        /// Replies for the info reads of a trace replay, in order.
+        infos: VecDeque<String>,
+        /// Info replies delivered.
+        info_replies: usize,
+    }
+
+    impl Harness {
+        fn new(inspect: bool, wait: bool) -> Harness {
+            let (renode, drain) = pair();
+            let (tx, rx) = mpsc::channel();
+            let log = Log::default();
+            let view = inspect.then(SharedStopView::default);
+            let brain = Brain::new(
+                renode,
+                tx,
+                wait,
+                Arc::default(),
+                Some(Box::new(log.clone())),
+                view.clone(),
+            );
+            Harness {
+                brain,
+                _rx: rx,
+                log,
+                view,
+                views: Vec::new(),
+                drains: vec![drain],
+                client: 0,
+                last_to: 0,
+                infos: VecDeque::new(),
+                info_replies: 0,
+            }
+        }
+
+        fn record(&mut self) {
+            if let Some(v) = &self.view {
+                let v = v.lock().unwrap().clone();
+                if self.views.last().map(|l| l.seq) != Some(v.seq) {
+                    self.views.push(v);
+                }
+            }
+        }
+
+        fn ev(&mut self, ev: Ev) {
+            assert!(self.brain.handle(ev));
+            self.record();
+        }
+
+        fn before(&mut self, from: u64, to: u64) {
+            let (reply, _rx) = mpsc::sync_channel(1);
+            self.ev(Ev::Before {
+                from_ns: from,
+                g_ns: to,
+                reply,
+            });
+            self.last_to = to;
+        }
+
+        fn after(&mut self) {
+            let (reply, _rx) = mpsc::sync_channel(1);
+            self.ev(Ev::After { reply });
+        }
+
+        fn accept(&mut self) {
+            let (s, drain) = pair();
+            self.drains.push(drain);
+            self.ev(Ev::Accept(s));
+            self.client = self.brain.next_client;
+        }
+
+        fn gdb(&mut self, p: &[u8]) {
+            let id = self.client;
+            self.ev(Ev::Client(id, Wire::Packet(p.to_vec())));
+        }
+
+        fn renode(&mut self, p: &[u8]) {
+            self.ev(Ev::Renode(Wire::Packet(p.to_vec())));
+        }
+
+        /// The kind of the oldest request Renode has not answered.
+        fn front(&self) -> &'static str {
+            match self.brain.expect.front() {
+                None => "none",
+                Some(Expect::Rcmd(RcmdFor::Info { .. }, _)) => "info",
+                Some(Expect::Rcmd(RcmdFor::State(_), _)) => "state",
+                Some(Expect::Rcmd(RcmdFor::Halt, _)) => "halt",
+                Some(Expect::StepDone(_)) => "step",
+                Some(Expect::ClientRegs(..)) => "regs",
+                Some(_) => "client",
+            }
+        }
+
+        /// Answer the oldest request, a monitor command of kind `kind`,
+        /// with `text`.
+        fn rcmd(&mut self, kind: &str, text: &str) {
+            assert_eq!(self.front(), kind, "answering {text:?}");
+            if kind == "info" {
+                self.info_replies += 1;
+            }
+            self.renode(&rcmd_output(text));
+            self.renode(b"OK");
+        }
+
+        /// Fire the timers as if `after` had passed.
+        fn timers(&mut self, after: Duration) {
+            self.brain.on_timers(Instant::now() + after);
+            self.brain.publish();
+            self.record();
+        }
+
+        /// Answer every info read at the front with the replay's next
+        /// reply (Renode answers in request order).
+        fn answer_infos(&mut self) {
+            while self.front() == "info" {
+                let text = self
+                    .infos
+                    .pop_front()
+                    .expect("an info read the test did not expect");
+                self.rcmd("info", &text);
+            }
+        }
+
+        /// Replay a trace's debugger, Renode and engine lines.
+        fn replay(&mut self, text: &str) {
+            for line in text.lines() {
+                if let Some(c) = line.strip_prefix('#') {
+                    if let Some((_, n)) = c.split_once("ends at ") {
+                        self.last_to = n.trim_end_matches(" ns.").parse().unwrap();
+                    }
+                    continue;
+                }
+                let (dir, payload) = trace_line(line);
+                match dir {
+                    "engine" if payload == "after RUN_FOR" => self.after(),
+                    "engine" => {
+                        let to = payload
+                            .strip_prefix("before RUN_FOR to ")
+                            .and_then(|s| s.strip_suffix(" ns"))
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or_else(|| panic!("engine line {line:?}"));
+                        let from = self.last_to;
+                        self.before(from, to);
+                    }
+                    "accept" => self.accept(),
+                    "gdb->" if payload == "^C" => {
+                        let id = self.client;
+                        self.ev(Ev::Client(id, Wire::Interrupt));
+                    }
+                    "gdb->" => self.gdb(&unescape(payload)),
+                    "renode->" => {
+                        let p = unescape(payload);
+                        if !is_stop(&p) {
+                            self.answer_infos();
+                        }
+                        self.renode(&p);
+                    }
+                    "renode" => {
+                        assert_eq!(payload, "EOF");
+                        self.ev(Ev::Renode(Wire::Eof));
+                    }
+                    // The brain's own sends and notes.
+                    _ => {}
+                }
+                self.answer_infos();
+            }
+        }
+
+        /// The brain's log so far, as `(dir, packet)`.
+        fn sent(&self, dir: &str) -> Vec<String> {
+            let log = String::from_utf8(self.log.0.lock().unwrap().clone()).unwrap();
+            log.lines()
+                .map(trace_line)
+                .filter(|(d, _)| *d == dir)
+                .map(|(_, p)| p.to_string())
+                .collect()
+        }
+
+        /// Info reads sent so far (answered or still in flight).
+        fn info_reads(&self) -> usize {
+            self.info_replies
+                + self
+                    .brain
+                    .expect
+                    .iter()
+                    .filter(|e| matches!(e, Expect::Rcmd(RcmdFor::Info { .. }, _)))
+                    .count()
+        }
+
+        fn shown(&self) -> Vec<String> {
+            self.views.iter().map(show).collect()
+        }
+
+        fn last(&self) -> StopView {
+            self.views.last().cloned().unwrap_or_default()
+        }
+
+        fn finish(self) {
+            let _ = self.brain.renode.shutdown(Shutdown::Both);
+            if let Some(c) = &self.brain.client {
+                let _ = c.out.shutdown(Shutdown::Both);
+            }
+            drop(self.brain);
+            for d in self.drains {
+                d.join().unwrap();
+            }
+        }
+    }
+
+    /// One line per view, for the expected lists.
+    fn show(v: &StopView) -> String {
+        let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
+        let run_for = opt(v.run_for.map(|(a, b)| format!("({a},{b}]")));
+        let halt = opt(v.halt.as_ref().map(|h| {
+            format!(
+                " #{} {:?}{} t={} asleep={} pc={}",
+                h.epoch,
+                h.reason,
+                h.stop.as_ref().map_or(String::new(), |s| format!(" {s}")),
+                opt(h.t_ns.map(|t| t.to_string())),
+                opt(h.asleep.map(|a| a.to_string())),
+                opt(h.pc.map(|p| format!("{p:#x}"))),
+            )
+        }));
+        format!(
+            "{:?} dbg={} run_for={run_for} halts={}{}",
+            v.phase,
+            u8::from(v.debugger),
+            v.halts,
+            if v.halt.is_some() {
+                halt
+            } else {
+                String::new()
+            }
+        )
+    }
+
+    /// The state query (R1's, and the info read's) as the log writes it.
+    fn state_query_logged() -> String {
+        let cmd = format!("qRcmd,{}", hex_encode(STATE_QUERY));
+        String::from_utf8_lossy(&cmd.as_bytes()[..cmd.len().min(200)])
+            .escape_debug()
+            .to_string()
+    }
+
+    /// `got` is `want` with `extra` state queries inserted (the info reads).
+    fn with_extra_queries(got: &[String], want: &[String], extra: usize) {
+        let q = state_query_logged();
+        let (mut j, mut n) = (0, 0);
+        for (i, g) in got.iter().enumerate() {
+            if j < want.len() && *g == want[j] {
+                j += 1;
+            } else if *g == q {
+                n += 1;
+            } else {
+                panic!("sent {i}: {g:?}, the trace has {:?}", want.get(j));
+            }
+        }
+        assert_eq!(
+            j,
+            want.len(),
+            "the trace's packet {:?} was not sent",
+            want.get(j)
+        );
+        assert_eq!(n, extra, "info reads");
+    }
+
+    const SPIKE_TRACE: &str = include_str!("../tests/fixtures/gdb/spike-bp.trace");
+    const E1_TRACE: &str = include_str!("../tests/fixtures/gdb/e1-bp.trace");
+
+    /// Replay a trace with and without `inspect`: with it, the debugger's
+    /// transcript and Renode's packets are the trace's, plus exactly
+    /// `infos.len()` info reads; without it, exactly the trace's, and no
+    /// view. Returns the published views.
+    fn replay_both(trace: &str, infos: &[&str]) -> Vec<String> {
+        let want = |dir: &str| -> Vec<String> {
+            trace
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .map(trace_line)
+                .filter(|(d, _)| *d == dir)
+                .map(|(_, p)| p.to_string())
+                .collect()
+        };
+        let mut off = Harness::new(false, true);
+        off.replay(trace);
+        assert_eq!(off.sent("->gdb"), want("->gdb"));
+        assert_eq!(off.sent("->renode"), want("->renode"));
+        assert!(off.view.is_none() && off.views.is_empty());
+        assert_eq!(off.info_reads(), 0);
+        assert!(off.sent("view").is_empty() && off.sent("cpu-info").is_empty());
+        off.finish();
+
+        let mut on = Harness::new(true, true);
+        on.infos = infos.iter().map(|s| s.to_string()).collect();
+        on.replay(trace);
+        assert!(on.infos.is_empty(), "info replies left: {:?}", on.infos);
+        assert_eq!(on.info_reads(), infos.len());
+        assert_eq!(on.sent("->gdb"), want("->gdb"), "GDB's transcript");
+        with_extra_queries(&on.sent("->renode"), &want("->renode"), infos.len());
+        // `seq` counts the publications.
+        for (k, v) in on.views.iter().enumerate() {
+            assert_eq!(v.seq, k as u64 + 1);
+        }
+        let shown = on.shown();
+        on.finish();
+        shown
+    }
+
+    /// G1: the spike session (break SysTick_Handler, a stepi, a second hit,
+    /// detach), replayed. Every published view is listed.
+    #[test]
+    fn spike_trace_replay() {
+        let views = replay_both(
+            SPIKE_TRACE,
+            &[
+                "50000050 True False",
+                "50000060 True False",
+                "100000040 True False",
+            ],
+        );
+        let mut want = vec![
+            "Waiting dbg=0 run_for=(0,10000000] halts=1 #1 Reset t=0 asleep=false pc=-".to_string(),
+            "Halted dbg=1 run_for=(0,10000000] halts=1 #1 Reset t=0 asleep=false pc=-".into(),
+            "Halted dbg=1 run_for=(0,10000000] halts=1 #1 Reset t=0 asleep=false pc=0x8000044"
+                .into(),
+            "Running dbg=1 run_for=(0,10000000] halts=1".into(),
+            "Running dbg=1 run_for=- halts=1".into(),
+        ];
+        for k in 1..5u64 {
+            want.push(format!(
+                "Running dbg=1 run_for=({},{}] halts=1",
+                k * 10_000_000,
+                (k + 1) * 10_000_000
+            ));
+            want.push("Running dbg=1 run_for=- halts=1".into());
+        }
+        want.extend([
+            "Running dbg=1 run_for=(50000000,60000000] halts=1".to_string(),
+            "Halted dbg=1 run_for=(50000000,60000000] halts=2 #2 Breakpoint { hw: false } T05swbreak:; t=- asleep=- pc=-".into(),
+            "Halted dbg=1 run_for=(50000000,60000000] halts=2 #2 Breakpoint { hw: false } T05swbreak:; t=- asleep=- pc=0x8000094".into(),
+            "Halted dbg=1 run_for=(50000000,60000000] halts=2 #2 Breakpoint { hw: false } T05swbreak:; t=50000050 asleep=false pc=0x8000094".into(),
+            "Stepping dbg=1 run_for=(50000000,60000000] halts=2".into(),
+            // The step's reply; the info read is answered next.
+            "Halted dbg=1 run_for=(50000000,60000000] halts=3 #3 Step t=- asleep=- pc=-".into(),
+            "Halted dbg=1 run_for=(50000000,60000000] halts=3 #3 Step t=50000060 asleep=false pc=-".into(),
+            "Halted dbg=1 run_for=(50000000,60000000] halts=3 #3 Step t=50000060 asleep=false pc=0x8000098".into(),
+            "Running dbg=1 run_for=(50000000,60000000] halts=3".into(),
+            "Running dbg=1 run_for=- halts=3".into(),
+        ]);
+        for k in 6..10u64 {
+            want.push(format!(
+                "Running dbg=1 run_for=({},{}] halts=3",
+                k * 10_000_000,
+                (k + 1) * 10_000_000
+            ));
+            want.push("Running dbg=1 run_for=- halts=3".into());
+        }
+        want.extend([
+            "Running dbg=1 run_for=(100000000,110000000] halts=3".to_string(),
+            // Here the park's S05 came before GDB's `g`.
+            "Halted dbg=1 run_for=(100000000,110000000] halts=4 #4 Breakpoint { hw: false } T05swbreak:; t=- asleep=- pc=-".into(),
+            "Halted dbg=1 run_for=(100000000,110000000] halts=4 #4 Breakpoint { hw: false } T05swbreak:; t=100000040 asleep=false pc=-".into(),
+            "Halted dbg=1 run_for=(100000000,110000000] halts=4 #4 Breakpoint { hw: false } T05swbreak:; t=100000040 asleep=false pc=0x8000094".into(),
+            "Halted dbg=0 run_for=(100000000,110000000] halts=4 #4 Breakpoint { hw: false } T05swbreak:; t=100000040 asleep=false pc=0x8000094".into(),
+            "Running dbg=0 run_for=(100000000,110000000] halts=4".into(),
+            "Running dbg=0 run_for=- halts=4".into(),
+        ]);
+        for k in 11..20u64 {
+            want.push(format!(
+                "Running dbg=0 run_for=({},{}] halts=4",
+                k * 10_000_000,
+                (k + 1) * 10_000_000
+            ));
+            want.push("Running dbg=0 run_for=- halts=4".into());
+        }
+        want.push("Ended dbg=0 run_for=- halts=4".into());
+        assert_eq!(views, want);
+    }
+
+    /// G1: E1 (Zephyr on the nRF52840, one-cell grants): break
+    /// regulator_disable, the stop, detach. Every published view is listed.
+    #[test]
+    fn e1_trace_replay() {
+        let views = replay_both(E1_TRACE, &["35229000 True False"]);
+        let mut want = vec![
+            "Waiting dbg=0 run_for=(0,10000] halts=1 #1 Reset t=0 asleep=false pc=-".to_string(),
+            "Halted dbg=1 run_for=(0,10000] halts=1 #1 Reset t=0 asleep=false pc=-".into(),
+        ];
+        want.extend([
+            // z_arm_reset, the ELF's entry point (0x9c5 with the Thumb bit).
+            "Halted dbg=1 run_for=(0,10000] halts=1 #1 Reset t=0 asleep=false pc=0x9c4".to_string(),
+            "Running dbg=1 run_for=(0,10000] halts=1".into(),
+            "Running dbg=1 run_for=- halts=1".into(),
+        ]);
+        for k in 3519..3522u64 {
+            want.push(format!(
+                "Running dbg=1 run_for=({},{}] halts=1",
+                k * 10_000,
+                (k + 1) * 10_000
+            ));
+            want.push("Running dbg=1 run_for=- halts=1".into());
+        }
+        want.extend([
+            "Running dbg=1 run_for=(35220000,35230000] halts=1".to_string(),
+            "Halted dbg=1 run_for=(35220000,35230000] halts=2 #2 Breakpoint { hw: false } T05swbreak:; t=- asleep=- pc=-".into(),
+            "Halted dbg=1 run_for=(35220000,35230000] halts=2 #2 Breakpoint { hw: false } T05swbreak:; t=- asleep=- pc=0x37b4".into(),
+            "Halted dbg=1 run_for=(35220000,35230000] halts=2 #2 Breakpoint { hw: false } T05swbreak:; t=35229000 asleep=false pc=0x37b4".into(),
+            "Halted dbg=0 run_for=(35220000,35230000] halts=2 #2 Breakpoint { hw: false } T05swbreak:; t=35229000 asleep=false pc=0x37b4".into(),
+            "Running dbg=0 run_for=(35220000,35230000] halts=2".into(),
+            "Running dbg=0 run_for=- halts=2".into(),
+            "Running dbg=0 run_for=(35230000,35240000] halts=2".into(),
+            "Running dbg=0 run_for=- halts=2".into(),
+        ]);
+        assert_eq!(views, want);
+    }
+
+    /// A brain at a breakpoint in the RUN_FOR (50 ms, 60 ms] with its time
+    /// known (50 000 050 ns): GDB attached at reset, continued, `T05`, the
+    /// park's `S05` and the info read.
+    fn at_breakpoint(inspect: bool) -> Harness {
+        let mut h = Harness::new(inspect, true);
+        h.before(0, 10_000_000);
+        h.renode(b"S05");
+        h.accept();
+        h.gdb(b"?");
+        h.rcmd("state", "0 True False");
+        h.gdb(b"Z0,8000094,2");
+        assert_eq!(h.front(), "client");
+        h.renode(b"OK");
+        h.gdb(b"vCont;c");
+        h.rcmd("state", "0 True False");
+        h.after();
+        h.before(10_000_000, 60_000_000);
+        h.renode(b"T05swbreak:;");
+        h.renode(b"S05");
+        if inspect {
+            h.rcmd("info", "50000050 True False");
+            let v = h.last();
+            assert_eq!(v.phase, StopPhase::Halted);
+            assert_eq!(v.halt.as_ref().unwrap().t_ns, Some(50_000_050));
+        }
+        assert_eq!(h.front(), "none");
+        h
+    }
+
+    /// The resumes the brain sent Renode (`c`, `s`).
+    fn resumes(h: &Harness) -> Vec<String> {
+        h.sent("->renode")
+            .into_iter()
+            .filter(|p| p == "c" || p == "s")
+            .collect()
+    }
+
+    /// G1: GDB's step-over of a continue from a breakpoint (`z0`, a step,
+    /// `Z0`, `vCont;c`): one `Step` epoch, exactly one info read, and no
+    /// resume the debugger did not send.
+    #[test]
+    fn step_over_continue() {
+        let mut h = at_breakpoint(true);
+        let reads = h.info_reads();
+        h.gdb(b"z0,8000094,2");
+        h.renode(b"OK");
+        h.gdb(b"vCont;s:1");
+        h.rcmd("state", "50000050 True False");
+        assert_eq!(h.last().phase, StopPhase::Stepping);
+        assert_eq!(h.front(), "step");
+        h.renode(b"S05");
+        h.renode(b"S05");
+        assert_eq!(
+            h.info_reads(),
+            reads,
+            "no info read while a step is in flight"
+        );
+        h.renode(b"QC1");
+        let v = h.last();
+        assert_eq!((v.phase, v.halts), (StopPhase::Halted, 3));
+        assert_eq!(v.halt.as_ref().unwrap().reason, HaltReason::Step);
+        h.rcmd("info", "50000060 True False");
+        assert_eq!(h.last().halt.unwrap().t_ns, Some(50_000_060));
+        h.gdb(b"Z0,8000094,2");
+        h.renode(b"OK");
+        h.gdb(b"vCont;c");
+        h.rcmd("state", "50000060 True False");
+        assert_eq!(h.last().phase, StopPhase::Running);
+        assert_eq!(h.info_reads(), reads + 1);
+        assert_eq!(resumes(&h), ["c", "s", "c"]);
+        let steps = h
+            .views
+            .iter()
+            .filter_map(|v| v.halt.as_ref())
+            .filter(|x| x.reason == HaltReason::Step)
+            .map(|x| x.epoch)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(steps.len(), 1);
+        h.finish();
+    }
+
+    /// G1: a debugger before the first RUN_FOR holds the CPU at reset: a
+    /// `Reset` halt in phase `Halted`, never `Running`. With `--gdb-wait
+    /// on` and no debugger: `Waiting`, then `Halted` in the same epoch at
+    /// the accept.
+    #[test]
+    fn reset_halts() {
+        let mut h = Harness::new(true, false);
+        h.accept();
+        h.gdb(b"?");
+        assert_eq!(h.front(), "none", "no R1 read before a RUN_FOR");
+        h.before(0, 10_000);
+        h.rcmd("state", "0 True False");
+        assert_eq!(h.sent("->gdb").last().map(String::as_str), Some("S05"));
+        assert!(h.views.iter().all(|v| v.phase != StopPhase::Running));
+        assert_eq!(
+            h.shown(),
+            [
+                "Starting dbg=1 run_for=- halts=0",
+                "Halted dbg=1 run_for=(0,10000] halts=1 #1 Reset t=0 asleep=false pc=-",
+            ]
+        );
+        h.finish();
+
+        let mut h = Harness::new(true, true);
+        h.before(0, 10_000);
+        h.renode(b"S05");
+        assert_eq!(h.front(), "none");
+        h.accept();
+        assert_eq!(
+            h.shown(),
+            [
+                "Waiting dbg=0 run_for=(0,10000] halts=1 #1 Reset t=0 asleep=false pc=-",
+                "Halted dbg=1 run_for=(0,10000] halts=1 #1 Reset t=0 asleep=false pc=-",
+            ]
+        );
+        h.finish();
+
+        // Without --gdb-wait and without a debugger the CPU runs at once;
+        // a debugger that attaches while R1 still holds the CPU at reset
+        // gets the fallback's `Reset` halt.
+        let mut h = Harness::new(true, false);
+        h.before(0, 10_000);
+        assert_eq!(h.last().phase, StopPhase::Running);
+        assert_eq!(h.front(), "state");
+        h.accept();
+        h.gdb(b"?");
+        h.rcmd("state", "0 True False");
+        assert_eq!(
+            h.shown(),
+            [
+                "Running dbg=0 run_for=(0,10000] halts=0",
+                "Running dbg=1 run_for=(0,10000] halts=0",
+                "Halted dbg=1 run_for=(0,10000] halts=1 #1 Reset t=0 asleep=false pc=-",
+            ]
+        );
+        assert!(resumes(&h).is_empty());
+        h.finish();
+    }
+
+    /// G1: a step into WFI: the CPU is asleep, not settled, and read again
+    /// 2 ms later (on the info read's own timer); then parked at its wake.
+    #[test]
+    fn step_into_wfi() {
+        let mut h = at_breakpoint(true);
+        h.gdb(b"vCont;s:1");
+        h.rcmd("state", "50000050 True False");
+        h.renode(b"QC1");
+        h.rcmd("info", "50000052 True True");
+        let halt = h.last().halt.unwrap();
+        assert_eq!((halt.t_ns, halt.asleep), (None, Some(true)));
+        assert_eq!(h.front(), "none");
+        assert!(h.brain.track.as_ref().unwrap().info_at.is_some());
+        let sent = h.sent("->renode").len();
+        h.timers(RETRY + Duration::from_millis(1));
+        assert_eq!(h.sent("->renode").len(), sent + 1);
+        assert_eq!(h.front(), "info");
+        h.rcmd("info", "55000000 True False");
+        let halt = h.last().halt.unwrap();
+        assert_eq!((halt.t_ns, halt.asleep), (Some(55_000_000), Some(false)));
+        assert!(h.brain.track.as_ref().unwrap().info_at.is_none());
+        h.finish();
+    }
+
+    /// G1: an end park clears the time; the next RUN_FOR sends the info
+    /// read, which finds the CPU parked at its start.
+    #[test]
+    fn end_park_reads_at_next_run_for() {
+        let mut h = Harness::new(true, true);
+        h.before(0, 10_000);
+        h.accept();
+        h.gdb(b"vCont;c");
+        h.rcmd("state", "0 True False");
+        h.after();
+        h.before(10_000, 20_000);
+        h.renode(b"T05swbreak:;");
+        h.renode(b"S05");
+        h.rcmd("info", "20000 True False");
+        assert_eq!(h.last().halt.unwrap().t_ns, None, "an end park");
+        h.after();
+        assert_eq!(h.front(), "none");
+        h.before(20_000, 30_000);
+        assert_eq!(h.front(), "info");
+        h.rcmd("info", "20000 True False");
+        let v = h.last();
+        assert_eq!(v.halt.unwrap().t_ns, Some(20_000));
+        assert_eq!(v.run_for, Some((20_000, 30_000)));
+        h.finish();
+    }
+
+    /// G1: a stale info reply (another RUN_FOR, another epoch) is dropped
+    /// and only re-arms the timer.
+    #[test]
+    fn stale_info_replies_are_dropped() {
+        // Another RUN_FOR: the reply was read before the RUN_FOR ended.
+        let mut h = Harness::new(true, true);
+        h.before(0, 10_000);
+        h.accept();
+        h.gdb(b"vCont;c");
+        h.rcmd("state", "0 True False");
+        h.renode(b"T05swbreak:;");
+        h.renode(b"S05");
+        assert_eq!(h.front(), "info");
+        h.after();
+        h.rcmd("info", "5000 True False");
+        assert_eq!(h.last().halt.unwrap().t_ns, None);
+        assert!(h.brain.track.as_ref().unwrap().info_at.is_some());
+        h.before(10_000, 20_000);
+        h.rcmd("info", "10000 True False");
+        assert_eq!(h.last().halt.unwrap().t_ns, Some(10_000));
+        h.finish();
+
+        // Another epoch: a T arrives while the info read of the last one
+        // is in flight.
+        let mut h = Harness::new(true, true);
+        h.before(0, 10_000);
+        h.accept();
+        h.gdb(b"vCont;c");
+        h.rcmd("state", "0 True False");
+        h.renode(b"T05swbreak:;");
+        h.renode(b"S05");
+        h.renode(b"T05watch:20000000;");
+        h.rcmd("info", "5000 True False");
+        let halt = h.last().halt.unwrap();
+        assert_eq!((halt.epoch, halt.t_ns), (3, None));
+        assert_eq!(
+            halt.reason,
+            HaltReason::Watchpoint {
+                kind: WatchKind::Write,
+                addr: 0x2000_0000
+            }
+        );
+        h.renode(b"S05");
+        h.rcmd("info", "6000 True False");
+        assert_eq!(h.last().halt.unwrap().t_ns, Some(6_000));
+        h.finish();
+    }
+
+    /// G1: neither an info reply nor the info timer sends R1's read or a
+    /// resume.
+    #[test]
+    fn info_reads_never_resume() {
+        let mut h = Harness::new(true, true);
+        h.before(0, 10_000);
+        h.accept();
+        h.gdb(b"vCont;c");
+        h.rcmd("state", "0 True False");
+        h.renode(b"T05swbreak:;");
+        // No S05: the 50 ms fallback sends the info read.
+        assert_eq!(h.front(), "none");
+        let n = h.sent("->renode").len();
+        h.timers(INFO_AFTER_T + Duration::from_millis(1));
+        assert_eq!(h.sent("->renode").len(), n + 1);
+        assert_eq!(h.front(), "info");
+        assert!(!h.brain.checking && h.brain.retry_at.is_none());
+        h.rcmd("info", "5000 True True");
+        assert_eq!(h.sent("->renode").len(), n + 1);
+        h.timers(RETRY + Duration::from_millis(1));
+        assert_eq!(h.sent("->renode").len(), n + 2);
+        h.rcmd("info", "6000 True False");
+        assert_eq!(h.sent("->renode").len(), n + 2);
+        assert!(!h.brain.checking && h.brain.retry_at.is_none() && h.brain.held.is_none());
+        assert_eq!(resumes(&h), ["c"]);
+        h.finish();
+    }
+
+    /// G1: a `Pf=` write answered `OK` sets the PC; one answered `E01`
+    /// leaves it; a `g` reply that is an error leaves it too.
+    #[test]
+    fn register_writes_set_the_pc() {
+        let mut h = at_breakpoint(true);
+        h.gdb(b"pf");
+        assert_eq!(h.front(), "regs");
+        h.renode(b"94000008");
+        assert_eq!(h.last().halt.unwrap().pc, Some(0x0800_0094));
+        h.gdb(b"Pf=a0000008");
+        h.renode(b"OK");
+        assert_eq!(h.last().halt.unwrap().pc, Some(0x0800_00a0));
+        h.gdb(b"Pf=b0000008");
+        h.renode(b"E01");
+        assert_eq!(h.last().halt.unwrap().pc, Some(0x0800_00a0));
+        h.gdb(b"g");
+        h.renode(b"E01");
+        assert_eq!(h.last().halt.unwrap().pc, Some(0x0800_00a0));
+        h.gdb(b"P1=00000000");
+        assert_eq!(h.front(), "client");
+        h.renode(b"OK");
+        assert_eq!(h.last().halt.unwrap().pc, Some(0x0800_00a0));
+        // The debugger saw every reply unchanged.
+        let gdb = h.sent("->gdb");
+        assert_eq!(gdb[gdb.len() - 5..], ["94000008", "OK", "E01", "E01", "OK"]);
+        h.finish();
+    }
+
+    /// G1: without `inspect` the brain publishes nothing and sends no info
+    /// read; its packets are those of the same session with it, minus the
+    /// info reads.
+    #[test]
+    fn inspect_off_sends_nothing_new() {
+        let session = |inspect: bool| {
+            let mut h = at_breakpoint(inspect);
+            h.gdb(b"g");
+            h.renode(b"00000000000000002000000000000140000000000000000000000000000000000000000000000000000000000000000000000000d84f0020f9ffffff94000008");
+            h.gdb(b"vCont;s:1");
+            h.rcmd("state", "50000050 True False");
+            h.renode(b"S05");
+            h.renode(b"QC1");
+            if inspect {
+                h.rcmd("info", "50000060 True False");
+            }
+            h.gdb(b"vCont;c");
+            h.rcmd("state", "50000060 True False");
+            h.gdb(b"D");
+            h.after();
+            h.renode(b"S05");
+            let out = (h.sent("->renode"), h.sent("->gdb"), h.info_reads());
+            assert_eq!(h.view.is_some(), inspect);
+            assert_eq!(h.views.is_empty(), !inspect);
+            h.finish();
+            out
+        };
+        let (off_r, off_g, off_i) = session(false);
+        let (on_r, on_g, on_i) = session(true);
+        assert_eq!((off_i, on_i), (0, 2));
+        assert_eq!(off_g, on_g);
+        with_extra_queries(&on_r, &off_r, 2);
     }
 }

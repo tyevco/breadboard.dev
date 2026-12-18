@@ -1,0 +1,375 @@
+/* The board inspector's page (ADR-017 D12). Classes only: the CSP forbids
+   inline style, and the SVGs carry classes and presentation attributes. */
+
+:root {
+  --c-in: #1a7f37;
+  --c-out: #cf222e;
+  --c-none: #6e7781;
+  --c-text: #1f2328;
+  --c-muted: #59636e;
+  --c-line: #d1d9e0;
+  --c-panel: #f6f8fa;
+  --c-accent: #0969da;
+  --c-warn-bg: #fff8c5;
+  --c-warn-line: #d4a72c;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 14px;
+  color: var(--c-text);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+}
+
+header {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--c-line);
+  background: #ffffff;
+}
+
+.line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.badge {
+  display: inline-block;
+  min-width: 76px;
+  padding: 2px 8px;
+  border-radius: 10px;
+  text-align: center;
+  font-weight: 600;
+  color: #ffffff;
+  background: var(--c-none);
+}
+
+.b-halted,
+.b-waiting {
+  background: var(--c-accent);
+}
+
+.b-running,
+.b-stepping {
+  background: var(--c-in);
+}
+
+.b-ended {
+  background: #24292f;
+}
+
+.cpu-line {
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.circuit-line {
+  margin-top: 4px;
+  color: var(--c-muted);
+}
+
+.note {
+  margin-top: 4px;
+  color: var(--c-accent);
+}
+
+.banner {
+  margin-top: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--c-warn-line);
+  border-radius: 6px;
+  background: var(--c-warn-bg);
+}
+
+[hidden] {
+  display: none !important;
+}
+
+main {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+nav {
+  width: 360px;
+  flex: none;
+  overflow-y: auto;
+  border-right: 1px solid var(--c-line);
+  background: var(--c-panel);
+  padding: 4px 10px 16px;
+}
+
+nav h2 {
+  font-size: 13px;
+  margin: 12px 0 4px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--c-muted);
+}
+
+.hint {
+  color: var(--c-muted);
+  font-size: 12px;
+  margin: 2px 0 4px;
+}
+
+.sheet-note {
+  margin-left: 12px;
+  font-size: 12px;
+  font-style: italic;
+}
+
+.sheet-problem {
+  padding: 16px;
+}
+
+.list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.list li {
+  padding: 3px 0;
+  border-bottom: 1px solid var(--c-line);
+}
+
+.board-name {
+  font-weight: 600;
+  margin: 6px 0 2px;
+}
+
+.tab {
+  display: block;
+  width: 100%;
+  text-align: left;
+  margin: 2px 0;
+  padding: 3px 6px;
+  border: 1px solid var(--c-line);
+  border-radius: 4px;
+  background: #ffffff;
+  cursor: pointer;
+  font: inherit;
+}
+
+.tab.on {
+  border-color: var(--c-accent);
+  background: #ddf4ff;
+}
+
+.exp-name {
+  font-weight: 600;
+}
+
+.exp.st-in .exp-name {
+  color: var(--c-in);
+}
+
+.exp.st-out .exp-name {
+  color: var(--c-out);
+}
+
+.search {
+  width: 100%;
+  padding: 4px 6px;
+  font: inherit;
+  border: 1px solid var(--c-line);
+  border-radius: 4px;
+}
+
+.net {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.net-name {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.goto {
+  font: inherit;
+  font-size: 11px;
+  padding: 0 4px;
+  border: 1px solid var(--c-line);
+  border-radius: 3px;
+  background: #ffffff;
+  cursor: pointer;
+}
+
+#view {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--c-line);
+}
+
+.toolbar button {
+  font: inherit;
+  min-width: 32px;
+  padding: 2px 8px;
+  border: 1px solid var(--c-line);
+  border-radius: 4px;
+  background: #ffffff;
+  cursor: pointer;
+}
+
+.sheet-title {
+  color: var(--c-muted);
+  margin-left: 8px;
+}
+
+.canvas {
+  flex: 1;
+  position: relative;
+  overflow: hidden;
+  background: #eef1f4;
+  cursor: grab;
+  touch-action: none;
+}
+
+.canvas > svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: #ffffff;
+}
+
+.table-wrap {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  padding: 8px 12px;
+  background: #ffffff;
+  cursor: auto;
+}
+
+table.pins {
+  border-collapse: collapse;
+}
+
+table.pins th,
+table.pins td {
+  border: 1px solid var(--c-line);
+  padding: 2px 6px;
+  text-align: left;
+}
+
+/* The value slots (D9, D12): status colours, a halo so a label stays
+   readable over a wire. */
+text.pv {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 700;
+  paint-order: stroke;
+  stroke: #ffffff;
+  stroke-width: 0.3px;
+  stroke-linejoin: round;
+}
+
+text.pv.st-in {
+  fill: var(--c-in);
+}
+
+text.pv.st-out {
+  fill: var(--c-out);
+}
+
+text.pv.st-none {
+  fill: var(--c-none);
+}
+
+span.pv {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 700;
+}
+
+span.pv.st-in {
+  color: var(--c-in);
+}
+
+span.pv.st-out {
+  color: var(--c-out);
+}
+
+span.pv.st-none {
+  color: var(--c-none);
+}
+
+g.pin:hover text.pv {
+  text-decoration: underline;
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  padding: 4px 10px;
+  border-top: 1px solid var(--c-line);
+  font-size: 12px;
+  color: var(--c-muted);
+}
+
+.sw {
+  display: inline-block;
+  width: 16px;
+  height: 16px;
+  line-height: 16px;
+  border-radius: 3px;
+  text-align: center;
+  color: #ffffff;
+  font-weight: 700;
+}
+
+.sw.st-in {
+  background: var(--c-in);
+}
+
+.sw.st-out {
+  background: var(--c-out);
+}
+
+.sw.st-none {
+  background: var(--c-none);
+}
+
+.mk {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 700;
+  color: var(--c-text);
+}
+
+.tip {
+  position: fixed;
+  z-index: 10;
+  max-width: 360px;
+  padding: 6px 8px;
+  border: 1px solid var(--c-line);
+  border-radius: 6px;
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(31, 35, 40, 0.15);
+  white-space: pre-line;
+  font-size: 12px;
+  pointer-events: none;
+}
