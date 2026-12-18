@@ -469,7 +469,12 @@ fn select_drive(
 /// `--gdb` and `--inspect` on the CPU engine's configuration. `--inspect`
 /// needs `--gdb`, and `--gdb` keeps the `RUN_FOR` drive (ADR-003 Amendment
 /// 13), so an inspected run always runs on it: [`select_drive`] refuses
-/// `held` and `auto` picks `run-for` through `--gdb`'s clause.
+/// `held` and `auto` picks `run-for`. On a one-cell run that is `--gdb`'s
+/// clause, and `auto` says why. On a run that is not one-cell (an acyclic
+/// board at bb's defaults: `--gdb` turns the kernel's lookahead off, which
+/// makes only a feedback board one-cell), the predicate's first clause
+/// comes first, and `auto` picks `run-for` without a line, as on every run
+/// that is not one-cell.
 fn set_debug(rcfg: &mut RenodeConfig, a: &RunArgs) {
     rcfg.gdb = a.gdb.map(|port| bb_cpu_renode::gdb::GdbConfig {
         port,
@@ -3375,10 +3380,14 @@ mod tests {
     }
 
     /// ADR-017 D1 with the held drive (ADR-003 Amendment 13): `--inspect`
-    /// needs `--gdb`, which keeps the `RUN_FOR` drive, so on a one-cell run
-    /// that could otherwise run held, `--renode-drive held` is refused
-    /// through `--gdb`'s clause and `auto` picks `run-for` and says why;
-    /// the same run without `--gdb` and `--inspect` runs held.
+    /// needs `--gdb`, which keeps the `RUN_FOR` drive, so an inspected run
+    /// always runs on it. On a one-cell run that could otherwise run held,
+    /// `--renode-drive held` is refused through `--gdb`'s clause and `auto`
+    /// picks `run-for` and says why; the same run without `--gdb` and
+    /// `--inspect` runs held. On a run that is not one-cell (an acyclic
+    /// board at bb's defaults, which `--gdb` leaves at 10 ms grants), the
+    /// predicate's first clause refuses `held` before `--gdb`'s, and `auto`
+    /// picks `run-for` without a line.
     #[test]
     fn inspect_runs_on_the_run_for_drive() {
         let l = Time::from_us(10);
@@ -3389,8 +3398,16 @@ mod tests {
             lookahead: false,
             loop_quantum: None,
         };
-        let facts = |extra: &str, choice: &str| {
-            let v: Vec<String> = format!("--for 1ms --out out --max-quantum 10us {extra}")
+        // An acyclic board at bb's defaults under --gdb: the kernel's
+        // lookahead is off (ADR-008 D10), which does not cap an acyclic
+        // plan's grants, so they stay at --max-quantum.
+        let acyclic_defaults = GrantFacts {
+            max_quantum: Time::from_ms(10),
+            ..one_cell
+        };
+        assert!(one_cell.one_cell() && !acyclic_defaults.one_cell());
+        let parsed = |args: &str, extra: &str, choice: &str, g: GrantFacts| {
+            let v: Vec<String> = format!("--for 1ms --out out {args} {extra}")
                 .split(' ')
                 .chain(["--renode-drive", choice])
                 .filter(|s| !s.is_empty())
@@ -3399,12 +3416,39 @@ mod tests {
             let a = parse_args(&v).unwrap();
             let mut rcfg = RenodeConfig::stm32f103(PathBuf::from("renode"), PathBuf::from("f.elf"));
             set_debug(&mut rcfg, &a);
-            (a.renode_drive, rcfg.held_facts(Some(one_cell)))
+            (a.renode_drive, rcfg.held_facts(Some(g)))
         };
+        let facts =
+            |extra: &str, choice: &str| parsed("--max-quantum 10us", extra, choice, one_cell);
+        let at_defaults = |extra: &str, choice: &str| parsed("", extra, choice, acyclic_defaults);
         for extra in [
             "--gdb 0 --inspect 0",
             "--gdb 3333 --inspect 3334 --gdb-wait off",
         ] {
+            // Not one cell: clause 1 refuses held first, with its remedy
+            // (the one-cell reference or run-for); auto is run-for, silent.
+            let (choice, f) = at_defaults(extra, "held");
+            assert!(f.gdb, "{extra}: --gdb reaches the predicate");
+            let e = select_drive(choice, &f).unwrap_err();
+            assert!(
+                e.starts_with("--renode-drive held: ")
+                    && e.contains("longer than one lattice cell")
+                    && !e.contains("--gdb")
+                    && e.contains("--renode-drive run-for"),
+                "{extra}: {e}"
+            );
+            let (choice, f) = at_defaults(extra, "auto");
+            assert_eq!(
+                select_drive(choice, &f).unwrap(),
+                (RenodeDrive::RunFor, None),
+                "{extra}"
+            );
+            let (choice, f) = at_defaults(extra, "run-for");
+            assert_eq!(
+                select_drive(choice, &f).unwrap(),
+                (RenodeDrive::RunFor, None)
+            );
+            // One cell: --gdb's clause.
             let (choice, f) = facts(extra, "held");
             assert!(f.gdb, "{extra}: --gdb reaches the predicate");
             let e = select_drive(choice, &f).unwrap_err();

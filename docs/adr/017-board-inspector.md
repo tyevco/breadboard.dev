@@ -260,7 +260,10 @@ option and record why.
   With the held Renode drive (branch `p2/held`, once merged) the refusal
   comes through `--gdb`, which already refuses that drive; the
   integrator adds a unit test for it after the merge. *(Amendment 2:
-  `tests::inspect_runs_on_the_run_for_drive` in `cli/src/main.rs`.)*
+  `tests::inspect_runs_on_the_run_for_drive` in `cli/src/main.rs`. The
+  refusal comes through `--gdb` on a one-cell run only; on a run that is
+  not one-cell the predicate's first clause refuses `held` first. Either
+  way the run is on `run-for`.)*
 - **A refusal after elaboration**, before any engine starts: when the
   node values the run would save exceed `INSPECT_SAVE_MAX_MB` (2048 MB)
   by the estimate of D5. The message names the node count, `--for` and
@@ -2730,15 +2733,27 @@ outputs, records and `spec/` files do not change.
 
 **The drive.** `--inspect` needs `--gdb`, and `--gdb` keeps the
 `run-for` drive (ADR-003 Amendment 13, the predicate's clause 2), so an
-inspected run always runs on `run-for`: `--renode-drive held` is refused
-through `--gdb`'s clause, and `auto` picks `run-for` and says why on
-stderr. `set_debug` in `cli/src/main.rs` puts `--gdb` and `--inspect` on
-the CPU engine's configuration, for `run` and for the unit test D1 asks
-for, `tests::inspect_runs_on_the_run_for_drive`. That test checks
-`held`, `auto` and `run-for` with `--gdb` and `--inspect` on a one-cell
-run, and, as its control, that the same run without them runs held. The
+inspected run always runs on `run-for`. Which clause says so depends on
+the run's grants, because the predicate takes its clauses in order and
+clause 1 (every grant one lattice cell) comes first. `--gdb` turns the
+kernel's lookahead off (ADR-008 D10), which makes a feedback board
+one-cell but leaves an acyclic board at `--max-quantum`. On a one-cell
+run (a feedback board such as E1, or any board with `--max-quantum`
+equal to `--renode-quantum`), `--renode-drive held` is refused through
+`--gdb`'s clause, and `auto` picks `run-for` and says why on stderr. On
+a run that is not one-cell (an acyclic board at bb's defaults), `held`
+is refused through clause 1, whose remedy names the one-cell reference
+or `run-for` (the one-cell reference then meets `--gdb`'s clause), and
+`auto` picks `run-for` without a line, as it does on every run that is
+not one-cell. `set_debug` in `cli/src/main.rs` puts `--gdb` and
+`--inspect` on the CPU engine's configuration, for `run` and for the
+unit test D1 asks for, `tests::inspect_runs_on_the_run_for_drive`. That
+test checks `held`, `auto` and `run-for` with `--gdb` and `--inspect` on
+a one-cell run and on an acyclic run at 10 ms grants, and, as its
+control, that the same one-cell run without them runs held. The
 `--inspect` help, its row in `site/reference/cli.md` and
-`site/guide/debugging.md` say so.
+`site/guide/debugging.md` say that the run is on `run-for`, which is
+true in both cases.
 
 **The grant mirror in the held drive (D4).** The mirror is fed in both
 drives, not refused in the held one. Its reset is at the start of
@@ -2760,6 +2775,24 @@ in all). A negative control, the pending edges computed on a 20 us
 lattice, fails at the first edge. Comments on `CpuInspect`, at the reset
 in `advance_inner` and on `Client::set_mirror` record this.
 
+PA6 is toggled by the EXTI ISR, which runs inside a cell, so those cases
+never receive an event between a chunk's last hold answer and its
+`RUN_FOR`'s answer (`finish_chunk`), the one path of the mirror that
+only the held drive has (the merge's review). `held_nrf_ppi_equals_run_for`
+therefore runs its held case at K = 100 with a reconnect every 500
+messages with `inspect`. The `nrf_ppi` image's PPI channel toggles P0.14
+by a stock synced-state action at every whole millisecond, which is a
+K = 100 chunk's end, so all 19 of its edges arrive through
+`finish_chunk`, and where one of the run's three reconnects follows at
+that chunk start, the new client gets them back without a second push.
+The run gives the reference's event stream, and after each of its 2 000
+advances the mirror covers that grant and its pending edges equal the
+transitions the engine then reports: 38 edges, P0.14's 19 at their
+grant's start. The test requires every P0.14 edge to be stamped at a
+K = 100 chunk's end. A negative control, the mirror detached from the
+client inside `finish_chunk` only, fails at the first P0.14 edge (the
+grant (1 000 us, 1 010 us]) with 19 edges mirrored, P0.16's alone.
+
 **The plan check.** `run` binds the inspector's outputs (D5) before held
 step 1's check of the cyclic classification against the kernel's plan
 (`Scheduler::plan_from_bindings`), so that check covers them. No engine
@@ -2776,3 +2809,24 @@ and `make inspect-api`.
 `cargo-test`: a median of 34.1 s against 31.0 s without them (N = 3,
 interleaved, under the measurement lock, on the 4-CPU host). With the
 inspector's own 1.6 s, the `cargo-test` addition stays within its +5 s.
+The `nrf_ppi` case adds no Renode and no measurable time: the `held`
+binary took 31.97, 37.13 and 30.07 s with it against 33.18, 37.75 and
+30.28 s without it (medians 32.0 s and 33.2 s; N = 3, interleaved, under
+the measurement lock, on the same host). Its first form, two more
+`nrf_ppi` runs (the `RUN_FOR` drive and K = 1, both with `inspect`),
+added 2.8 s (medians 35.8 s against 33.0 s), which would have taken the
+addition to 7.5 s, so the mirror check moved onto the existing K = 100
+run.
+
+**The merge's review** (2026-12-18, four minor findings). 1. "The
+drive" said that `held` is refused through `--gdb`'s clause on every
+inspected run; that holds on a one-cell run only. The paragraph, D1's
+note, `set_debug`'s comment and the unit test's comment now say which
+clause applies, and the test gains the acyclic run at 10 ms grants. 2.
+No test sent the mirror an event through `finish_chunk`; the `nrf_ppi`
+case above does. 3. AGENTS.md's status line named O0b but not this ADR;
+it now names both. 4. Nothing checked that `nightly.yml` runs the
+Makefile's `NIGHTLY_STEPS`; `make workflows-check` now requires the two
+to name the same targets in the same order, with three edited copies of
+`nightly.yml` as its negative controls (a gap that predates this change,
+fixed in its own commit).

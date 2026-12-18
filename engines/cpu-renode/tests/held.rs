@@ -14,6 +14,11 @@
 //! - The nRF52840 `nrf_ppi` image (a PPI task, the stock synced-state
 //!   deferral the amendment's rule 2 names) one-cell in both drives, and
 //!   held at K = 100 with a reconnect every 500 messages: byte for byte.
+//! - The board inspector's grant mirror (ADR-017 D4) in both drives: on
+//!   `exti_pulse` (an ISR's edges, received inside a cell) and on
+//!   `nrf_ppi` at K = 100 with reconnects (the PPI task's edges, stamped
+//!   at a chunk's end and received after its last hold), the mirror's
+//!   pending edges equal the engine's transitions after every advance.
 //! - Rule 3, the reset fence: `nrf_reset.elf` requests `SYSRESETREQ` in the
 //!   cell where an input rises. With the fence off the drives diverge as the
 //!   source predicts (the input survives the reset in the `RUN_FOR` drive
@@ -184,9 +189,10 @@ struct MirrorCheck {
     m: Arc<Mutex<CpuInspect>>,
     names: Vec<String>,
     quantum_ns: u64,
-    /// The grant start, and the pending edges read after its advance.
+    /// The grant start, and the grant's own start with the pending edges
+    /// read after its advance.
     from: Time,
-    pending: Option<Vec<PendingEdge>>,
+    pending: Option<(Time, Vec<PendingEdge>)>,
     out: Arc<Mutex<MirrorStats>>,
 }
 
@@ -195,6 +201,12 @@ struct MirrorStats {
     /// Grants checked, and the pending edges among them.
     grants: u64,
     edges: u64,
+    /// The pending edges 1 fs after their grant's start (lattice rule 1):
+    /// GPIO events stamped at the grant start, which the `RUN_FOR` drive
+    /// carries from the last grant's end and the held drive receives after
+    /// the hold there (at a chunk's end, in `finish_chunk`), both after the
+    /// mirror's reset.
+    at_start: u64,
     /// The first disagreement, if any.
     mismatch: Option<String>,
 }
@@ -212,12 +224,12 @@ impl MirrorCheck {
                 self.from
             ));
         }
-        self.pending = Some(pending_edges(&v, self.quantum_ns));
+        self.pending = Some((self.from, pending_edges(&v, self.quantum_ns)));
         self.from = t;
     }
 
     fn after_trace(&mut self, trace: &[Transition]) {
-        let Some(pending) = self.pending.take() else {
+        let Some((start, pending)) = self.pending.take() else {
             return; // the kernel's initial read, before any advance
         };
         let reported: Vec<(String, Time, Level)> = trace
@@ -234,6 +246,8 @@ impl MirrorCheck {
         let mut o = self.out.lock().unwrap();
         o.grants += 1;
         o.edges += mirrored.len() as u64;
+        let at_start = start + Time::from_fs(1);
+        o.at_start += pending.iter().filter(|p| p.t == at_start).count() as u64;
         if mirrored != reported && o.mismatch.is_none() {
             o.mismatch = Some(format!(
                 "grant ending {}: pending {mirrored:?}, reported {reported:?}",
@@ -657,6 +671,19 @@ fn held_inputs_equal_run_for() {
 /// TIMER1 compare (the PPI deferral's positive control, ADR-003 Amendment
 /// 13, "The order at a boundary"). One-cell in both drives, and held at K =
 /// 100 with a reconnect every 500 messages: the whole event stream equal.
+///
+/// ADR-017 D4 at a held chunk's end: the reconnecting run has `inspect`
+/// (the board inspector's grant mirror). P0.14's GPIO events are stamped
+/// at a whole millisecond, a K = 100 chunk's end, by an action that runs
+/// after the hold there, so they reach the client between the chunk's last
+/// hold answer and its `RUN_FOR`'s answer (`finish_chunk`), in the next
+/// advance, after the mirror's reset; where a reconnect follows at that
+/// chunk start, the new client gets them back without a second push. The
+/// run gives the reference's event stream, and after every advance the
+/// mirror covers that grant and its pending edges are the transitions the
+/// engine then reports: every P0.14 and P0.16 edge, P0.14's at their
+/// grant's start. (The `RUN_FOR` drive's mirror, and the one-cell chunk of
+/// K = 1, are `held_inputs_equal_run_for`'s.)
 #[test]
 fn held_nrf_ppi_equals_run_for() {
     let pins = vec![
@@ -667,33 +694,76 @@ fn held_nrf_ppi_equals_run_for() {
         return;
     };
     let t_end = Time::from_ms(20);
-    let mut reconnecting = held(&cfg, t_end, 100);
+    let k_reconnecting = 100;
+    let mut reconnecting = held(&cfg, t_end, k_reconnecting);
     reconnecting.ec_messages_per_connection = 500;
-    let cases = [cfg.clone(), held(&cfg, t_end, 1000), reconnecting];
+    reconnecting.inspect = true;
+    let cases = [
+        ("nrf-ppi run-for", cfg.clone(), 0),
+        ("nrf-ppi K=1000", held(&cfg, t_end, 1000), 1000),
+        (
+            "nrf-ppi K=100 reconnecting inspect",
+            reconnecting,
+            k_reconnecting,
+        ),
+    ];
     let runs: Vec<Run> = std::thread::scope(|s| {
         let h: Vec<_> = cases
             .iter()
-            .map(|c| s.spawn(move || run(c, t_end, None)))
+            .map(|(_, c, _)| s.spawn(move || run(c, t_end, None)))
             .collect();
         h.into_iter().map(|h| h.join().unwrap()).collect()
     });
-    let ppi = runs[0].edges().iter().filter(|e| e.0 == "P0.14").count();
+    let edges = runs[0].edges();
+    let ppi = edges.iter().filter(|e| e.0 == "P0.14").count();
+    let cpu = edges.iter().filter(|e| e.0 == "P0.16").count();
+    // The edges stamped at a point of the lattice `every`, so reported
+    // 1 fs after it (lattice rule 1).
+    let stamped_on = |pin: &str, every: Time| {
+        edges
+            .iter()
+            .filter(|e| e.0 == pin && e.1 % every.as_fs() == 1)
+            .count()
+    };
+    let chunk = Time::from_fs(k_reconnecting * L.as_fs());
+    let (ppi_on_lattice, cpu_on_lattice) = (stamped_on("P0.14", L), stamped_on("P0.16", L));
     eprintln!(
-        "nrf-ppi: {} edges ({ppi} by PPI); held {:?}, {:?}",
-        runs[0].edges().len(),
-        runs[1].held,
-        runs[2].held
+        "nrf-ppi: {} edges ({ppi} by PPI, {ppi_on_lattice} of them 1 fs after a lattice \
+         point, {} after a K = {k_reconnecting} chunk's end; {cpu} by the CPU, \
+         {cpu_on_lattice})",
+        edges.len(),
+        stamped_on("P0.14", chunk)
     );
     assert!(ppi >= 19, "PPI edges: {ppi}");
-    for (r, (name, k)) in runs[1..].iter().zip([
-        ("nrf-ppi K=1000", 1000),
-        ("nrf-ppi K=100 reconnecting", 100),
-    ]) {
+    assert_eq!(
+        stamped_on("P0.14", chunk),
+        ppi,
+        "every PPI edge stamped at a K = {k_reconnecting} chunk's end"
+    );
+    for ((name, c, k), r) in cases[1..].iter().zip(&runs[1..]) {
+        eprintln!("{name}: held {:?}, mirror {:?}", r.held, r.mirror);
         assert!(
             r.events == runs[0].events,
             "{name}: the event stream differs"
         );
-        check_held(name, r, t_end, k);
+        if c.drive == Drive::Held {
+            check_held(name, r, t_end, *k);
+        }
+        assert_eq!(r.mirror.is_some(), c.inspect, "{name}");
+        if let Some(m) = &r.mirror {
+            assert_eq!(m.mismatch, None, "{name}: the grant mirror");
+            assert_eq!(m.grants, t_end.as_fs() / L.as_fs(), "{name}: every grant");
+            assert_eq!(
+                m.edges,
+                (ppi + cpu) as u64,
+                "{name}: P0.14's and P0.16's edges, each pending once"
+            );
+            assert_eq!(
+                m.at_start,
+                (ppi_on_lattice + cpu_on_lattice) as u64,
+                "{name}: P0.14's edges pending at their grant's start"
+            );
+        }
     }
     assert!(runs[2].held.unwrap().reconnects >= 2, "{:?}", runs[2].held);
 }
