@@ -2,6 +2,8 @@
 
 This is experiment 5 of [the research report](unified-engine.md), run on 2026-12-17. The prototype is on the local branch `p2/o0b` (commits abc0978 and 0a7a735 on top of cde1bb7). It is a spike: nothing in it is merged, and the branch is not pushed. The report measures the drive and states what an adoption would still need. It makes no decision.
 
+**Status (2026-12-18).** The approver adopted O0b and kept the byte-gated one-cell references as the definition of a correct result (ADR-003, decisions 11-13). The design is ADR-003 Amendment 13; later ADR-003 amendments record its steps as implemented.
+
 ## 1. Summary
 
 The held drive replaces one-cell `RUN_FOR` stepping with long `RUN_FOR` chunks that Renode itself pauses at every lattice point, through External Control's time-elapsed callback (command 7). On every board it ran on, it gives outputs byte-identical to the `RUN_FOR` drive or to the `RUN_FOR`-made golden, the whole `events.jsonl` included (W2 is refused). It takes 0.33-0.67 ms of wall time off each lattice cell.

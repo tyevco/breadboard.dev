@@ -755,6 +755,8 @@ Every timing experiment runs under the measurement lock with the ADR-003 protoco
 
 Keep Renode, the lattice semantics and byte-gated one-cell references, or accept a one-time re-baseline of all 206 hash lines? If they are kept: O0, O0b, and O1a/O1b only if experiments 6 and 7 pass and Phase A showed a payoff.
 
+**Decided (2026-12-18).** Kept; O0b adopted (ADR-003 decisions 11 and 12, Amendment 13).
+
 **Phase C: only if A and B point to it (2-4 weeks)**
 
 10. **A (b) prototype behind a flag** on adc, nrf-idd at fast, and nrf-feedback. Gates: byte equality with the one-cell references at several `W` and at analog-first order, and the seeded forced-rollback control. Stop if it gains under about 1.5x.
