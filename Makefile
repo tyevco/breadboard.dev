@@ -369,11 +369,14 @@ measured-lookahead-perf: firmware bb
 # `make lookahead-perf`). Wall-clock: run it on an otherwise idle host.
 # ADR-004: the table is measured twice, every Renode fresh ($(COST_OUT)/fresh)
 # and on a 1-slot warm pool ($(COST_OUT)/pool, every run leased), for the
-# startup columns.
+# startup columns. ADR-003 Amendment 13 (HG7): then the held drive's rows,
+# make cost-table-held ($(COST_OUT)/held, fresh only: a held run never
+# leases); the measurement lock is already held, so it runs directly.
 COST_OUT ?= out/cost-table
 measured-cost-table: firmware bb
 	env -u BB_RENODE_POOL $(MAKE) --no-print-directory cost-table-runs COST_RUN_OUT=$(COST_OUT)/fresh
 	$(BB) pool run --slots 1 -- $(MAKE) --no-print-directory cost-table-runs COST_RUN_OUT=$(COST_OUT)/pool
+	$(MAKE) --no-print-directory cost-table-held
 cost-table-runs:
 	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/spike $(PERF_N) "--max-quantum 10us" "" - - - -- $(SPIKE_ARGS)
 	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/feedback $(PERF_N) "--lookahead off" "" - - - -- $(FEEDBACK_ARGS)
@@ -692,6 +695,75 @@ ec-exposure: firmware
 	BB_REQUIRE_RENODE=1 $(CARGO) test -p bb-cpu-renode --test ec_exposure -- --nocapture 2>&1 \
 	    | tee out/ec-exposure.log | grep -E '^ec-exposure|^test result'; \
 	    test $${PIPESTATUS[0]} -eq 0
+
+# --- ADR-003 Amendment 13 (O0b, held step 1): the held Renode drive ---------
+# bb run --renode-drive auto|held|run-for (run-for is the default): a run whose every grant is one
+# lattice cell may drive Renode held, one RUN_FOR per chunk of K cells with Renode held at every
+# lattice point by External Control's time-elapsed callback and the exchange done while it is held.
+# A held run never leases from a pool (decision 13). Its engine and protocol tests (HG1) are in
+# cargo-test (engines/cpu-renode/tests/held.rs, held_drop.rs); rule 0's source scan is in
+# plugin-scope.
+#
+# make held-equiv (HG4; the nightly tier: NIGHTLY_STEPS and nightly.yml; at most 10 min on the
+# baseline host): every committed one-cell reference that may run held (one cell, no --gdb, no #bor,
+# no fault) with --renode-drive held, against every line of its run-for-made golden (the whole
+# events.jsonl where the golden has it) or, where the golden has no events.jsonl line or there is
+# none (the spike, feedback-open, the bench legs, nrf-pwm, device-smoke, multi-producer), against a
+# run-for run of the same arguments, whole files; every held run's summary (holds = t_end / L,
+# chunks = ceil(holds / K), registrations = reconnects + 1, one t = 0 hold, no reset) and, on a
+# project run (a board file writes none), run.json options.renode_drive "held"; each held renode.log
+# copy (BB_RENODE_LOG_COPY) without an External Control warning or error and, on the spike,
+# feedback, adc, nrf-feedback, E1 ok-cold and E3 step, with the run-for log's warning and error
+# lines (Renode's wake diagnostic allowed), with the log check's negative controls (each wrong hold
+# answer's line, which HG1 checks against the real Fault::BadHoldAck runs, a held-only warning, a
+# missing log) and a held run without the log knob leaving no copy; each E2 and E3 case with a UART
+# log record (the UARTE's PPI path ran); --verify every on adc; 10-run determinism of feedback, E1
+# ok-cold and E3 step (DET_RUNS, DET_JOBS); K = 1 and 10 000 (BB_RENODE_HELD_CHUNK) on the spike and
+# feedback; E3 step at K = 100 with BB_RENODE_EC_MESSAGES=2000; E3 typ held (make dms-home's typ
+# reference stays run-for); the brown-out boards (#bor among the Renode pins, as for every nRF52840
+# at pi fidelity: W1, W2, E1 on the system, pi-glue's and pi-idd's references) run-for under auto
+# with its reason and equal to their goldens, and refused held before any output (no --out
+# directory). First the CLI's end-to-end drive tests that start Renode (cli/tests/renode_drive.rs,
+# its ignored tests: the spike's drives, a project's run.json, bb test's renode_drive; ADR-003
+# Amendment 14 moved them here from cargo-test, whose share of HG1's budget they exceeded on the
+# 4-CPU VM). scripts/held_equiv.sh (the cases; HELD_EQUIV_JOBS, HELD_EQUIV_ONLY) and
+# scripts/check_held_equiv.py (the checks); project copies in $(HELD_EQUIV_WORK). Held step 1
+# measured 6 min 7 s on a 4-CPU VM at the default HELD_EQUIV_JOBS=5 and 6 min 48 s at 4 (121 runs,
+# 76 of them held), not on the baseline host.
+HELD_EQUIV_OUT  ?= out/held-equiv
+HELD_EQUIV_WORK ?= $(BB_SCRATCH)/bb-held-equiv
+.PHONY: held-equiv
+held-equiv: firmware bb
+	BB_REQUIRE_RENODE=1 $(CARGO) test -p bb-cli --test renode_drive -- --ignored
+	HELD_EQUIV_WORK=$(HELD_EQUIV_WORK) bash scripts/held_equiv.sh $(BB) $(HELD_EQUIV_OUT)
+
+# make cost-table-held (HG7; in MEASURE_TARGETS, and make cost-table runs it): the one-cell
+# references of the spike, feedback, adc, nrf-feedback, E1 ok-cold, E3 step and the polling
+# firmware, --renode-drive run-for (A) against held (B), with the protocol (scripts/perf_ab.sh,
+# PERF_N interleaved, medians) and its opt-in uncounted warm-up and alternating order
+# (PERF_AB_WARMUP=1, PERF_AB_ORDER=alternate), every Renode fresh; every B equal to A in nets.csv,
+# nets.vcd and the whole events.jsonl; reported beside them, feedback and the polling firmware at
+# bb's defaults against their held one-cell runs (the inversion a busy firmware shows). Report
+# only; the rows are the README cost table's held rows. make held-perf is its gate form: B at least
+# 2.0x less simulation time than A on the spike and 1.5x on E1 ok-cold, medians (the O0b spike
+# measured 3.55-4.17x and 1.55-1.87x; held step 1 2.51x and 2.20x on a 4-CPU VM, N = 5; there
+# make held-perf took 3 min 55 s and make cost-table-held 27 min 50 s). scripts/held_perf.sh. Run
+# both on an otherwise idle host.
+HELD_PERF_OUT ?= out/held-perf
+HELD_ROW_SPIKE    = spike;$(SPIKE_ARGS);--max-quantum 10us
+HELD_ROW_FEEDBACK = feedback;$(FEEDBACK_ARGS);--lookahead off
+HELD_ROW_ADC      = adc;$(ADC_ARGS);--lookahead off --adc-push every
+HELD_ROW_NRF      = nrf-feedback;$(NRF_FEEDBACK_ARGS);--lookahead off
+HELD_ROW_E1       = e1-ok-cold;$(DMS_RAIL_ARGS);--max-quantum 10us
+HELD_ROW_E3_STEP  = e3-step;$(DMS_HOME_STEP_ARGS);--lookahead off
+HELD_ROW_POLL     = feedback-poll;$(FEEDBACK_POLL_ARGS);--lookahead off
+measured-cost-table-held: firmware bb dms-rail-prepare
+	env -u BB_RENODE_POOL bash scripts/held_perf.sh $(BB) $(COST_OUT)/held $(PERF_N) - feedback,feedback-poll -- \
+	    "$(HELD_ROW_SPIKE)" "$(HELD_ROW_FEEDBACK)" "$(HELD_ROW_ADC)" "$(HELD_ROW_NRF)" "$(HELD_ROW_E1)" \
+	    "$(HELD_ROW_E3_STEP)" "$(HELD_ROW_POLL)"
+measured-held-perf: firmware bb dms-rail-prepare
+	env -u BB_RENODE_POOL bash scripts/held_perf.sh $(BB) $(HELD_PERF_OUT) $(PERF_N) "spike=2.0 e1-ok-cold=1.5" - -- \
+	    "$(HELD_ROW_SPIKE)" "$(HELD_ROW_E1)"
 
 # --- Phase 1 M8 (first half): Breadboard's nRF52840 SAADC (ADR-008 D7/D8) --
 # nrf52840-bb@2: BbNrf52Saadc (BURST/oversampling, TACQ, EasyDMA, the TACQ
@@ -1734,7 +1806,7 @@ MEASURE_TARGETS := perf lookahead-perf cost-table cost-table-nrf-saadc cost-tabl
                    lookahead-startup startup-perf jit-profile-stress pool-perf nrf-costs dms-s1-cost \
                    setup-container stranger-test-container stranger-test-wsl baseline measure-lock-probe \
                    ngspice-stall bench-perf bb-test-cost pi-oe-cost dms-home-g0 pi-idd-cost \
-                   setup-cache-cost ci-jobs-local
+                   setup-cache-cost ci-jobs-local cost-table-held held-perf
 .PHONY: $(MEASURE_TARGETS) $(addprefix measured-,$(MEASURE_TARGETS))
 $(MEASURE_TARGETS):
 	@bash scripts/measure_lock.sh $@ $(MAKE) --no-print-directory measured-$@
@@ -1778,14 +1850,14 @@ workflows-check:
 
 # Phase 2 H6 (ADR-015 D11, Amendment 5): the nightly tier, by name. The `fresh` job (make test
 # POOL=0, the slowest CI PR job before H6), make ec-long, make ngspice-stall (H1's timing gate),
-# the full make dms-home (E3), the full make dms-vsense (E2) and make inspect-api (the board
-# inspector's G4, over its make test budget: ADR-017 approver decision 3);
-# .github/workflows/nightly.yml runs the same targets, one job each. Every step runs even when an
-# earlier one failed; their wall times go to $(NIGHTLY_TIMING) and make nightly fails if any step
-# did. A nightly failure blocks the next milestone merge (D11). make test's dms-*-test targets stay
-# in the PR tier.
+# the full make dms-home (E3), the full make dms-vsense (E2), since O0b held step 1 make held-equiv
+# (ADR-003 Amendment 13, HG4), and make inspect-api (the board inspector's G4, over its make test
+# budget: ADR-017 approver decision 3); .github/workflows/nightly.yml runs the same targets, one
+# job each. Every step runs even when an earlier one failed; their wall times go to
+# $(NIGHTLY_TIMING) and make nightly fails if any step did. A nightly failure blocks the next
+# milestone merge (D11). make test's dms-*-test targets stay in the PR tier.
 NIGHTLY_TIMING ?= out/nightly-timing.tsv
-NIGHTLY_STEPS  ?= nightly-fresh ec-long ngspice-stall dms-home dms-vsense inspect-api
+NIGHTLY_STEPS  ?= nightly-fresh ec-long ngspice-stall dms-home dms-vsense held-equiv inspect-api
 .PHONY: nightly nightly-fresh
 nightly:
 	@mkdir -p $(dir $(NIGHTLY_TIMING)) && : > $(NIGHTLY_TIMING)

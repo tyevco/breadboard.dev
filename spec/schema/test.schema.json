@@ -60,6 +60,7 @@
         "renode_quantum": { "type": "string" },
         "engine_order": { "enum": ["mcu-first", "analog-first"] },
         "lookahead": { "enum": ["on", "off"] },
+        "renode_drive": { "enum": ["auto", "held", "run-for"] },
         "adc_push": { "enum": ["change", "every"] },
         "seed": { "type": "integer" },
         "allow_unqualified": { "type": "array", "items": { "type": "string" } }

@@ -598,8 +598,9 @@ gate of the open-loop variant), `make lookahead-inert` and
 job, and `make adc-equiv` (the ADC gates) and `make plugin-scope` in
 another. The nightly tier (Phase 2 H6, ADR-015 D11: `make nightly`, the
 `nightly` workflow) runs `make test POOL=0`, `make ec-long`,
-`make ngspice-stall`, `make dms-home`, `make dms-vsense` and
-`make inspect-api`.
+`make ngspice-stall`, `make dms-home`, `make dms-vsense`,
+`make held-equiv` (the held Renode drive against every eligible one-cell
+reference, ADR-003 Amendment 13) and `make inspect-api`.
 
 `make inspect-api` (ADR-017, the board inspector) runs `bb run --gdb
 --inspect` on E1. Without a debugger stop every output file equals the

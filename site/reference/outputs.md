@@ -81,7 +81,10 @@ Canonical JSON, with no absolute paths and no wall-clock times. It records:
   `confidence`, its qualifications and whether one covers the run;
 - the out-of-scope and not-simulated instances, with reasons;
 - the locked package and platform hashes, the deck's sha256, every run option
-  that can change results, the probes, and the tool versions;
+  that can change results, the probes, and the tool versions; a run in
+  Renode's held drive (`bb run --renode-drive`) also records
+  `options.renode_drive`, `"held"`, though the drive changes no result
+  (ADR-003 Amendment 13);
 - `"debug": true` when a debugger was attached (`bb run --gdb`, with
   `options.gdb` and `options.gdb_wait`). The key is absent otherwise.
 

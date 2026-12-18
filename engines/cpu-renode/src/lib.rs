@@ -158,6 +158,38 @@
 //! for a key gathers it). With [`RenodeConfig::pool`] the
 //! engine first asks a warm Renode pool for a process ([`pool`], Part B);
 //! the rest of the engine does not depend on where its Renode came from.
+//!
+//! # The held drive (ADR-003 Amendment 13)
+//!
+//! [`Drive::Held`] is a second way to advance Renode, for runs whose every
+//! grant is one lattice cell (the one-cell references; [`held_eligible`]
+//! decides which runs may use it). Instead of one blocking `RUN_FOR` per
+//! advance, the engine registers External Control's time-elapsed callback
+//! (command 7) once per connection, sends one `RUN_FOR` per chunk of
+//! [`RenodeConfig::held_chunk_cells`] cells without waiting for its answer,
+//! and lets Renode hold itself at every lattice point inside it: the
+//! callback's event blocks Renode's sync phase until the engine answers it.
+//! `advance_to(g)` answers the hold at `now`, if one is open, and returns
+//! once Renode is held at exactly `g`, every GPIO event of the cell
+//! received. The exchange at `g` (input `SET_STATE`s, host-port reads and
+//! writes, the cross-checks) runs as nested requests while Renode is held,
+//! so no call site of the `RUN_FOR` drive changes. The sync points, the
+//! instruction budget, the input instants and the stamps are those of the
+//! `RUN_FOR` drive; the one difference is the order of bb's boundary work
+//! against Renode's own synced-state actions due at `g` ("The order at a
+//! boundary"), which the committed boards do not see and which the reset
+//! fence guards for firmware resets.
+//!
+//! The rules the drive keeps: a held run never leases from a pool; it
+//! gives no lookahead promise; it reconnects only at chunk starts, while
+//! Renode is paused, and registers the callback again on the new
+//! connection; [`bbcore::Engine::end_of_run`] first checks that the run
+//! ended at the [`RenodeConfig::run_end`] it was started with, then
+//! answers the last hold and waits for the last chunk's `RUN_FOR`, so
+//! Renode is paused at the end as after the `RUN_FOR` drive; and with a
+//! chunk in flight the engine never closes or replaces its connection
+//! (Renode would first run on past the grant and then deadlock): `Drop`
+//! kills Renode and keeps its work directory.
 
 pub mod console;
 pub mod ec;
@@ -178,6 +210,7 @@ use std::time::{Duration, Instant};
 use bbcore::time::FS_PER_NS;
 use bbcore::{Engine, EngineError, Level, PinSignal, PinSignals, Time, Transition};
 
+pub use protocol::BadAck;
 use protocol::{Client, ProtocolError};
 
 /// Name this engine reports through [`bbcore::Engine::name`] by default.
@@ -987,6 +1020,14 @@ pub enum Fault {
     /// failed, ADR-009 D7): the engine fails, and a pool must not reuse the
     /// process (ADR-009 Amendment 12, decision D-close 7).
     BorReadback,
+    /// The held drive's own negative control (ADR-003 Amendment 13,
+    /// "Fences and rules"): the `nth` hold answer of the run (1-based,
+    /// counting the t = 0 hold) is sent wrongly, as `kind` says. Renode
+    /// releases the hold all the same and logs the answer, so the
+    /// `renode.log` check must flag the run. The only fault the held drive
+    /// accepts ([`held_eligible`], clause 4); the `RUN_FOR` drive never
+    /// sends a hold answer, so it ignores it.
+    BadHoldAck { nth: u64, kind: protocol::BadAck },
 }
 
 /// Configuration of a [`RenodeEngine`].
@@ -1081,6 +1122,28 @@ pub struct RenodeConfig {
     /// Never set by `bb`; never changes results.
     #[doc(hidden)]
     pub ec_hook: Option<EcHook>,
+    /// How Renode is advanced (ADR-003 Amendment 13): [`Drive::RunFor`],
+    /// the default, or [`Drive::Held`] for a run whose every grant is one
+    /// lattice cell ([`held_eligible`]). Never changes results.
+    pub drive: Drive,
+    /// The run's end, which [`Drive::Held`] needs (its last chunk ends
+    /// there; a positive lattice point). The `RUN_FOR` drive ignores it.
+    pub run_end: Option<Time>,
+    /// Cells per held chunk, K (ADR-003 Amendment 13, "The chunk size K"):
+    /// 1 to [`HELD_CHUNK_MAX`]. Default: [`HELD_CHUNK_ENV`], else
+    /// [`HELD_CHUNK_DEFAULT`]. Never changes results on a board that meets
+    /// the amendment's rule 2, so `run.json` does not record it.
+    #[doc(hidden)]
+    pub held_chunk_cells: u64,
+    /// Engine-test configurations of the held drive, never set by `bb`.
+    #[doc(hidden)]
+    pub held_test: HeldTest,
+    /// Copy `renode.log` into this directory, as `<name>.renode.log`, when
+    /// the engine is dropped (the held drive's `renode.log` check, ADR-003
+    /// Amendment 13; it replaces the spike's `BB_O0B_KEEP_LOG`). A test
+    /// knob: never changes results. Default: [`LOG_COPY_ENV`].
+    #[doc(hidden)]
+    pub log_copy: Option<PathBuf>,
 }
 
 /// When [`RenodeConfig::ec_hook`] is called.
@@ -1132,6 +1195,249 @@ fn ec_messages_from_env() -> u64 {
         .unwrap_or(EC_MESSAGES_DEFAULT)
 }
 
+/// How a [`RenodeEngine`] advances Renode (ADR-003 Amendment 13).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum Drive {
+    /// One blocking `RUN_FOR` per advance (and per input lattice point
+    /// inside it): the drive every golden was made with, and the only one
+    /// for `--gdb`, brown-out boards, a resumed run and long grants.
+    #[default]
+    RunFor,
+    /// For runs whose every grant is one lattice cell ([`held_eligible`]):
+    /// one `RUN_FOR` per chunk of [`RenodeConfig::held_chunk_cells`] cells,
+    /// Renode held at every lattice point by External Control's
+    /// time-elapsed callback, the exchange done while it is held.
+    Held,
+}
+
+impl Drive {
+    /// The drive's name in `bb run --renode-drive` and `run.json`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Drive::RunFor => "run-for",
+            Drive::Held => "held",
+        }
+    }
+}
+
+impl std::fmt::Display for Drive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The default of [`RenodeConfig::held_chunk_cells`]: 1000 cells per held
+/// `RUN_FOR` (ADR-003 Amendment 13, "The chunk size K").
+pub const HELD_CHUNK_DEFAULT: u64 = 1000;
+
+/// The largest K: with at most 30 messages per cell a chunk stays below
+/// [`protocol::EC_MESSAGE_LIMIT`] past the reconnect threshold. A chunk of
+/// the whole run is not offered: reconnects happen only at chunk starts.
+pub const HELD_CHUNK_MAX: u64 = 10_000;
+
+/// Environment override of [`RenodeConfig::held_chunk_cells`] (a test
+/// knob in the pattern of [`EC_MESSAGES_ENV`]; a value that is not a whole
+/// number reads as 0, which the engine refuses).
+#[doc(hidden)]
+pub const HELD_CHUNK_ENV: &str = "BB_RENODE_HELD_CHUNK";
+
+fn held_chunk_from_env() -> u64 {
+    match std::env::var(HELD_CHUNK_ENV) {
+        Ok(v) => v.trim().parse().unwrap_or(0),
+        Err(_) => HELD_CHUNK_DEFAULT,
+    }
+}
+
+/// Environment default of [`RenodeConfig::log_copy`]: a directory that
+/// receives a copy of each engine's `renode.log` (a test knob of the held
+/// drive's `renode.log` check, ADR-003 Amendment 13).
+#[doc(hidden)]
+pub const LOG_COPY_ENV: &str = "BB_RENODE_LOG_COPY";
+
+fn log_copy_from_env() -> Option<PathBuf> {
+    std::env::var_os(LOG_COPY_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Engine-test configurations of the held drive (ADR-003 Amendment 13);
+/// `bb run` cannot reach them.
+#[doc(hidden)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeldTest {
+    /// The spike's bisect rung "noop": every hold answered at once and one
+    /// cell per `RUN_FOR`, which each advance waits for (the callback
+    /// registered, nothing done inside it). For diagnosis.
+    pub noop: bool,
+    /// The reset fence off (rule 3's negative control): a machine reset bb
+    /// did not make is counted but does not fail the run.
+    pub no_reset_fence: bool,
+}
+
+/// The held drive's counters ([`RenodeEngine::held_stats`]; the same
+/// figures as its stderr summary line).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct HeldStats {
+    /// K, cells per chunk.
+    pub chunk_cells: u64,
+    /// Holds at a granted lattice point (one per advance).
+    pub holds: u64,
+    /// `RUN_FOR`s sent (chunks).
+    pub chunks: u64,
+    /// Time-elapsed callback registrations (one per connection).
+    pub registrations: u64,
+    /// The zero-length sync phase's hold at t = 0 (exactly one per run on
+    /// a fresh time source).
+    pub stray: u64,
+    /// External Control connections replaced.
+    pub reconnects: u64,
+    /// Machine resets that bb did not make, seen by the reset fence's hook.
+    pub resets: u64,
+}
+
+/// What decides whether every grant of a run is one lattice cell: the
+/// kernel's configuration (`bbcore::SchedulerConfig`) and its plan
+/// (ADR-003 Amendment 13, "Selection", clause 1).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct GrantFacts {
+    /// The grant lattice `L` (`--renode-quantum`).
+    pub lattice: Time,
+    /// The kernel's grant cap (`SchedulerConfig::max_quantum`).
+    pub max_quantum: Time,
+    /// The plan is cyclic (a feedback loop): the kernel then caps every
+    /// grant at its loop quantum unless a quiet promise lifts the cap.
+    pub cyclic: bool,
+    /// The kernel's own lookahead flag (`SchedulerConfig::lookahead`), not
+    /// the plugin's: with it on, a cyclic plan may take long grants from
+    /// any engine's promise, a device's among them (ADR-014).
+    pub lookahead: bool,
+    /// The kernel's loop cap (`SchedulerConfig::loop_quantum`; `None` is
+    /// one lattice cell).
+    pub loop_quantum: Option<Time>,
+}
+
+impl GrantFacts {
+    /// Every grant is capped at one lattice cell by the kernel's own
+    /// configuration: `max_quantum == L`, or a cyclic plan with the
+    /// kernel's lookahead off and a loop quantum of one cell.
+    pub fn one_cell(&self) -> bool {
+        self.max_quantum == self.lattice
+            || (self.cyclic
+                && !self.lookahead
+                && self.loop_quantum.unwrap_or(self.lattice) == self.lattice)
+    }
+}
+
+/// The facts of a run that decide whether it may run in [`Drive::Held`]
+/// ([`held_eligible`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct HeldFacts {
+    /// Clause 1. `None` where the kernel's configuration is unknown (the
+    /// engine at its start, [`RenodeConfig::held_facts`]); the engine then
+    /// checks every advance instead (one cell, else a protocol error).
+    pub grants: Option<GrantFacts>,
+    /// Clause 2: `--gdb` (ADR-008 D10).
+    pub gdb: bool,
+    /// Clause 3: a brown-out input ([`NRF_BOR`]) among the Renode pins.
+    pub brown_out: bool,
+    /// Clause 4: an injected [`Fault`] other than [`Fault::BadHoldAck`].
+    pub fault: bool,
+}
+
+/// Why a run may not use [`Drive::Held`] ([`held_eligible`]).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum HeldRefusal {
+    /// A grant may be longer than one lattice cell.
+    NotOneCell,
+    /// `--gdb`: the GDB proxy forwards a resume only inside a running
+    /// `RUN_FOR` and switches the step mode between two of them, which a
+    /// held chunk does not have (ADR-008 D10, Amendments 7 and 8).
+    Gdb,
+    /// A brown-out input (`#bor`): its reset must run at the lattice point
+    /// after every action due there, with the machine paused, which a hold
+    /// cannot give (ADR-009 D7).
+    BrownOut,
+    /// An injected engine fault: a test device of the `RUN_FOR` drive.
+    Fault,
+}
+
+impl HeldRefusal {
+    /// What to do instead.
+    pub fn remedy(self) -> &'static str {
+        match self {
+            HeldRefusal::NotOneCell => {
+                "run the one-cell reference (--max-quantum equal to --renode-quantum, or a \
+                 feedback board with --lookahead off), or use --renode-drive run-for"
+            }
+            HeldRefusal::Gdb | HeldRefusal::BrownOut | HeldRefusal::Fault => {
+                "use --renode-drive run-for (or auto, which picks it)"
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for HeldRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            HeldRefusal::NotOneCell => "a grant may be longer than one lattice cell",
+            HeldRefusal::Gdb => "--gdb keeps the run-for drive (ADR-008 D10)",
+            HeldRefusal::BrownOut => {
+                "a brown-out input (#bor) is bound, and a brown-out keeps the run-for drive"
+            }
+            HeldRefusal::Fault => "an injected engine fault is armed",
+        })
+    }
+}
+
+/// The held drive's eligibility predicate (ADR-003 Amendment 13,
+/// "Selection"): `Ok` when a run with these facts may run in
+/// [`Drive::Held`], else the first reason it may not, in clause order (one
+/// cell, `--gdb`, a brown-out input, a fault). Pure: the CLI uses it to
+/// choose a drive (and to refuse `--renode-drive held`) before any engine
+/// starts, and [`RenodeEngine::start`] to refuse a configuration.
+pub fn held_eligible(facts: &HeldFacts) -> Result<(), HeldRefusal> {
+    if facts.grants.is_some_and(|g| !g.one_cell()) {
+        return Err(HeldRefusal::NotOneCell);
+    }
+    if facts.gdb {
+        return Err(HeldRefusal::Gdb);
+    }
+    if facts.brown_out {
+        return Err(HeldRefusal::BrownOut);
+    }
+    if facts.fault {
+        return Err(HeldRefusal::Fault);
+    }
+    Ok(())
+}
+
+/// The callback id the held drive registers (any 4-byte value; Renode
+/// echoes it in every hold).
+const HOLD_ID: i32 = 0x0B0B;
+
+/// The reset fence's record in the workdir: `armed`, then one line per
+/// machine reset with its virtual time in ns (ADR-003 Amendment 13, rule 3).
+const RESET_LOG: &str = "machine_resets.log";
+
+/// The reset fence's hook (ADR-003 Amendment 13, rule 3), run from the
+/// held drive's session script only. Every machine reset raises
+/// `Machine.MachineReset` (Renode 1.17.0 `Machine.cs`, `Reset`); the hook
+/// appends its virtual time to a file in the workdir, which the engine
+/// reads at every chunk start and at the run's end. It reads the time
+/// source and writes a file: no emulation state, no platform `.repl` and
+/// no plugin source.
+const RESET_HOOK_PY: &str = "\
+def bb_reset_hook(machine, path):
+    f = open(path, 'w')
+    f.write('armed\\n')
+    f.close()
+    def on_reset(m):
+        f = open(path, 'a')
+        f.write('%d\\n' % m.LocalTimeSource.ElapsedVirtualTime.TotalNanoseconds)
+        f.close()
+    machine.MachineReset += on_reset
+";
+
 impl RenodeConfig {
     /// STM32F103 with PA5 as an output and a 10 us quantum (lattice): the
     /// Phase 0 spike setup.
@@ -1160,6 +1466,11 @@ impl RenodeConfig {
             gdb: None,
             inspect: false,
             ec_hook: None,
+            drive: Drive::RunFor,
+            run_end: None,
+            held_chunk_cells: held_chunk_from_env(),
+            held_test: HeldTest::default(),
+            log_copy: log_copy_from_env(),
         }
     }
 
@@ -1170,6 +1481,47 @@ impl RenodeConfig {
             platform: Platform::Nrf52840Bb,
             pins: vec![PinSpec::nrf("P0.13", PinDirection::Output).expect("valid pin")],
             ..RenodeConfig::stm32f103(renode, firmware)
+        }
+    }
+
+    /// The held drive's checks of its own configuration, which need no
+    /// engine (ADR-003 Amendment 13): the run's end a positive lattice
+    /// point, and K ([`RenodeConfig::held_chunk_cells`]) 1 to
+    /// [`HELD_CHUNK_MAX`]. The CLI runs them before any output is written,
+    /// for a run it drives held (an invalid test knob is then refused, also
+    /// under `auto`, instead of failing at the engine's start after the
+    /// output directory exists); [`RenodeEngine::start`] runs them again.
+    /// Returns the run's end.
+    pub fn held_run_check(&self) -> Result<Time, String> {
+        let end = self
+            .run_end
+            .ok_or_else(|| "it needs the run's end (RenodeConfig::run_end)".to_string())?;
+        if end.is_zero() || !end.as_fs().is_multiple_of(self.quantum.as_fs()) {
+            return Err(format!(
+                "the run's end {end} is not a positive multiple of the lattice {}",
+                self.quantum
+            ));
+        }
+        if !(1..=HELD_CHUNK_MAX).contains(&self.held_chunk_cells) {
+            return Err(format!(
+                "K = {} cells per chunk, expected 1 to {HELD_CHUNK_MAX} ({HELD_CHUNK_ENV}, a test \
+                 knob, sets it; a value that is not a whole number reads as 0)",
+                self.held_chunk_cells
+            ));
+        }
+        Ok(end)
+    }
+
+    /// The facts of [`held_eligible`] this configuration knows: `--gdb` and
+    /// a brown-out input; no fault is armed before the engine starts.
+    /// `grants` is the kernel's side (clause 1), `None` where it is
+    /// unknown.
+    pub fn held_facts(&self, grants: Option<GrantFacts>) -> HeldFacts {
+        HeldFacts {
+            grants,
+            gdb: self.gdb.is_some(),
+            brown_out: self.pins.iter().any(|p| p.name == NRF_BOR),
+            fault: false,
         }
     }
 }
@@ -1996,6 +2348,35 @@ pub struct RenodeEngine {
     /// The lattice point (ns) of a brown-out hold or release in the current
     /// advance, for the lookahead audit.
     bor_at: Option<u64>,
+    /// [`Drive::Held`]'s state (ADR-003 Amendment 13); `None` in the
+    /// `RUN_FOR` drive.
+    held: Option<HeldState>,
+    /// [`RenodeConfig::log_copy`].
+    log_copy: Option<PathBuf>,
+}
+
+/// The state of [`Drive::Held`] (ADR-003 Amendment 13).
+#[derive(Debug)]
+struct HeldState {
+    test: HeldTest,
+    /// The run's end (ns): the last chunk ends there.
+    run_end_ns: u64,
+    /// The reset fence's record ([`RESET_LOG`]).
+    reset_log: PathBuf,
+    /// The callback is registered on the current connection.
+    registered: bool,
+    /// A chunk's `RUN_FOR` is in flight and ends here (ns).
+    in_flight_end: Option<u64>,
+    /// That `RUN_FOR`'s request id.
+    run_for_id: u16,
+    /// An unanswered hold at `renode_ns`: its message id.
+    hold: Option<u16>,
+    /// A hold at a granted lattice point has been seen (the t = 0 hold
+    /// comes before any).
+    seen: bool,
+    /// Hold answers sent, the t = 0 hold's included ([`Fault::BadHoldAck`]).
+    acks: u64,
+    stats: HeldStats,
 }
 
 /// The External Control connection's parameters, for reconnecting.
@@ -2092,6 +2473,31 @@ fn log_tail(path: &Path) -> String {
     lines[lines.len().saturating_sub(30)..].join("\n")
 }
 
+/// [`Drive::Held`]'s refusals at the engine's start (ADR-003 Amendment
+/// 13): the clauses of [`held_eligible`] the configuration knows (`--gdb`, a
+/// brown-out input), no pool (a held run never leases), a positive run's
+/// end on the lattice, and K in range. Returns the run's end in ns.
+fn held_preconditions(cfg: &RenodeConfig) -> Result<u64, EngineError> {
+    let refuse = |why: String| {
+        EngineError::Other(format!(
+            "{}: the held Renode drive: {why} (ADR-003 Amendment 13)",
+            cfg.name
+        ))
+    };
+    if let Err(r) = held_eligible(&cfg.held_facts(None)) {
+        return Err(refuse(format!("{r}; {}", r.remedy())));
+    }
+    if cfg.pool.is_some() {
+        return Err(refuse(
+            "a held run never leases from a Renode pool; it starts Renode fresh \
+             (RenodeConfig::pool must be None)"
+                .into(),
+        ));
+    }
+    let end = cfg.held_run_check().map_err(refuse)?;
+    Ok(end.as_fs() / FS_PER_NS)
+}
+
 impl RenodeEngine {
     /// Start Renode, load the platform and firmware, connect, and register the
     /// pins. Renode's virtual time is 0 and it is paused when this returns.
@@ -2103,6 +2509,12 @@ impl RenodeEngine {
                 cfg.quantum
             )));
         }
+        // ADR-003 Amendment 13: the held drive's refusals, before anything
+        // is started or written.
+        let held_end_ns = match cfg.drive {
+            Drive::RunFor => None,
+            Drive::Held => Some(held_preconditions(cfg)?),
+        };
         // ADC inputs are pushed only to Breadboard's ADC models (timed inputs
         // through their host ports). Renode's stock ADC path (`SetValue` at
         // each push, `bb run --adc-model stock`) was removed in Phase 2 H6
@@ -2354,6 +2766,21 @@ impl RenodeEngine {
         } else {
             String::new()
         };
+        // ADR-003 Amendment 13, rule 3: the held drive's reset fence, a
+        // hook on the machine's reset event (the RUN_FOR drive's script is
+        // unchanged).
+        let reset_log = workdir.join(RESET_LOG);
+        let reset_hook = if held_end_ns.is_some() {
+            let py = workdir.join("reset_hook.py");
+            std::fs::write(&py, RESET_HOOK_PY)?;
+            format!(
+                "python \"exec(open('{}').read()); bb_reset_hook(monitor.Machine, '{}')\"\n",
+                python_path(&py)?,
+                python_path(&reset_log)?,
+            )
+        } else {
+            String::new()
+        };
         let script = format!(
             "{plugin_load}\
              mach create \"{machine}\"\n\
@@ -2362,6 +2789,7 @@ impl RenodeEngine {
              sysbus LoadELF @{elf}\n\
              {pin_cnf_hooks}\
              {state_map}\
+             {reset_hook}\
              emulation SetSeed {seed}\n\
              emulation SetGlobalQuantum \"{quantum}\"\n\
              emulation SetGlobalSerialExecution true\n\
@@ -2764,6 +3192,22 @@ impl RenodeEngine {
             bor_held: false,
             resets: Vec::new(),
             bor_at: None,
+            held: held_end_ns.map(|run_end_ns| HeldState {
+                test: cfg.held_test,
+                run_end_ns,
+                reset_log,
+                registered: false,
+                in_flight_end: None,
+                run_for_id: 0,
+                hold: None,
+                seen: false,
+                acks: 0,
+                stats: HeldStats {
+                    chunk_cells: cfg.held_chunk_cells,
+                    ..HeldStats::default()
+                },
+            }),
+            log_copy: cfg.log_copy.clone(),
         })
     }
 
@@ -3586,6 +4030,30 @@ impl RenodeEngine {
         self.verifications
     }
 
+    /// How this engine advances Renode (ADR-003 Amendment 13).
+    pub fn drive(&self) -> Drive {
+        if self.held.is_some() {
+            Drive::Held
+        } else {
+            Drive::RunFor
+        }
+    }
+
+    /// The held drive's counters so far (`None` in the `RUN_FOR` drive).
+    pub fn held_stats(&self) -> Option<HeldStats> {
+        self.held.as_ref().map(|h| HeldStats {
+            reconnects: self.ec.reconnects,
+            ..h.stats
+        })
+    }
+
+    /// Replace the External Control connection now (engine tests: the held
+    /// drive refuses it with a chunk in flight, ADR-003 Amendment 13).
+    #[doc(hidden)]
+    pub fn reconnect_external_control(&mut self) -> Result<(), EngineError> {
+        self.reconnect()
+    }
+
     /// Arm a test fault (see [`Fault`]). Replaces any armed fault.
     #[doc(hidden)]
     pub fn inject_fault(&mut self, fault: Fault) {
@@ -3742,6 +4210,39 @@ impl Engine for RenodeEngine {
         if let Some(e) = self.la.deferred.take() {
             return Err(self.failure(e));
         }
+        // ADR-003 Amendment 13: the held drive takes one cell per advance,
+        // within the run's end it was started with, and no fault but its
+        // own negative control (the backstop of the CLI's predicate).
+        if let Some(h) = &self.held {
+            let end = Time::from_ns(h.run_end_ns);
+            if self
+                .fault
+                .is_some_and(|f| !matches!(f, Fault::BadHoldAck { .. }))
+            {
+                return Err(EngineError::Protocol(format!(
+                    "held drive: {}; {}",
+                    HeldRefusal::Fault,
+                    HeldRefusal::Fault.remedy()
+                )));
+            }
+            if t > end {
+                return Err(EngineError::Protocol(format!(
+                    "held drive: advance_to({t}) is past the run's end {end}, which is fixed \
+                     when the engine starts; a resumed run must use the run-for drive \
+                     (ADR-003 Amendment 13)"
+                )));
+            }
+            let l = Time::from_ns(self.quantum_ns);
+            if t != self.now + l {
+                return Err(EngineError::Protocol(format!(
+                    "held drive: advance_to({t}) from {} is not one lattice cell ({l}): {}; {} \
+                     (ADR-003 Amendment 13)",
+                    self.now,
+                    HeldRefusal::NotOneCell,
+                    HeldRefusal::NotOneCell.remedy()
+                )));
+            }
+        }
         // A promise holds for the one advance that starts where it was given.
         // An advance past it means the kernel did not use it: with several
         // promises the quiet set is the one that gives the longest grant
@@ -3776,12 +4277,17 @@ impl Engine for RenodeEngine {
     /// ADR-003 D5: while the CPU sleeps in WFI with nothing pending or
     /// queued, it executes nothing (so no output changes) before the clock
     /// source's nearest limit. Returns `now` (no promise) without the
-    /// plugin, with lookahead off, after a failed self-test, when the
-    /// engine is not at `now`, or when an output change carried over from
-    /// the last grant end is due right after `now`.
+    /// plugin, with lookahead off, in the held drive, after a failed
+    /// self-test, when the engine is not at `now`, or when an output change
+    /// carried over from the last grant end is due right after `now`.
     fn quiet_until(&mut self, now: Time) -> Time {
         self.la.promise = None;
+        // ADR-003 Amendment 13, "No promise": inside a hold the sync phase
+        // has taken every due action out of the queue, so the block could
+        // miss stock actions still to run at `now`. The held drive gives
+        // none (and in its one-cell runs the kernel never asks).
         let usable = self.la.cfg.enabled
+            && self.held.is_none()
             && self.la.startup.is_some_and(|s| s.self_test_ok())
             && self.la.deferred.is_none()
             && now == self.now;
@@ -3835,6 +4341,10 @@ impl Engine for RenodeEngine {
     /// The end-of-run cross-check of [`Verify::Edges`] and [`Verify::Final`]
     /// (with [`Verify::Every`] the last advance has just been checked).
     fn end_of_run(&mut self) -> Result<(), EngineError> {
+        // ADR-003 Amendment 13: the held drive checks the run's end, then
+        // answers its last hold and waits for its last chunk, so Renode is
+        // paused at the end as in the RUN_FOR drive before the reads below.
+        self.held_finish().map_err(|e| self.failure(e))?;
         if self.ec.reconnects > 0 {
             // stderr only: never part of the outputs.
             eprintln!(
@@ -4000,6 +4510,9 @@ impl RenodeEngine {
         if to_ns <= self.renode_ns {
             return Ok(());
         }
+        if self.held.is_some() {
+            return self.run_to_held(to_ns, events);
+        }
         let mut ns = to_ns - self.renode_ns;
         if let Some(Fault::RunForExtraNs { at, ns: extra }) = self.fault {
             if Time::from_ns(to_ns) >= at {
@@ -4042,6 +4555,267 @@ impl RenodeEngine {
         Ok(())
     }
 
+    /// [`Drive::Held`]'s Renode step of an advance (ADR-003 Amendment 13,
+    /// "The drive"): answer the hold at `renode_ns` if one is open (at a
+    /// chunk's end, then wait for that chunk's `RUN_FOR`), start a chunk if
+    /// none is in flight, and return with Renode held at `to_ns`, one cell
+    /// on, every GPIO event of the cell received. The exchange at `to_ns`
+    /// then runs while Renode is held there.
+    fn run_to_held(
+        &mut self,
+        to_ns: u64,
+        events: &mut Vec<protocol::GpioEvent>,
+    ) -> Result<(), EngineError> {
+        // `advance_to` refuses anything else first; this is the backstop.
+        if to_ns != self.renode_ns + self.quantum_ns {
+            return Err(EngineError::Protocol(format!(
+                "held drive: a step from {} ns to {to_ns} ns is not one lattice cell \
+                 (ADR-003 Amendment 13)",
+                self.renode_ns
+            )));
+        }
+        let mut h = self.held.take().expect("the held drive");
+        let r = self.held_step(&mut h, to_ns);
+        self.held = Some(h);
+        r?;
+        self.renode_ns = to_ns;
+        events.extend(self.client.take_events());
+        Ok(())
+    }
+
+    fn held_step(&mut self, h: &mut HeldState, to_ns: u64) -> Result<(), EngineError> {
+        if let Some(mid) = h.hold.take() {
+            self.held_ack(h, mid)?;
+            if h.in_flight_end == Some(self.renode_ns) {
+                self.finish_chunk(h)?;
+            }
+        }
+        if h.in_flight_end.is_none() {
+            self.start_chunk(h)?;
+        }
+        loop {
+            match self.client.next_held(h.run_for_id).map_err(proto)? {
+                protocol::Held::Hold { mid, callback, ns } => {
+                    if callback != HOLD_ID {
+                        return Err(EngineError::Protocol(format!(
+                            "held drive: a hold for callback {callback}, expected {HOLD_ID}"
+                        )));
+                    }
+                    if ns == to_ns {
+                        h.seen = true;
+                        h.stats.holds += 1;
+                        if h.test.noop {
+                            self.held_ack(h, mid)?;
+                            if h.in_flight_end == Some(to_ns) {
+                                self.finish_chunk(h)?;
+                            }
+                        } else {
+                            h.hold = Some(mid);
+                        }
+                        return Ok(());
+                    }
+                    if ns == self.renode_ns && !h.seen {
+                        // The first RUN_FOR of a time source runs a
+                        // zero-length sync phase at t = 0 (Renode 1.17.0
+                        // `TimeSourceBase`: `updateNearestSyncPoint` starts
+                        // false): no cell ends here, so it is answered at
+                        // once.
+                        h.stats.stray += 1;
+                        self.held_ack(h, mid)?;
+                        continue;
+                    }
+                    return Err(EngineError::Protocol(format!(
+                        "held drive: a hold at {ns} ns, expected {to_ns} ns (Renode at {} ns)",
+                        self.renode_ns
+                    )));
+                }
+                protocol::Held::RunForDone => {
+                    return Err(EngineError::Protocol(format!(
+                        "held drive: the chunk's RUN_FOR ended before {to_ns} ns (Renode at {} \
+                         ns, the chunk's end {:?} ns)",
+                        self.renode_ns, h.in_flight_end
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Answer the hold `mid`, or, for [`Fault::BadHoldAck`]'s `nth` answer,
+    /// answer it wrongly.
+    fn held_ack(&mut self, h: &mut HeldState, mid: u16) -> Result<(), EngineError> {
+        h.acks += 1;
+        if let Some(Fault::BadHoldAck { nth, kind }) = self.fault {
+            if nth == h.acks {
+                self.fault = None;
+                eprintln!(
+                    "{}: Fault::BadHoldAck: hold answer {nth} (id {mid:#06x}) sent as {kind:?}",
+                    self.name
+                );
+                return self.client.ack_hold_bad(mid, kind).map_err(proto);
+            }
+        }
+        self.client.ack_hold(mid).map_err(proto)
+    }
+
+    /// With Renode paused at a chunk boundary: the reset fence's check, a
+    /// due reconnect, the registration on a connection that has none, and
+    /// the next chunk's `RUN_FOR`, sent without waiting: K cells, or the
+    /// cells left before the run's end.
+    fn start_chunk(&mut self, h: &mut HeldState) -> Result<(), EngineError> {
+        self.reset_fence(h)?;
+        let before = self.ec.reconnects;
+        self.reconnect_if_due()?;
+        if self.ec.reconnects != before {
+            h.registered = false;
+        }
+        if !h.registered {
+            self.client.register_time_elapsed(HOLD_ID).map_err(proto)?;
+            h.registered = true;
+            h.stats.registrations += 1;
+        }
+        let l = self.quantum_ns;
+        let left = h.run_end_ns.saturating_sub(self.renode_ns) / l;
+        if left == 0 {
+            return Err(EngineError::Protocol(format!(
+                "held drive: no cell left before the run's end {} ns",
+                h.run_end_ns
+            )));
+        }
+        let n = if h.test.noop {
+            1
+        } else {
+            h.stats.chunk_cells.min(left)
+        };
+        h.run_for_id = self.client.send_run_for(n * l).map_err(proto)?;
+        h.in_flight_end = Some(self.renode_ns + n * l);
+        h.stats.chunks += 1;
+        self.run_for_calls += 1;
+        Ok(())
+    }
+
+    /// After the chunk's last hold was answered: wait for its `RUN_FOR`'s
+    /// answer (Renode paused). GPIO events that arrive first (of
+    /// synced-state actions due at the chunk's end that ran after the
+    /// hold, stamped there) stay in the client for the next advance, where
+    /// they are reported 1 fs after it (lattice rule 1), as the `RUN_FOR`
+    /// drive carries them (rule 3).
+    fn finish_chunk(&mut self, h: &mut HeldState) -> Result<(), EngineError> {
+        match self.client.next_held(h.run_for_id).map_err(proto)? {
+            protocol::Held::RunForDone => {
+                h.in_flight_end = None;
+                Ok(())
+            }
+            protocol::Held::Hold { ns, .. } => Err(EngineError::Protocol(format!(
+                "held drive: a hold at {ns} ns after the chunk's end {:?} ns",
+                h.in_flight_end
+            ))),
+        }
+    }
+
+    /// The reset fence (ADR-003 Amendment 13, rule 3), with Renode paused:
+    /// the hook must be armed, and a machine reset that bb did not make (a
+    /// firmware `SYSRESETREQ` or a watchdog; bb makes none in the held
+    /// drive) fails the run. Off in an engine-test configuration, where the
+    /// resets are only counted.
+    fn reset_fence(&mut self, h: &mut HeldState) -> Result<(), EngineError> {
+        let text = std::fs::read_to_string(&h.reset_log).unwrap_or_default();
+        let mut lines = text.lines();
+        if lines.next() != Some("armed") {
+            return Err(EngineError::Protocol(format!(
+                "held drive: the reset fence's hook is not armed ({} has no `armed` line; \
+                 see renode.log)",
+                h.reset_log.display()
+            )));
+        }
+        let resets: Vec<&str> = lines.filter(|l| !l.is_empty()).collect();
+        h.stats.resets = resets.len() as u64;
+        match resets.first() {
+            Some(at) if !h.test.no_reset_fence => Err(EngineError::Protocol(format!(
+                "held drive: Renode's machine was reset at {at} ns by something other than bb \
+                 (a firmware SYSRESETREQ or a watchdog). In the held drive bb's work at that \
+                 lattice point ran before the reset, where the run-for drive runs it after, so \
+                 an input applied there may be lost; run with --renode-drive run-for \
+                 (ADR-003 Amendment 13, rule 3)"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// [`bbcore::Engine::end_of_run`]'s part in the held drive (ADR-003
+    /// Amendment 13, "The end"): check that the run ended at the end the
+    /// engine was started with, before the last hold is answered (so Renode
+    /// never runs past the last grant on that error path either); then
+    /// answer it, wait for the last chunk's `RUN_FOR`, so Renode is paused
+    /// at the end as after the `RUN_FOR` drive's last `RUN_FOR`, and check
+    /// the reset fence. Prints the drive's summary line on stderr.
+    fn held_finish(&mut self) -> Result<(), EngineError> {
+        let Some(mut h) = self.held.take() else {
+            return Ok(());
+        };
+        let r = self.held_finish_inner(&mut h);
+        let st = HeldStats {
+            reconnects: self.ec.reconnects,
+            ..h.stats
+        };
+        // stderr only: never part of the outputs. The gates read it.
+        eprintln!(
+            "{}: held drive: mode={} k={} holds={} chunks={} registrations={} stray={} \
+             reconnects={} resets={} (ADR-003 Amendment 13)",
+            self.name,
+            if h.test.noop { "noop" } else { "held" },
+            st.chunk_cells,
+            st.holds,
+            st.chunks,
+            st.registrations,
+            st.stray,
+            st.reconnects,
+            st.resets
+        );
+        self.held = Some(h);
+        r
+    }
+
+    fn held_finish_inner(&mut self, h: &mut HeldState) -> Result<(), EngineError> {
+        if self.renode_ns != h.run_end_ns {
+            return Err(EngineError::Protocol(format!(
+                "held drive: the run ended at {} ns, but the engine was started for a run to \
+                 {} ns (ADR-003 Amendment 13)",
+                self.renode_ns, h.run_end_ns
+            )));
+        }
+        // Events of the last exchange's nested requests stay in the client,
+        // where the RUN_FOR drive leaves those of its requests made while
+        // paused at the end; only events after the last hold are carried.
+        let nested = self.client.take_events();
+        if let Some(mid) = h.hold.take() {
+            self.held_ack(h, mid)?;
+        }
+        match h.in_flight_end {
+            None => {}
+            Some(end) if end == self.renode_ns => self.finish_chunk(h)?,
+            Some(end) => {
+                return Err(EngineError::Protocol(format!(
+                    "held drive: the run ended at {} ns, before its chunk's end {end} ns",
+                    self.renode_ns
+                )))
+            }
+        }
+        // Events of synced-state actions due at the end that ran after the
+        // last hold: stamped at the end, they belong to the next grant
+        // (lattice rule 3), as in the RUN_FOR drive.
+        for e in self.client.take_events() {
+            if e.time_ns != self.renode_ns {
+                return Err(EngineError::Protocol(format!(
+                    "held drive: an event at {} ns after the end {} ns",
+                    e.time_ns, self.renode_ns
+                )));
+            }
+            self.carried.push(e);
+        }
+        self.client.restore_events(nested);
+        self.reset_fence(h)
+    }
+
     /// Replace the External Control connection once it has carried
     /// [`RenodeConfig::ec_messages_per_connection`] messages. Called right
     /// before a `RUN_FOR`, so Renode is paused.
@@ -4073,6 +4847,16 @@ impl RenodeEngine {
     /// and no peripheral is accessed, so results never depend on when (or
     /// whether) the engine reconnects.
     fn reconnect(&mut self) -> Result<(), EngineError> {
+        // ADR-003 Amendment 13: with a held chunk in flight, closing the
+        // connection releases the open hold without arming the next, so
+        // Renode would run on past the grant and then deadlock in
+        // `DisposeHandlers`. The held drive reconnects only at chunk starts.
+        if let Some(end) = self.held.as_ref().and_then(|h| h.in_flight_end) {
+            return Err(EngineError::Protocol(format!(
+                "held drive: no External Control reconnect while a chunk's RUN_FOR (to {end} ns) \
+                 is in flight (ADR-003 Amendment 13)"
+            )));
+        }
         let pending_events = self.client.take_events();
         self.client.close();
         let pid = self.host.pid();
@@ -4152,6 +4936,10 @@ impl RenodeEngine {
         self.machine = md;
         self.client = client;
         self.ec.reconnects += 1;
+        // A new connection has a new time-elapsed command with no callback.
+        if let Some(h) = self.held.as_mut() {
+            h.registered = false;
+        }
         Ok(())
     }
 
@@ -4172,6 +4960,9 @@ impl RenodeEngine {
         if enter == self.bor_held {
             return Ok(());
         }
+        // A `#bor` pin keeps the run-for drive (`held_eligible`, refused at
+        // start; ADR-003 Amendment 13).
+        debug_assert!(self.held.is_none(), "a brown-out in the held drive");
         let at_ns = self.renode_ns;
         if enter && self.pins.iter().any(|p| p.pwm_owned) {
             return Err(EngineError::Protocol(format!(
@@ -4737,6 +5528,16 @@ fn ceil_lattice_ns(t: Time, quantum_ns: u64) -> u64 {
 
 impl Drop for RenodeEngine {
     fn drop(&mut self) {
+        // ADR-003 Amendment 13: a held chunk still in flight here means the
+        // run ended early (an error here or in another engine, whose run
+        // never reaches `end_of_run`). Closing the connection would let
+        // Renode run past the latest grant and then deadlock it, so Renode
+        // is killed (never the graceful JIT-gather path) and its workdir
+        // kept.
+        let held_in_flight = self
+            .held
+            .as_ref()
+            .is_some_and(|h| h.in_flight_end.is_some());
         // ADR-008 Amendment 8: Renode dies before the proxy closes its stub
         // connection, so the stub's listener never accepts a client that
         // waited in its backlog. Then the debugger gets `W00` if it waits
@@ -4760,7 +5561,7 @@ impl Drop for RenodeEngine {
                 // restart. If that state does not come, Renode is killed and
                 // the next run gathers again.
                 let gather = self.jit.as_ref().is_some_and(|j| j.gather.is_some());
-                if gather && !self.failed && !std::thread::panicking() {
+                if gather && !self.failed && !held_in_flight && !std::thread::panicking() {
                     self.client.close();
                     let closed = ec::wait_ec_closed(c.id(), JIT_GATHER_CLOSE_WAIT)
                         && matches!(c.try_wait(), Ok(None));
@@ -4790,7 +5591,32 @@ impl Drop for RenodeEngine {
                 }
             }
         }
-        if self.failed {
+        // ADR-003 Amendment 13: the renode.log check's copy, once Renode
+        // has stopped.
+        if let Some(dir) = &self.log_copy {
+            let file: String = self
+                .name
+                .chars()
+                .map(|c| if matches!(c, '/' | '\\') { '_' } else { c })
+                .collect();
+            let dst = dir.join(format!("{file}.renode.log"));
+            if let Err(e) = std::fs::create_dir_all(dir)
+                .and_then(|()| std::fs::copy(self.workdir.join("renode.log"), &dst))
+            {
+                eprintln!(
+                    "{}: copy of renode.log to {}: {e}",
+                    self.name,
+                    dst.display()
+                );
+            }
+        }
+        if self.failed || held_in_flight {
+            if held_in_flight && !self.failed {
+                eprintln!(
+                    "{}: Renode killed with a held chunk in flight (ADR-003 Amendment 13)",
+                    self.name
+                );
+            }
             eprintln!(
                 "{}: Renode workdir kept for diagnosis: {}",
                 self.name,

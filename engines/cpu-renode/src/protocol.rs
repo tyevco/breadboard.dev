@@ -30,10 +30,16 @@
 //!                op 0 READ                         -> count * width bytes
 //!                op 1 WRITE + count * width bytes
 //!                width 4 = double word (`SystemBus.cs`, `renode_api.c`)
+//!            7 TIME_ELAPSED_CALLBACK(i32 callback id) -> success (the held
+//!                drive's registration, ADR-003 Amendment 13)
 //! events   : type 1, command 5: i32 event descriptor, u64 time_ns, u8 state,
 //!            7 padding bytes (the C struct `renode_gpio_event_data_t`).
 //!            The client must answer each with (command, success) under the
 //!            same envelope id.
+//!            type 1, command 7: i32 callback id, u64 time_ns (packed), the
+//!            hold of the held drive at a master sync point; Renode waits in
+//!            it until the client answers (command 7, success) under the
+//!            same envelope id ([`Client::next_held`], [`Client::ack_hold`]).
 //! ```
 //!
 //! Renode's `renode_time_t` is an integer number of nanoseconds: the C client's
@@ -68,6 +74,9 @@ const CMD_GET_MACHINE: u16 = 3;
 const CMD_ADC: u16 = 4;
 const CMD_GPIO: u16 = 5;
 const CMD_SYSTEM_BUS: u16 = 6;
+/// `TIME_ELAPSED_CALLBACK` (Renode 1.17.0 `TimeElapsedCallbackCommand.cs`):
+/// the held drive's registration and holds (ADR-003 Amendment 13).
+const CMD_TIME_ELAPSED: u16 = 7;
 
 const TYPE_REQUEST: u8 = 0;
 const TYPE_EVENT_REQUEST: u8 = 1;
@@ -139,6 +148,40 @@ type Result<T> = std::result::Result<T, ProtocolError>;
 /// thread. The engine reconnects long before this limit
 /// (`RenodeConfig::ec_messages_per_connection`, ADR-004 Amendment 8).
 pub const EC_MESSAGE_LIMIT: u64 = 400_000;
+
+/// What the held drive (ADR-003 Amendment 13) receives while a chunk's
+/// `RUN_FOR` is in flight ([`Client::next_held`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// Renode is held in `TimeElapsedCallbackCommand.OnSyncedState` at the
+    /// master sync point `ns`, waiting for [`Client::ack_hold`]`(mid)`.
+    /// Requests sent meanwhile run nested on Renode's default thread
+    /// (`CommunicationHandler.HandleRequestsUntilResponse`).
+    Hold { mid: u16, callback: i32, ns: u64 },
+    /// The in-flight `RUN_FOR` answered: Renode has paused.
+    RunForDone,
+}
+
+/// A deliberately wrong answer to a hold, the negative controls of the held
+/// drive's `renode.log` check (ADR-003 Amendment 13, "Fences and rules";
+/// `Fault::BadHoldAck`). Renode 1.17.0 releases a hold on the first
+/// response it receives, whatever its type or id, and logs one that does
+/// not match. Never used outside engine tests.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadAck {
+    /// Answered with `InvalidCommand` (Renode logs it through `LogOnError`).
+    InvalidCommand,
+    /// Answered with `Error` (logged through `LogOnError`).
+    Error,
+    /// A `Success` under another id with bit 15 clear (logged by
+    /// `PopFromStack`). An id with bit 15 set would hang Renode until the
+    /// I/O timeout, so it is not offered.
+    WrongId,
+    /// Two `Success` answers: the second waits in Renode's queue and
+    /// releases the next hold at once, so the run desynchronises.
+    Twice,
+}
 
 /// Synchronous External Control API connection.
 pub struct Client {
@@ -397,6 +440,118 @@ impl Client {
         Ok(())
     }
 
+    /// The held drive (ADR-003 Amendment 13): register a
+    /// `TIME_ELAPSED_CALLBACK` with callback id `id`. From then on Renode
+    /// holds every master sync phase inside a `RUN_FOR` until the hold is
+    /// answered ([`Client::ack_hold`]). Send it only while Renode is paused,
+    /// exactly once per connection: a second registration gives two holds
+    /// per sync point, and a reconnect drops the registration (a new
+    /// connection has a new command object with no callbacks).
+    pub fn register_time_elapsed(&mut self, id: i32) -> Result<()> {
+        self.request(CMD_TIME_ELAPSED, &id.to_le_bytes())?;
+        Ok(())
+    }
+
+    /// The held drive: send a `RUN_FOR` of `ns` without waiting for its
+    /// answer and return its request id. Until [`Client::next_held`]
+    /// returns [`Held::RunForDone`], only `next_held`, [`Client::ack_hold`]
+    /// and requests while a hold is open may follow.
+    pub fn send_run_for(&mut self, ns: u64) -> Result<u16> {
+        self.check_limit()?;
+        let id = self.id_bit | self.next_id;
+        self.next_id = (self.next_id + 1) & !CLIENT_INITIATED;
+        let mut payload = Vec::with_capacity(11);
+        payload.extend_from_slice(&CMD_RUN_FOR.to_le_bytes());
+        payload.push(TYPE_REQUEST);
+        payload.extend_from_slice(&ns.to_le_bytes());
+        self.send(id, &payload)?;
+        Ok(id)
+    }
+
+    /// The held drive: wait, while the `RUN_FOR` `run_for_id` is in flight,
+    /// for the next hold or for that `RUN_FOR`'s answer. GPIO events that
+    /// arrive first are recorded and answered as in [`Client::run_for`];
+    /// any other server request is refused. A response that is not the
+    /// in-flight `RUN_FOR`'s success is an error, never taken for the
+    /// chunk's end.
+    pub fn next_held(&mut self, run_for_id: u16) -> Result<Held> {
+        loop {
+            let (mid, body) = self.recv()?;
+            if body.len() < 3 {
+                return Err(ProtocolError::Server(format!(
+                    "short payload ({} bytes)",
+                    body.len()
+                )));
+            }
+            let rcmd = u16::from_le_bytes([body[0], body[1]]);
+            let rtype = body[2];
+            let rdata = &body[3..];
+            if rtype == TYPE_EVENT_REQUEST && rcmd == CMD_TIME_ELAPSED {
+                // TimeElapsedEvent: i32 callback id, u64 ns (Pack = 1).
+                if rdata.len() != 12 {
+                    return Err(ProtocolError::Server(format!(
+                        "TIME_ELAPSED event: expected 12 bytes, got {}",
+                        rdata.len()
+                    )));
+                }
+                let callback = i32::from_le_bytes(rdata[0..4].try_into().expect("4 bytes"));
+                let ns = u64::from_le_bytes(rdata[4..12].try_into().expect("8 bytes"));
+                return Ok(Held::Hold { mid, callback, ns });
+            }
+            if matches!(rtype, TYPE_REQUEST | TYPE_EVENT_REQUEST) {
+                self.server_request(mid, rcmd, rtype, rdata)?;
+                continue;
+            }
+            if mid != run_for_id || rcmd != CMD_RUN_FOR {
+                return Err(ProtocolError::Server(format!(
+                    "held drive: response id {mid:#06x} command {rcmd}, expected the RUN_FOR \
+                     {run_for_id:#06x}"
+                )));
+            }
+            return match rtype {
+                TYPE_SUCCESS => Ok(Held::RunForDone),
+                t => Err(ProtocolError::Server(format!(
+                    "held drive: RUN_FOR answered with type {t}: {}",
+                    String::from_utf8_lossy(rdata).trim_end_matches('\0')
+                ))),
+            };
+        }
+    }
+
+    /// The held drive: answer the hold `mid` (`Success` of command 7 under
+    /// its id); Renode leaves the sync phase. Counted against
+    /// [`EC_MESSAGE_LIMIT`] like a request.
+    pub fn ack_hold(&mut self, mid: u16) -> Result<()> {
+        self.check_limit()?;
+        self.send(mid, &response_header(CMD_TIME_ELAPSED, TYPE_SUCCESS))
+    }
+
+    /// [`Client::ack_hold`] answered wrongly on purpose (engine tests only:
+    /// the `renode.log` check's negative controls, see [`BadAck`]).
+    #[doc(hidden)]
+    pub fn ack_hold_bad(&mut self, mid: u16, kind: BadAck) -> Result<()> {
+        self.check_limit()?;
+        match kind {
+            BadAck::InvalidCommand => self.send(
+                mid,
+                &response_header(CMD_TIME_ELAPSED, TYPE_INVALID_COMMAND),
+            ),
+            BadAck::Error => {
+                let mut p = response_header(CMD_TIME_ELAPSED, TYPE_ERROR).to_vec();
+                p.extend_from_slice(b"a wrong hold answer (Fault::BadHoldAck)");
+                self.send(mid, &p)
+            }
+            BadAck::WrongId => self.send(
+                (mid ^ 0x0100) & !CLIENT_INITIATED,
+                &response_header(CMD_TIME_ELAPSED, TYPE_SUCCESS),
+            ),
+            BadAck::Twice => {
+                self.send(mid, &response_header(CMD_TIME_ELAPSED, TYPE_SUCCESS))?;
+                self.send(mid, &response_header(CMD_TIME_ELAPSED, TYPE_SUCCESS))
+            }
+        }
+    }
+
     /// Renode's elapsed virtual time in nanoseconds.
     pub fn get_time(&mut self) -> Result<u64> {
         // The C client sends 8 bytes here (the output buffer); the server
@@ -437,7 +592,8 @@ impl Client {
         self.sent
     }
 
-    fn request(&mut self, cmd: u16, data: &[u8]) -> Result<Vec<u8>> {
+    /// Refuse to send past [`EC_MESSAGE_LIMIT`] on this connection.
+    fn check_limit(&self) -> Result<()> {
         if self.sent >= EC_MESSAGE_LIMIT {
             return Err(ProtocolError::Server(format!(
                 "{} messages sent on one connection: Renode 1.17.0's External Control \
@@ -447,6 +603,11 @@ impl Client {
                 self.sent
             )));
         }
+        Ok(())
+    }
+
+    fn request(&mut self, cmd: u16, data: &[u8]) -> Result<Vec<u8>> {
+        self.check_limit()?;
         let id = self.id_bit | self.next_id;
         self.next_id = (self.next_id + 1) & !CLIENT_INITIATED;
         let mut payload = Vec::with_capacity(3 + data.len());
@@ -708,6 +869,306 @@ mod tests {
         // Every message Renode's receive thread received is counted:
         // CHECK_VERSION, RUN_FOR, the event's answer, the read, the write.
         assert_eq!(c.messages_sent(), 5);
+    }
+
+    fn hold_frame(mid: u16, callback: i32, ns: u64) -> Vec<u8> {
+        let mut d = callback.to_le_bytes().to_vec();
+        d.extend_from_slice(&ns.to_le_bytes());
+        frame(mid, CMD_TIME_ELAPSED, TYPE_EVENT_REQUEST, &d)
+    }
+
+    fn gpio_event(descriptor: i32, time_ns: u64, state: bool) -> Vec<u8> {
+        let mut ev = Vec::new();
+        ev.extend_from_slice(&descriptor.to_le_bytes());
+        ev.extend_from_slice(&time_ns.to_le_bytes());
+        ev.push(u8::from(state));
+        ev.extend_from_slice(&[0u8; 7]);
+        ev
+    }
+
+    /// ADR-003 Amendment 13 (HG1): the held drive's wire format against
+    /// Renode 1.17.0's `TimeElapsedCallbackCommand` (`HandleRequest` takes a
+    /// 4-byte i32 callback id and answers Success; `OnSyncedState` sends an
+    /// EventRequest of command 7 carrying the packed i32 id and u64 ns, and
+    /// waits for a Success response under the event's id). A GPIO event
+    /// before a hold is recorded and answered; a nested request inside a
+    /// hold is an ordinary request; the RUN_FOR's answer after the last
+    /// hold ends the chunk; a hold payload of the wrong size is refused.
+    /// Every message bb sends is counted.
+    #[test]
+    fn held_drive_wire_format() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            assert_eq!(
+                read_frame(&mut s),
+                frame(0x8000, CMD_CHECK_VERSION, TYPE_REQUEST, &[0, 0, 0, 0])
+            );
+            s.write_all(&frame(0x8000, CMD_CHECK_VERSION, TYPE_SUCCESS, &[]))
+                .unwrap();
+            // The registration: command 7, request, the i32 id.
+            assert_eq!(
+                read_frame(&mut s),
+                frame(
+                    0x8001,
+                    CMD_TIME_ELAPSED,
+                    TYPE_REQUEST,
+                    &0x0B0Bi32.to_le_bytes()
+                )
+            );
+            s.write_all(&frame(0x8001, CMD_TIME_ELAPSED, TYPE_SUCCESS, &[]))
+                .unwrap();
+            // The chunk's RUN_FOR (two cells), not answered yet.
+            assert_eq!(
+                read_frame(&mut s),
+                frame(0x8002, CMD_RUN_FOR, TYPE_REQUEST, &20_000u64.to_le_bytes())
+            );
+            // A GPIO event, then the hold at 10 us.
+            s.write_all(&frame(
+                0x0005,
+                CMD_GPIO,
+                TYPE_EVENT_REQUEST,
+                &gpio_event(7, 4_000, true),
+            ))
+            .unwrap();
+            assert_eq!(
+                read_frame(&mut s),
+                frame(0x0005, CMD_GPIO, TYPE_SUCCESS, &[])
+            );
+            s.write_all(&hold_frame(0x0006, 0x0B0B, 10_000)).unwrap();
+            // A nested request inside the hold.
+            assert_eq!(
+                read_frame(&mut s),
+                frame(0x8003, CMD_GET_TIME, TYPE_REQUEST, &[0u8; 8])
+            );
+            s.write_all(&frame(
+                0x8003,
+                CMD_GET_TIME,
+                TYPE_SUCCESS,
+                &10_000u64.to_le_bytes(),
+            ))
+            .unwrap();
+            // The answer: a Success response of command 7 under the hold's id.
+            assert_eq!(
+                read_frame(&mut s),
+                frame(0x0006, CMD_TIME_ELAPSED, TYPE_SUCCESS, &[])
+            );
+            s.write_all(&hold_frame(0x0007, 0x0B0B, 20_000)).unwrap();
+            assert_eq!(
+                read_frame(&mut s),
+                frame(0x0007, CMD_TIME_ELAPSED, TYPE_SUCCESS, &[])
+            );
+            // The RUN_FOR's answer ends the chunk.
+            s.write_all(&frame(0x8002, CMD_RUN_FOR, TYPE_SUCCESS, &[]))
+                .unwrap();
+            // A second chunk: a short hold payload is refused.
+            assert_eq!(
+                read_frame(&mut s),
+                frame(0x8004, CMD_RUN_FOR, TYPE_REQUEST, &10_000u64.to_le_bytes())
+            );
+            s.write_all(&frame(
+                0x0008,
+                CMD_TIME_ELAPSED,
+                TYPE_EVENT_REQUEST,
+                &[0u8; 8],
+            ))
+            .unwrap();
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut c = Client::handshake(stream, Duration::from_secs(10)).unwrap();
+        c.register_time_elapsed(0x0B0B).unwrap();
+        let rf = c.send_run_for(20_000).unwrap();
+        assert_eq!(rf, 0x8002);
+        assert_eq!(
+            c.next_held(rf).unwrap(),
+            Held::Hold {
+                mid: 0x0006,
+                callback: 0x0B0B,
+                ns: 10_000
+            }
+        );
+        assert_eq!(
+            c.take_events(),
+            vec![GpioEvent {
+                descriptor: 7,
+                time_ns: 4_000,
+                state: true
+            }]
+        );
+        assert_eq!(c.get_time().unwrap(), 10_000);
+        c.ack_hold(0x0006).unwrap();
+        assert_eq!(
+            c.next_held(rf).unwrap(),
+            Held::Hold {
+                mid: 0x0007,
+                callback: 0x0B0B,
+                ns: 20_000
+            }
+        );
+        c.ack_hold(0x0007).unwrap();
+        assert_eq!(c.next_held(rf).unwrap(), Held::RunForDone);
+        let rf2 = c.send_run_for(10_000).unwrap();
+        let e = c.next_held(rf2).unwrap_err().to_string();
+        assert!(e.contains("expected 12 bytes, got 8"), "{e}");
+        server.join().unwrap();
+        // CHECK_VERSION, registration, RUN_FOR, the event's answer, GET_TIME,
+        // two hold answers, the second RUN_FOR.
+        assert_eq!(c.messages_sent(), 8);
+    }
+
+    /// ADR-003 Amendment 13 (HG1): a RUN_FOR answered with an error, or a
+    /// response that is not the in-flight RUN_FOR's, fails `next_held`
+    /// instead of being taken for the chunk's end.
+    #[test]
+    fn held_drive_refuses_foreign_responses() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            read_frame(&mut s);
+            s.write_all(&frame(0x8000, CMD_CHECK_VERSION, TYPE_SUCCESS, &[]))
+                .unwrap();
+            read_frame(&mut s);
+            s.write_all(&frame(0x8001, CMD_RUN_FOR, TYPE_ERROR, b"bad\0"))
+                .unwrap();
+            read_frame(&mut s);
+            s.write_all(&frame(0x8002, CMD_GET_TIME, TYPE_SUCCESS, &[0u8; 8]))
+                .unwrap();
+            read_frame(&mut s);
+            s.write_all(&frame(0x8001, CMD_RUN_FOR, TYPE_SUCCESS, &[]))
+                .unwrap();
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut c = Client::handshake(stream, Duration::from_secs(10)).unwrap();
+        let rf = c.send_run_for(10_000).unwrap();
+        let e = c.next_held(rf).unwrap_err().to_string();
+        assert!(e.contains("RUN_FOR answered with type 4: bad"), "{e}");
+        // A response of another command under the RUN_FOR's id.
+        let rf = c.send_run_for(10_000).unwrap();
+        let e = c.next_held(rf).unwrap_err().to_string();
+        assert!(e.contains("expected the RUN_FOR"), "{e}");
+        // The success of another (earlier) RUN_FOR id.
+        let rf = c.send_run_for(10_000).unwrap();
+        assert_eq!(rf, 0x8003);
+        let e = c.next_held(rf).unwrap_err().to_string();
+        assert!(e.contains("response id 0x8001"), "{e}");
+        server.join().unwrap();
+    }
+
+    /// ADR-003 Amendment 13 (HG1): outside [`Client::next_held`] a hold is
+    /// a server request bb does not serve. A hold that arrives while an
+    /// ordinary request waits for its answer (a second registration's hold,
+    /// or one outside a chunk) is answered `InvalidCommand` and fails the
+    /// request (`server_request`), never taken for an event or a response.
+    #[test]
+    fn hold_outside_a_chunk_is_refused() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            read_frame(&mut s);
+            s.write_all(&frame(0x8000, CMD_CHECK_VERSION, TYPE_SUCCESS, &[]))
+                .unwrap();
+            assert_eq!(
+                read_frame(&mut s),
+                frame(0x8001, CMD_GET_TIME, TYPE_REQUEST, &[0u8; 8])
+            );
+            s.write_all(&hold_frame(0x0004, 0x0B0B, 10_000)).unwrap();
+            assert_eq!(
+                read_frame(&mut s),
+                frame(0x0004, CMD_TIME_ELAPSED, TYPE_INVALID_COMMAND, &[])
+            );
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut c = Client::handshake(stream, Duration::from_secs(10)).unwrap();
+        let e = c.get_time().unwrap_err().to_string();
+        assert!(
+            e.contains("unexpected server request: command 7, type 1"),
+            "{e}"
+        );
+        server.join().unwrap();
+    }
+
+    /// ADR-003 Amendment 13: the negative controls' wrong answers on the
+    /// wire (`Fault::BadHoldAck`): `InvalidCommand` and `Error` under the
+    /// hold's id, `Success` under an id with bit 8 flipped and bit 15 clear,
+    /// and two `Success` answers. Each is counted.
+    #[test]
+    fn bad_hold_answers_on_the_wire() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            read_frame(&mut s);
+            s.write_all(&frame(0x8000, CMD_CHECK_VERSION, TYPE_SUCCESS, &[]))
+                .unwrap();
+            assert_eq!(
+                read_frame(&mut s),
+                frame(0x0006, CMD_TIME_ELAPSED, TYPE_INVALID_COMMAND, &[])
+            );
+            assert_eq!(
+                read_frame(&mut s),
+                frame(
+                    0x0006,
+                    CMD_TIME_ELAPSED,
+                    TYPE_ERROR,
+                    b"a wrong hold answer (Fault::BadHoldAck)"
+                )
+            );
+            assert_eq!(
+                read_frame(&mut s),
+                frame(0x0106, CMD_TIME_ELAPSED, TYPE_SUCCESS, &[])
+            );
+            for _ in 0..2 {
+                assert_eq!(
+                    read_frame(&mut s),
+                    frame(0x0006, CMD_TIME_ELAPSED, TYPE_SUCCESS, &[])
+                );
+            }
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut c = Client::handshake(stream, Duration::from_secs(10)).unwrap();
+        for kind in [
+            BadAck::InvalidCommand,
+            BadAck::Error,
+            BadAck::WrongId,
+            BadAck::Twice,
+        ] {
+            c.ack_hold_bad(0x0006, kind).unwrap();
+        }
+        server.join().unwrap();
+        assert_eq!(c.messages_sent(), 6);
+    }
+
+    /// [`EC_MESSAGE_LIMIT`] holds for the held drive's own messages too: a
+    /// chunk's `RUN_FOR` and a hold answer past it are refused unsent.
+    #[test]
+    fn held_messages_count_against_the_limit() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            read_frame(&mut s);
+            s.write_all(&frame(0x8000, CMD_CHECK_VERSION, TYPE_SUCCESS, &[]))
+                .unwrap();
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut c = Client::handshake(stream, Duration::from_secs(10)).unwrap();
+        server.join().unwrap();
+        c.sent = EC_MESSAGE_LIMIT;
+        for e in [
+            c.send_run_for(10_000).map(|_| ()).unwrap_err(),
+            c.ack_hold(0x0006).unwrap_err(),
+            c.ack_hold_bad(0x0006, BadAck::Twice).unwrap_err(),
+            c.register_time_elapsed(1).unwrap_err(),
+        ] {
+            assert!(
+                e.to_string().contains("messages sent on one connection"),
+                "{e}"
+            );
+        }
+        assert_eq!(c.messages_sent(), EC_MESSAGE_LIMIT);
     }
 
     /// ADR-015 D5: the reverse connection's wire format, as Renode 1.17.0's

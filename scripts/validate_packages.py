@@ -105,6 +105,8 @@ def self_test():
         ("test", {"schema": "bb-test/0", "project": ".", "case": [{"name": "a", "expect": {"X": "passed"}}]}),
         ("test", {"schema": "bb-test/0", "project": ".", "case": [{"name": "a", "frobnicate": True}]}),
         ("test", {"schema": "bb-test/0", "project": ".", "defaults": {"golden": "g"}, "case": [{"name": "a"}]}),
+        # ADR-003 Amendment 13: renode_drive is one of the three drives.
+        ("test", {"schema": "bb-test/0", "project": ".", "case": [{"name": "a", "renode_drive": "lockstep"}]}),
     ]
     good = [
         ("part", {"schema": "bb-part/0", "part": {"id": "x/y", "version": "1.0.0", "kind": "soc", "license": "MIT"}, "pins": {"file": "p"}}),
@@ -137,7 +139,7 @@ def self_test():
                   "case": [{"name": "ok", "bench": "b.toml", "targets": {"main:U10": "fw.elf"}, "golden": "g.sha256",
                             "expect": {"LSW-3": "fail"}, "reference": True, "engine_order": "analog-first",
                             "assert": [{"name": "c", "kind": "count", "net": "X", "min": 1}]},
-                           {"name": "b", "board": "b.cir", "same_as": "ok", "lookahead": "off"}]}),
+                           {"name": "b", "board": "b.cir", "same_as": "ok", "lookahead": "off", "renode_drive": "held"}]}),
     ]
     for kind, doc in bad:
         if not errors(kind, doc):

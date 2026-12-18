@@ -89,6 +89,8 @@ times on E1.
   assume the CPU sleeps only in WFI, and a debugger-halted CPU breaks that.
   Lookahead never changes results anyway, only how fast the run goes.
 - **Renode starts fresh.** A Renode pool is never used.
+- **Renode runs the `run-for` drive.** The held drive has no pause between
+  cells, which the GDB proxy needs (ADR-003 Amendment 13).
 - **No timeouts.** A halted CPU can hold a grant open for as long as you
   like.
 
@@ -118,7 +120,9 @@ bb run: inspector: 58 node vectors saved, at least 5 MB over the run (ADR-017 D5
 Open that address in a browser on the same machine. `--inspect 0` picks a
 free port. The path carries a token that `bb` draws for every run; the
 inspector answers nothing without it, and it listens on `127.0.0.1` only.
-It needs a project (a board file has no schematic) and `--gdb`.
+It needs a project (a board file has no schematic) and `--gdb`, so it runs
+on Renode's `run-for` drive, as every `--gdb` run does: `--renode-drive
+held` is refused there and `auto` picks `run-for` (ADR-003 Amendment 13).
 
 ### What the page shows
 

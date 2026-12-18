@@ -178,9 +178,10 @@ clippy, packages, `make test` without `cargo-test`), `cargo-test`
 
 `.github/workflows/nightly.yml` is the nightly tier: once a day on `main`
 (and by hand), one job each for `make test POOL=0` (the `fresh` job),
-`make ec-long`, `make ngspice-stall`, `make dms-home`, `make dms-vsense`
-and `make inspect-api`. `make nightly` runs the same locally. A nightly
-failure blocks the next milestone merge.
+`make ec-long`, `make ngspice-stall`, `make dms-home`, `make dms-vsense`,
+`make held-equiv` (the held Renode drive against every eligible one-cell
+reference, ADR-003 Amendment 13) and `make inspect-api`. `make nightly`
+runs the same locally. A nightly failure blocks the next milestone merge.
 
 `make inspect-api` is the board inspector's gate (ADR-017): `bb run --gdb
 --inspect` on E1, over HTTP (see
