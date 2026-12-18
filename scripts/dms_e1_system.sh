@@ -36,7 +36,7 @@
 #                                              cross-check needs DMS_REPO (read with git archive) and
 #                                              the suite venv (make dms-suite-check makes it); it
 #                                              writes the suite's decks outside the repository
-#   scripts/dms_e1_system.sh ref <bb> <out>    the one-cell references only (for update)
+#   scripts/dms_e1_system.sh ref <bb> <out>    the one-cell references only (for update, run-for)
 #   scripts/dms_e1_system.sh update <out>      write tests/golden/dms-e1-system from <out>'s references
 #   scripts/dms_e1_system.sh prepare <bb>      only make the project copies (pool-equiv, cost-table)
 set -euo pipefail
@@ -178,10 +178,15 @@ do_test() { # <bb> <out>
   fi
 }
 
+# The references' drive: empty (bb run's default, auto since ADR-003 Amendment 15: held where the run
+# may use it) except in the ref mode, which makes the goldens and runs them on the run-for drive
+# (ADR-003 decision 13, open point 4).
+REF_DRIVE=
 do_ref() { # <bb> <out>
   local bb=$1 out=$2 c
   for c in "${CASES[@]}"; do
-    run_case "$bb" "$out/$c-ref" "$c" --max-quantum 10us || { status=1; continue; }
+    # shellcheck disable=SC2086
+    run_case "$bb" "$out/$c-ref" "$c" --max-quantum 10us $REF_DRIVE || { status=1; continue; }
     checks "$out/$c-ref" "$c (one-cell reference)"
   done
 }
@@ -308,7 +313,7 @@ rm -rf "$OUT" && mkdir -p "$OUT"
 case $MODE in
   test) do_test "$BB" "$OUT" ;;
   gate) do_gate "$BB" "$OUT" ;;
-  ref) prepare "$BB"; do_ref "$BB" "$OUT" ;;
+  ref) prepare "$BB"; REF_DRIVE="--renode-drive run-for"; do_ref "$BB" "$OUT" ;;
   *) sed -n '2,45p' "$0"; exit 2 ;;
 esac
 if [[ $status == 0 ]]; then echo "dms-e1-system: $MODE PASS"; else echo "dms-e1-system: $MODE FAIL"; fi

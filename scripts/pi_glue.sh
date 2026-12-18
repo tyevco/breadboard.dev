@@ -24,7 +24,8 @@
 #          committed hashes, grants included), --engine-order analog-first byte-identical, a second
 #          default run byte-identical, the fast run of the same case for the side-by-side LSW-3,
 #          and --pi-oe fixed's difference (oe = 1 from t = 0) reported.
-#   scripts/pi_glue.sh update <bb> <out> run the one-cell references and write tests/golden/pi-glue
+#   scripts/pi_glue.sh update <bb> <out> run the one-cell references (run-for) and write
+#                                        tests/golden/pi-glue
 #   scripts/pi_glue.sh prepare <bb>      only the project copies (cost measurement)
 set -euo pipefail
 MODE=$1
@@ -251,9 +252,14 @@ do_test() { # <bb> <out>
   done
 }
 
+# The references' drive: empty (bb run's default, auto since ADR-003 Amendment 15: held where the run
+# may use it) except in the update mode, which makes the goldens and runs them on the run-for drive
+# (ADR-003 decision 13, open point 4).
+REF_DRIVE=
 do_ref() { # <bb> <out>
   local bb=$1 out=$2 c
-  for c in "${CASES[@]}"; do run_case "$bb" "$out/$c-ref" "$c" --max-quantum 10us --lookahead off & done
+  # shellcheck disable=SC2086
+  for c in "${CASES[@]}"; do run_case "$bb" "$out/$c-ref" "$c" --max-quantum 10us --lookahead off $REF_DRIVE & done
   wait
 }
 
@@ -313,6 +319,7 @@ case $MODE in
     bb=$(realpath "$1"); out=$2
     rm -rf "$out" && mkdir -p "$out"
     prepare "$bb"
+    REF_DRIVE="--renode-drive run-for"
     do_ref "$bb" "$out"
     for c in "${CASES[@]}"; do
       mkdir -p "$GOLD/$c"

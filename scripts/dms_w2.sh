@@ -34,7 +34,7 @@
 #                                         equal but for grant records, the references equal
 #                                         tests/golden/dms-w2; analog-first byte-identical (old, rule);
 #                                         10-run determinism (old, rule); no promise broken
-#   scripts/dms_w2.sh ref <bb> <out>      the one-cell references only
+#   scripts/dms_w2.sh ref <bb> <out>      the one-cell references only (for update, run-for)
 #   scripts/dms_w2.sh update <out>        write tests/golden/dms-w2 from <out>'s references
 #   scripts/dms_w2.sh prepare <bb>        only make the project copies (pool-equiv, cost-table)
 set -euo pipefail
@@ -141,8 +141,12 @@ same() { # <a> <b> <what> <files...>
   return 0
 }
 
+# The references' drive: empty (bb run's default, auto since ADR-003 Amendment 15: held where the run
+# may use it) except in the ref mode, which makes the goldens and runs them on the run-for drive
+# (ADR-003 decision 13, open point 4).
+REF_DRIVE=
 refs() { # <bb> <out>
-  par "$1" "$2" -ref "--max-quantum 10us --lookahead off" "${EQUIV[@]}"
+  par "$1" "$2" -ref "--max-quantum 10us --lookahead off${REF_DRIVE:+ $REF_DRIVE}" "${EQUIV[@]}"
 }
 
 case $MODE in
@@ -182,6 +186,7 @@ ref)
   BB=$1 OUT=$2
   rm -rf "$OUT"; mkdir -p "$OUT"
   prepare "$BB"
+  REF_DRIVE="--renode-drive run-for"
   refs "$BB" "$OUT"
   ;;
 update)

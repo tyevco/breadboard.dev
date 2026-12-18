@@ -19,7 +19,10 @@
 #         default run (10 ms grants) under auto is run-for (no held summary, no auto line) and gives
 #         its golden, and held is refused there; W1 and W2 (both bind #bor), 2 ms each: auto picks
 #         run-for with its stderr reason and no run.json renode_drive key, and held is refused
-#         before any output;
+#         before any output; and since held step 3b (ADR-003 Amendment 15) the same selection with
+#         no --renode-drive, bb run's default: the spike's, feedback's and E1 ok-cold's one-cell
+#         runs held and equal to their twins, the spike's default run run-for with its golden,
+#         and W1 run-for with auto's reason;
 #   ec    gate HG3 (held step 3): make ec-reconnect, a make test step (budget +20 s net): the
 #         one-cell references of examples/adc (--adc-push every) and examples/feedback with the
 #         Renode engine replacing its External Control connection every EC_MESSAGES (default
@@ -340,6 +343,13 @@ test_cases() {
   echo "w1-held|refuse|0|-|-|expect=#bor|-|$w1"
   echo "w2-auto|auto|200|-|-|autoline|-|$w2"
   echo "w2-held|refuse|0|-|-|expect=#bor|-|$w2"
+  # The same selection with no --renode-drive at all: bb run's default, auto since held step 3b
+  # (ADR-003 Amendment 15).
+  echo "spike-nodrive|default-held|6000|-|spike-runfor|-|-|$s60 $CELL"
+  echo "feedback-nodrive|default-held|11000|-|feedback-runfor|-|-|$fb $OFF"
+  echo "e1-ok-cold-nodrive|default-held|8000|-|e1-ok-cold-runfor|-|-|$e1"
+  echo "spike-default-nodrive|default|50|$G/spike/outputs.sha256|-|noautoline|-|$SPIKE"
+  echo "w1-nodrive|default|200|-|-|autoline|-|$w1"
 }
 
 # The ec set (HG3, make ec-reconnect, in make test): the adc and feedback one-cell references with a
@@ -386,6 +396,7 @@ run_one() { # <one case line>
     run-for) drive_flag="--renode-drive run-for" ;;
     auto | auto-held) drive_flag="--renode-drive auto" ;;
     held | refuse) drive_flag="--renode-drive held" ;;
+    default | default-held) drive_flag= ;;
   esac
   local -a envs=()
   if [[ $flags == *jit* ]]; then
@@ -408,7 +419,7 @@ run_one() { # <one case line>
 export -f run_one
 export OUT BB LABEL
 run_all() { # <jobs> <case lines on stdin>: a run-for run counts three times its cells
-  awk -F'|' -v OFS='|' '$2 == "run-for" || $2 == "auto" { $3 *= 3 } { print }' \
+  awk -F'|' -v OFS='|' '$2 == "run-for" || $2 == "auto" || $2 == "default" { $3 *= 3 } { print }' \
     | sort -t'|' -k3,3nr | tr '\n' '\0' | xargs -0 -r -n 1 -P "$1" bash -c 'run_one "$1"' _
 }
 t0=$(date +%s)

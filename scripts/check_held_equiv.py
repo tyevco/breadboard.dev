@@ -10,7 +10,9 @@ tab-separated:
 
 - drive: `held` (`--renode-drive held`), `run-for` (`--renode-drive run-for`, a twin), `auto`
   (`--renode-drive auto`, which must pick run-for), `auto-held` (`--renode-drive auto`, which must
-  pick held: the selection) or `refuse` (`--renode-drive held`, which must be refused);
+  pick held: the selection), `default` and `default-held` (no `--renode-drive`: bb run's default,
+  `auto` since held step 3b, ADR-003 Amendment 15; checked as `auto` and `auto-held`) or `refuse`
+  (`--renode-drive held`, which must be refused);
 - gold: a committed hash file (sha256sum format, relative to the repository), or `-`; every line of
   it must hold, the whole events.jsonl included where it has that line;
 - twin: the name of a `run-for` run of the same arguments, or `-`; nets.csv, nets.vcd and the whole
@@ -34,14 +36,16 @@ exit status) and, unless `nolog`, <name>.logs/<engine>.renode.log (BB_RENODE_LOG
 
 What a run must show, by drive:
 
-- held and auto-held: exit 0; exactly one held summary line, mode=held, k = BB_RENODE_HELD_CHUNK
-  or 1000, holds = t_end / L, chunks = ceil(holds / k), registrations = reconnects + 1, one t = 0
-  hold (stray = 1), no machine reset; a project run's run.json, which must exist, with
-  options.renode_drive "held" (a board file writes no run.json: the summary is its record); its
-  renode.log copy with no External Control warning or error (`[ERROR] bb:`, `[WARNING] bb:`);
+- held, auto-held and default-held: exit 0; exactly one held summary line, mode=held, k =
+  BB_RENODE_HELD_CHUNK or 1000, holds = t_end / L, chunks = ceil(holds / k), registrations =
+  reconnects + 1, one t = 0 hold (stray = 1), no machine reset; a project run's run.json, which
+  must exist, with options.renode_drive "held" (a board file writes no run.json: the summary is its
+  record); its renode.log copy with no External Control warning or error (`[ERROR] bb:`,
+  `[WARNING] bb:`);
 - run-for: exit 0; no held summary; run.json (required on a project run) without renode_drive; no
   External Control line;
-- auto: as run-for (the brown-out boards and a run that is not one-cell must not run held);
+- auto and default: as run-for (the brown-out boards and a run that is not one-cell must not run
+  held);
 - refuse: exit status != 0, no --out directory at all (bb makes it, and writes a project's
   deck.cir, before Renode starts), no Renode started (no renode.log copy), the reason.
 
@@ -66,6 +70,10 @@ SUMMARY = re.compile(
     r"stray=(\d+) reconnects=(\d+) resets=(\d+)"
 )
 AUTO_LINE = "Renode drive run-for (auto:"
+# The drives a run is counted and checked as held by: --renode-drive held, auto that must pick held,
+# and no --renode-drive (bb run's default, auto) that must pick held.
+HELD_DRIVES = ("held", "auto-held", "default-held")
+DRIVES = HELD_DRIVES + ("run-for", "auto", "default", "refuse")
 RECONNECTED = re.compile(r"(\S+): External Control reconnected ([0-9]+) times")
 # The startup JIT profile a gathering run leaves (ADR-004 Amendment 6; as make jit-profile-stress).
 JIT_PROFILE = re.compile(r"renode-[0-9a-f]{16}_[^ /]*\.prof")
@@ -230,6 +238,8 @@ def read_manifest(path):
             if not line:
                 continue
             name, drive, gold, twin, flags, env, args = line.split("\t", 6)
+            if drive not in DRIVES:
+                raise ValueError(f"{path}: {name}: unknown drive {drive!r}")
             fl = {}
             for x in flags.split(","):
                 if x and x != "-":
@@ -259,7 +269,7 @@ def check(repo, out, label="held-equiv"):
         sums = [m.groups() for m in SUMMARY.finditer(log)]
         rlogs = renode_logs(out, n)
         wall = re.search(r"wall time ([0-9.]+) s total", log)
-        line = f"{n:28} {drive:9} {wall.group(1) + ' s' if wall else '':>10}"
+        line = f"{n:28} {drive:12} {wall.group(1) + ' s' if wall else '':>10}"
 
         if drive == "refuse":
             if rc in (None, 0):
@@ -300,7 +310,7 @@ def check(repo, out, label="held-equiv"):
             fail(n, "no run.json (a project run writes one)")
         rd = (rj or {}).get("options", {}).get("renode_drive")
 
-        if drive in ("held", "auto-held"):
+        if drive in HELD_DRIVES:
             if len(sums) != 1:
                 fail(n, f"{len(sums)} held summary lines, expected 1 (a run counted as held prints one)")
             else:
@@ -428,14 +438,14 @@ def check(repo, out, label="held-equiv"):
         report.append(f"determinism {g}: {len(names)} runs, one hash per file")
 
     ok_self, msgs = self_test(next((renode_logs(out, c["name"])[0] for c in cases
-                                    if c["drive"] in ("held", "auto-held")
+                                    if c["drive"] in HELD_DRIVES
                                     and len(renode_logs(out, c["name"])) == 1), None))
     for m in msgs:
         (report if ok_self else fails).append(("log check negative controls: " if ok_self else "") + m)
 
     for r in report:
         print(f"{label}: {r}")
-    held = sum(1 for c in cases if c["drive"] in ("held", "auto-held"))
+    held = sum(1 for c in cases if c["drive"] in HELD_DRIVES)
     if fails:
         for f in fails:
             print(f"{label}: FAIL: {f}")

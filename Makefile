@@ -201,11 +201,12 @@ pooled-partition: firmware bb
 # ADR-003 step 3 performance gate (measurement protocol: interleaved A/B,
 # N runs each, medians, startup separate, CPU time and load recorded): the
 # spike at the default 10 ms grants (B) against 10 us grants (A) must take
-# exactly 50 grants, a median simulation time <= 2 s and be >= 15x faster.
+# exactly 50 grants, a median simulation time <= 2 s and be >= 15x faster. Both on the run-for drive
+# (DRIVE_RUN_FOR: A is one-cell and keeps its calibration; B's 10 ms grants are run-for anyway).
 PERF_OUT ?= out/perf
 PERF_N   ?= 5
 measured-perf: firmware bb
-	bash scripts/perf.sh $(BB) $(PERF_OUT) $(PERF_N) 10us 10ms 50 2.0 15 -- $(SPIKE_ARGS)
+	bash scripts/perf.sh $(BB) $(PERF_OUT) $(PERF_N) 10us 10ms 50 2.0 15 -- $(SPIKE_ARGS) $(DRIVE_RUN_FOR)
 
 pooled-determinism: firmware bb
 	bash scripts/determinism.sh $(BB) out/determinism $(DET_RUNS) $(DET_JOBS) -- $(SPIKE_ARGS)
@@ -225,7 +226,11 @@ golden:
 # and edge list; the hashes of the feedback board's one-cell reference
 # (`--lookahead off`, which the polling firmware shares); the feedback-open
 # partition hashes (from its one-cell reference); and the hashes of the ADC
-# boards' every-lattice-point references.
+# boards' every-lattice-point references. Every reference runs on the run-for
+# drive (DRIVE_RUN_FOR in the -ref targets, the same flag in the scripts' ref
+# and update modes; ADR-003 decision 13, open point 4), so the goldens stay
+# made by the drive that always made them and make held-equiv stays a
+# cross-check against an independent drive.
 golden-update: spike feedback-run feedback-ref feedback-open-ref adc-ref adc-open-ref \
                adc-kicad-ref nrf-feedback-ref
 	mkdir -p $(dir $(GOLDEN))
@@ -287,7 +292,7 @@ feedback: feedback-run
 # The one-cell reference of examples/feedback (`--lookahead off`): its
 # hashes are $(FEEDBACK_HASHES) (make golden-update).
 feedback-ref: firmware bb
-	$(BB) run $(FEEDBACK_ARGS) --lookahead off --out $(FEEDBACK_OUT)-ref
+	$(BB) run $(FEEDBACK_ARGS) --lookahead off $(DRIVE_RUN_FOR) --out $(FEEDBACK_OUT)-ref
 	$(PYTHON) scripts/check_feedback.py $(FEEDBACK_OUT)-ref
 
 # Swapping the registration order (analog engine first) must give
@@ -351,21 +356,23 @@ pooled-lookahead-equiv: firmware bb
 #     >= 10x less simulation time;
 #  2. the polling firmware, lookahead on against --lookahead off: at most
 #     10 % more simulation time (the Query back-off, D5.5).
-# Both also require identical outputs except grant records. Wall-clock: run
-# it on an otherwise idle host; not in CI (like `make perf`).
+# Both also require identical outputs except grant records. The one-cell A sides run on the run-for
+# drive (DRIVE_RUN_FOR, ADR-003 decision 13). Wall-clock: run it on an otherwise idle host; not in CI
+# (like `make perf`).
 LOOKAHEAD_PERF_OUT ?= out/lookahead-perf
 measured-lookahead-perf: firmware bb
 	bash scripts/perf_ab.sh $(BB) $(LOOKAHEAD_PERF_OUT)/feedback $(PERF_N) \
-	    "--lookahead off --lookahead-plugin never" "" $(LOOKAHEAD_MAX_GRANTS) 10 - -- $(FEEDBACK_ARGS)
+	    "--lookahead off --lookahead-plugin never $(DRIVE_RUN_FOR)" "" $(LOOKAHEAD_MAX_GRANTS) 10 - -- $(FEEDBACK_ARGS)
 	bash scripts/perf_ab.sh $(BB) $(LOOKAHEAD_PERF_OUT)/poll $(PERF_N) \
-	    "--lookahead off" "" - - 1.10 -- $(FEEDBACK_POLL_ARGS)
+	    "--lookahead off $(DRIVE_RUN_FOR)" "" - - 1.10 -- $(FEEDBACK_POLL_ARGS)
 
 # ADR-003 plan step 10: the README cost table, measured with the protocol
 # (scripts/perf_ab.sh: interleaved A/B, PERF_N runs each, medians, startup
 # separate, CPU time and load recorded). B is always bb's defaults; A is the
 # one-cell run (the spike and feedback-open at --max-quantum 10us, the
-# cyclic boards with --lookahead off). Every B run must match A in nets.csv,
-# nets.vcd and the non-grant records. No speed gate (that is `make perf` and
+# cyclic boards with --lookahead off) on the run-for drive (DRIVE_RUN_FOR,
+# ADR-003 decision 13; the held rows are cost-table-held's). Every B run must
+# match A in nets.csv, nets.vcd and the non-grant records. No speed gate (that is `make perf` and
 # `make lookahead-perf`). Wall-clock: run it on an otherwise idle host.
 # ADR-004: the table is measured twice, every Renode fresh ($(COST_OUT)/fresh)
 # and on a 1-slot warm pool ($(COST_OUT)/pool, every run leased), for the
@@ -378,53 +385,53 @@ measured-cost-table: firmware bb
 	$(BB) pool run --slots 1 -- $(MAKE) --no-print-directory cost-table-runs COST_RUN_OUT=$(COST_OUT)/pool
 	$(MAKE) --no-print-directory cost-table-held
 cost-table-runs:
-	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/spike $(PERF_N) "--max-quantum 10us" "" - - - -- $(SPIKE_ARGS)
-	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/feedback $(PERF_N) "--lookahead off" "" - - - -- $(FEEDBACK_ARGS)
-	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/feedback-open $(PERF_N) "--max-quantum 10us" "" - - - \
+	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/spike $(PERF_N) "--max-quantum 10us $(DRIVE_RUN_FOR)" "" - - - -- $(SPIKE_ARGS)
+	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/feedback $(PERF_N) "--lookahead off $(DRIVE_RUN_FOR)" "" - - - -- $(FEEDBACK_ARGS)
+	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/feedback-open $(PERF_N) "--max-quantum 10us $(DRIVE_RUN_FOR)" "" - - - \
 	    -- $(FEEDBACK_OPEN_ARGS)
-	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/adc $(PERF_N) "--lookahead off" "" - - - -- $(ADC_ARGS)
+	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/adc $(PERF_N) "--lookahead off $(DRIVE_RUN_FOR)" "" - - - -- $(ADC_ARGS)
 	$(MAKE) --no-print-directory adc-kicad-prepare
-	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/adc-kicad $(PERF_N) "--lookahead off" "" - - - -- $(ADC_KICAD_ARGS)
-	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/nrf-feedback $(PERF_N) "--lookahead off" "" - - - \
+	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/adc-kicad $(PERF_N) "--lookahead off $(DRIVE_RUN_FOR)" "" - - - -- $(ADC_KICAD_ARGS)
+	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/nrf-feedback $(PERF_N) "--lookahead off $(DRIVE_RUN_FOR)" "" - - - \
 	    -- $(NRF_FEEDBACK_ARGS)
 	$(MAKE) --no-print-directory dms-rail-prepare
-	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/dms-rail $(PERF_N) "--max-quantum 10us" "" - - - \
+	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/dms-rail $(PERF_N) "--max-quantum 10us $(DRIVE_RUN_FOR)" "" - - - \
 	    -- $(DMS_RAIL_ARGS)
-	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/nrf-saadc $(PERF_N) "--lookahead off" "" - - - \
+	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/nrf-saadc $(PERF_N) "--lookahead off $(DRIVE_RUN_FOR)" "" - - - \
 	    -- $(NRF_SAADC_ARGS)
 	$(MAKE) --no-print-directory dms-vsense-prepare
-	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/dms-vsense $(PERF_N) "--lookahead off --adc-push every" "" \
+	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/dms-vsense $(PERF_N) "--lookahead off --adc-push every $(DRIVE_RUN_FOR)" "" \
 	    - - - -- $(DMS_VSENSE_ARGS)
-	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/dms-home $(PERF_N) "--lookahead off" "" - - - \
+	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/dms-home $(PERF_N) "--lookahead off $(DRIVE_RUN_FOR)" "" - - - \
 	    -- $(DMS_HOME_TYP_ARGS)
-	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/dms-home-project $(PERF_N) "--lookahead off" "" - - - \
+	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/dms-home-project $(PERF_N) "--lookahead off $(DRIVE_RUN_FOR)" "" - - - \
 	    -- $(DMS_HOME_PSTEP_ARGS)
 	$(MAKE) --no-print-directory dms-e1-system-prepare
-	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/dms-e1-system $(PERF_N) "--max-quantum 10us" "" - - - \
+	bash scripts/perf_ab.sh $(BB) $(COST_RUN_OUT)/dms-e1-system $(PERF_N) "--max-quantum 10us $(DRIVE_RUN_FOR)" "" - - - \
 	    -- $(DMS_E1_SYSTEM_ARGS)
 
 # The Phase 1 M8 row alone (examples/nrf-saadc, the loading adc_in): lookahead off (one cell) vs
 # bb's defaults, fresh and on a 1-slot pool, with the protocol. Run it on an otherwise idle host.
 measured-cost-table-nrf-saadc: firmware bb
-	env -u BB_RENODE_POOL bash scripts/perf_ab.sh $(BB) $(COST_OUT)/fresh/nrf-saadc $(PERF_N) "--lookahead off" "" \
+	env -u BB_RENODE_POOL bash scripts/perf_ab.sh $(BB) $(COST_OUT)/fresh/nrf-saadc $(PERF_N) "--lookahead off $(DRIVE_RUN_FOR)" "" \
 	    - - - -- $(NRF_SAADC_ARGS)
 	$(BB) pool run --slots 1 -- bash scripts/perf_ab.sh $(BB) $(COST_OUT)/pool/nrf-saadc $(PERF_N) \
-	    "--lookahead off" "" - - - -- $(NRF_SAADC_ARGS)
+	    "--lookahead off $(DRIVE_RUN_FOR)" "" - - - -- $(NRF_SAADC_ARGS)
 
 # The Phase 1 M6 row alone (E1, examples/dial-me-spinner, ok-cold): one-cell vs bb's defaults, fresh
 # and on a 1-slot pool, with the protocol. Run it on an otherwise idle host.
 measured-cost-table-dms-rail: firmware bb dms-rail-prepare
-	env -u BB_RENODE_POOL bash scripts/perf_ab.sh $(BB) $(COST_OUT)/fresh/dms-rail $(PERF_N) "--max-quantum 10us" "" \
+	env -u BB_RENODE_POOL bash scripts/perf_ab.sh $(BB) $(COST_OUT)/fresh/dms-rail $(PERF_N) "--max-quantum 10us $(DRIVE_RUN_FOR)" "" \
 	    - - - -- $(DMS_RAIL_ARGS)
 	$(BB) pool run --slots 1 -- bash scripts/perf_ab.sh $(BB) $(COST_OUT)/pool/dms-rail $(PERF_N) \
-	    "--max-quantum 10us" "" - - - -- $(DMS_RAIL_ARGS)
+	    "--max-quantum 10us $(DRIVE_RUN_FOR)" "" - - - -- $(DMS_RAIL_ARGS)
 
 # The Phase 1 M4 rows alone: examples/adc on board.cir and as the KiCad
 # project, each with lookahead off vs on (the same protocol). Run it on an
 # otherwise idle host.
 measured-cost-table-adc-kicad: firmware bb adc-kicad-prepare
-	env -u BB_RENODE_POOL bash scripts/perf_ab.sh $(BB) $(COST_OUT)/fresh/adc $(PERF_N) "--lookahead off" "" - - - -- $(ADC_ARGS)
-	env -u BB_RENODE_POOL bash scripts/perf_ab.sh $(BB) $(COST_OUT)/fresh/adc-kicad $(PERF_N) "--lookahead off" "" - - - -- $(ADC_KICAD_ARGS)
+	env -u BB_RENODE_POOL bash scripts/perf_ab.sh $(BB) $(COST_OUT)/fresh/adc $(PERF_N) "--lookahead off $(DRIVE_RUN_FOR)" "" - - - -- $(ADC_ARGS)
+	env -u BB_RENODE_POOL bash scripts/perf_ab.sh $(BB) $(COST_OUT)/fresh/adc-kicad $(PERF_N) "--lookahead off $(DRIVE_RUN_FOR)" "" - - - -- $(ADC_KICAD_ARGS)
 
 # ADR-005's speed gate (make adc-speed) and startup gate (make adc-startup) compared Breadboard's
 # ADC model with Renode's stock one (--adc-model stock). Both were retired with the stock path in
@@ -476,7 +483,8 @@ measured-jit-profile-stress: firmware bb
 # each pooled run must be leased and byte-identical (nets.csv, nets.vcd,
 # events.jsonl, non-grant records) to a fresh run of the same configuration
 # and to the committed hashes. A new board or platform must pass it before
-# it uses the pool.
+# it uses the pool. Its one-cell configurations pass DRIVE_RUN_FOR: a held
+# run never leases (ADR-003 decision 13), and here every run must be leased.
 POOL_EQUIV_OUT    ?= out/pool-equiv
 POOL_EQUIV_ROUNDS ?= 2
 pool-equiv: firmware bb adc-kicad-prepare dms-rail-prepare dms-vsense-prepare bench-prepare \
@@ -486,42 +494,42 @@ pool-equiv: firmware bb adc-kicad-prepare dms-rail-prepare dms-vsense-prepare be
 	    "bench-trigger;$(BENCH_GOLD)/trigger.sha256;nongrant;$(BENCH_TRIG_ARGS)" \
 	    "bench-set;$(BENCH_GOLD)/set.sha256;nongrant;$(BENCH_SET_ARGS)" \
 	    "dms-rail;$(DMS_RAIL_GOLD)/ok-cold/outputs.sha256;nongrant;$(DMS_RAIL_ARGS)" \
-	    "dms-rail-ref;$(DMS_RAIL_GOLD)/ok-cold/outputs.sha256;all;$(DMS_RAIL_ARGS) --max-quantum 10us" \
+	    "dms-rail-ref;$(DMS_RAIL_GOLD)/ok-cold/outputs.sha256;all;$(DMS_RAIL_ARGS) --max-quantum 10us $(DRIVE_RUN_FOR)" \
 	    "dms-rail-wrong;$(DMS_RAIL_GOLD)/wrong-nominal/outputs.sha256;nongrant;$(DMS_RAIL_WRONG_ARGS)" \
 	    "spike;$(SPIKE_HASHES);all;$(SPIKE_ARGS)" \
 	    "spike-1ms;$(PARTITION_HASHES);all;$(SPIKE_ARGS) --max-quantum 1ms" \
 	    "spike-500ms;$(PARTITION_HASHES);all;$(SPIKE_ARGS) --max-quantum 500ms" \
 	    "feedback;$(FEEDBACK_HASHES);nongrant;$(FEEDBACK_ARGS)" \
-	    "feedback-off;$(FEEDBACK_HASHES);all;$(FEEDBACK_ARGS) --lookahead off" \
-	    "feedback-noplugin;$(FEEDBACK_HASHES);all;$(FEEDBACK_ARGS) --lookahead-plugin never" \
+	    "feedback-off;$(FEEDBACK_HASHES);all;$(FEEDBACK_ARGS) --lookahead off $(DRIVE_RUN_FOR)" \
+	    "feedback-noplugin;$(FEEDBACK_HASHES);all;$(FEEDBACK_ARGS) --lookahead-plugin never $(DRIVE_RUN_FOR)" \
 	    "feedback-poll;$(FEEDBACK_HASHES);nongrant;$(FEEDBACK_POLL_ARGS)" \
 	    "adc;$(ADC_HASHES);nongrant;$(ADC_ARGS)" \
-	    "adc-off;$(ADC_HASHES);nongrant;$(ADC_ARGS) --lookahead off" \
+	    "adc-off;$(ADC_HASHES);nongrant;$(ADC_ARGS) --lookahead off $(DRIVE_RUN_FOR)" \
 	    "adc-open;$(ADC_OPEN_HASHES);nongrant;$(ADC_OPEN_ARGS)" \
 	    "adc-kicad;$(ADC_KICAD_HASHES);nongrant;$(ADC_KICAD_ARGS)" \
 	    "nrf-feedback;$(NRF_FEEDBACK_HASHES);nongrant;$(NRF_FEEDBACK_ARGS)" \
-	    "nrf-feedback-off;$(NRF_FEEDBACK_HASHES);all;$(NRF_FEEDBACK_ARGS) --lookahead off" \
-	    "nrf-feedback-noplugin;$(NRF_FEEDBACK_HASHES);all;$(NRF_FEEDBACK_ARGS) --lookahead-plugin never" \
+	    "nrf-feedback-off;$(NRF_FEEDBACK_HASHES);all;$(NRF_FEEDBACK_ARGS) --lookahead off $(DRIVE_RUN_FOR)" \
+	    "nrf-feedback-noplugin;$(NRF_FEEDBACK_HASHES);all;$(NRF_FEEDBACK_ARGS) --lookahead-plugin never $(DRIVE_RUN_FOR)" \
 	    "nrf-saadc;$(NRF_SAADC_HASHES);nongrant;$(NRF_SAADC_ARGS)" \
-	    "nrf-saadc-ref;$(NRF_SAADC_HASHES);all;$(NRF_SAADC_ARGS) --lookahead off --adc-push every" \
+	    "nrf-saadc-ref;$(NRF_SAADC_HASHES);all;$(NRF_SAADC_ARGS) --lookahead off --adc-push every $(DRIVE_RUN_FOR)" \
 	    "dms-vsense;$(DMS_VSENSE_GOLD)/s50/outputs.sha256;nongrant;$(DMS_VSENSE_ARGS)" \
-	    "dms-vsense-ref;$(DMS_VSENSE_GOLD)/s50/outputs.sha256;all;$(DMS_VSENSE_ARGS) --lookahead off --adc-push every" \
+	    "dms-vsense-ref;$(DMS_VSENSE_GOLD)/s50/outputs.sha256;all;$(DMS_VSENSE_ARGS) --lookahead off --adc-push every $(DRIVE_RUN_FOR)" \
 	    "dms-home-step;$(DMS_HOME_GOLD)/step/outputs.sha256;nongrant;$(DMS_HOME_STEP_ARGS)" \
 	    "dms-home;$(DMS_HOME_GOLD)/typ/outputs.sha256;nongrant;$(DMS_HOME_TYP_ARGS)" \
 	    "dms-home-project-step;$(DMS_HOME_GOLD)/project-step/outputs.sha256;nongrant;$(DMS_HOME_PSTEP_ARGS)" \
 	    "dms-home-project;$(DMS_HOME_GOLD)/project-typ/outputs.sha256;nongrant;$(DMS_HOME_PTYP_ARGS)" \
 	    "dms-e1-system;$(DMS_E1_SYSTEM_GOLD)/ok-cold/outputs.sha256;nongrant;$(DMS_E1_SYSTEM_ARGS)" \
-	    "dms-e1-system-ref;$(DMS_E1_SYSTEM_GOLD)/ok-cold/outputs.sha256;all;$(DMS_E1_SYSTEM_ARGS) --max-quantum 10us" \
+	    "dms-e1-system-ref;$(DMS_E1_SYSTEM_GOLD)/ok-cold/outputs.sha256;all;$(DMS_E1_SYSTEM_ARGS) --max-quantum 10us $(DRIVE_RUN_FOR)" \
 	    "pi-idd-duty;$(PI_IDD_GOLD)/duty/outputs.sha256;nongrant;$(PI_IDD_DUTY_ARGS)" \
-	    "pi-idd-duty-ref;$(PI_IDD_GOLD)/duty/outputs.sha256;all;$(PI_IDD_DUTY_ARGS) --max-quantum 10us --lookahead off" \
+	    "pi-idd-duty-ref;$(PI_IDD_GOLD)/duty/outputs.sha256;all;$(PI_IDD_DUTY_ARGS) --max-quantum 10us --lookahead off $(DRIVE_RUN_FOR)" \
 	    "pi-idd-radio;$(PI_IDD_GOLD)/radio/outputs.sha256;nongrant;$(PI_IDD_RADIO_ARGS)" \
 	    "pi-idd-feedback;$(PI_IDD_GOLD)/feedback/outputs.sha256;nongrant;$(PI_IDD_FEEDBACK_ARGS)" \
 	    "dms-w1;$(DMS_W1_GOLD)/rule/outputs.sha256;nongrant;$(DMS_W1_ARGS)" \
-	    "dms-w1-ref;$(DMS_W1_GOLD)/rule/outputs.sha256;all;$(DMS_W1_ARGS) --max-quantum 10us --lookahead off" \
+	    "dms-w1-ref;$(DMS_W1_GOLD)/rule/outputs.sha256;all;$(DMS_W1_ARGS) --max-quantum 10us --lookahead off $(DRIVE_RUN_FOR)" \
 	    "dms-w1-blank4;$(DMS_W1_GOLD)/blank4/outputs.sha256;nongrant;$(DMS_W1_BLANK4_ARGS)" \
 	    "dms-w1-off;$(DMS_W1_GOLD)/off/outputs.sha256;nongrant;$(DMS_W1_OFF_ARGS)" \
 	    "dms-w2-old;$(DMS_W2_GOLD)/old/outputs.sha256;nongrant;$(DMS_W2_OLD_ARGS)" \
-	    "dms-w2-old-ref;$(DMS_W2_GOLD)/old/outputs.sha256;all;$(DMS_W2_OLD_ARGS) --max-quantum 10us --lookahead off" \
+	    "dms-w2-old-ref;$(DMS_W2_GOLD)/old/outputs.sha256;all;$(DMS_W2_OLD_ARGS) --max-quantum 10us --lookahead off $(DRIVE_RUN_FOR)" \
 	    "dms-w2-rule;$(DMS_W2_GOLD)/rule/outputs.sha256;nongrant;$(DMS_W2_RULE_ARGS)"
 
 # G2 pool startup (scripts/pool_perf.sh): on a 1-slot pool after its
@@ -586,7 +594,7 @@ pooled-nrf-gates: firmware bb
 
 # The nrf-feedback one-cell reference, for golden-update.
 nrf-feedback-ref: firmware bb
-	$(BB) run $(NRF_FEEDBACK_ARGS) --lookahead off --out $(NRF_FEEDBACK_OUT)-ref
+	$(BB) run $(NRF_FEEDBACK_ARGS) --lookahead off $(DRIVE_RUN_FOR) --out $(NRF_FEEDBACK_OUT)-ref
 	$(PYTHON) scripts/check_feedback.py $(NRF_FEEDBACK_OUT)-ref --nrf
 
 # ADR-008 D1: fresh startup and per-grant cost of the nRF52840 blinky at 64
@@ -599,7 +607,7 @@ measured-nrf-costs: firmware
 # The feedback-open one-cell reference (max_quantum = the lattice), for
 # golden-update.
 feedback-open-ref: firmware bb
-	$(BB) run $(FEEDBACK_OPEN_ARGS) --max-quantum 10us --out $(FEEDBACK_OPEN_OUT)-ref
+	$(BB) run $(FEEDBACK_OPEN_ARGS) --max-quantum 10us $(DRIVE_RUN_FOR) --out $(FEEDBACK_OPEN_OUT)-ref
 	$(PYTHON) scripts/check_feedback.py $(FEEDBACK_OPEN_OUT)-ref --open
 
 # ADR-005 (D7; ADR-003 step 9): examples/adc, an STM32F072 that reads back
@@ -628,10 +636,10 @@ adc: adc-run
 # The references: one cell, the ADC value pushed at every lattice point
 # (their hashes: make golden-update).
 adc-ref: firmware bb
-	$(BB) run $(ADC_ARGS) --lookahead off --adc-push every --out $(ADC_OUT)-ref
+	$(BB) run $(ADC_ARGS) --lookahead off --adc-push every $(DRIVE_RUN_FOR) --out $(ADC_OUT)-ref
 	$(PYTHON) scripts/check_adc.py $(ADC_OUT)-ref
 adc-open-ref: firmware bb
-	$(BB) run $(ADC_OPEN_ARGS) --max-quantum 10us --adc-push every --out $(ADC_OUT)-open-ref
+	$(BB) run $(ADC_OPEN_ARGS) --max-quantum 10us --adc-push every $(DRIVE_RUN_FOR) --out $(ADC_OUT)-open-ref
 	$(PYTHON) scripts/check_adc.py $(ADC_OUT)-open-ref
 
 # Swapping the registration order (analog engine first) must give
@@ -694,13 +702,24 @@ ec-exposure: firmware
 	    test $${PIPESTATUS[0]} -eq 0
 
 # --- ADR-003 Amendment 13 (O0b, held steps 1 and 3): the held Renode drive ---
-# bb run --renode-drive auto|held|run-for (run-for is the default): a run whose every grant is one
-# lattice cell may drive Renode held, one RUN_FOR per chunk of K cells with Renode held at every
-# lattice point by External Control's time-elapsed callback and the exchange done while it is held.
-# A held run never leases from a pool (decision 13). Its engine and protocol tests (HG1) are in
-# cargo-test (engines/cpu-renode/tests/held.rs, held_drop.rs); rule 0's source scan is in
-# plugin-scope. The standing gate (held step 3) is in make test: make held-equiv-test (HG2, below)
-# and ec-reconnect's held legs (HG3, above).
+# bb run --renode-drive auto|held|run-for (auto is the default since held step 3b, ADR-003
+# Amendment 15): a run whose every grant is one lattice cell may drive Renode held, one RUN_FOR per
+# chunk of K cells with Renode held at every lattice point by External Control's time-elapsed
+# callback and the exchange done while it is held; auto drives such a run held unless it has --gdb,
+# a brown-out input (#bor) or an injected fault. A held run never leases from a pool (decision 13).
+# Its engine and protocol tests (HG1) are in cargo-test (engines/cpu-renode/tests/held.rs,
+# held_drop.rs); rule 0's source scan is in plugin-scope. The standing gate (held step 3) is in make
+# test: make held-equiv-test (HG2, below) and ec-reconnect's held legs (HG3, above).
+#
+# DRIVE_RUN_FOR pins a run to the run-for drive (decision 13, open points 2 to 4). The one-cell
+# runs that a measurement compares a gain against (the A sides of make perf, lookahead-perf and
+# every cost-table-* target; make dms-home's typ reference, its gain's denominator; make
+# dms-home-g0's one-cell case), the references that make a golden (golden-update, every *-update
+# target, and the -ref targets and script modes they run) and pool-equiv's one-cell configurations
+# (every pooled run must be leased, and a held run never leases) pass it, or the same flag in their
+# scripts, so their calibration, their goldens and their leases stay those of the run-for drive.
+# Every other one-cell reference runs held under the default where it may.
+DRIVE_RUN_FOR := --renode-drive run-for
 #
 # make held-equiv (HG4; the nightly tier: NIGHTLY_STEPS and nightly.yml; at most 10 min on the
 # baseline host): every committed one-cell reference that may run held (one cell, no --gdb, no #bor,
@@ -735,20 +754,22 @@ held-equiv: firmware bb
 	BB_REQUIRE_RENODE=1 $(CARGO) test -p bb-cli --test renode_drive -- --ignored
 	HELD_EQUIV_WORK=$(HELD_EQUIV_WORK) bash scripts/held_equiv.sh $(BB) $(HELD_EQUIV_OUT) full
 
-# make held-equiv-test (HG2, O0b held step 3; a make test step, budget +30 s; the default drive
-# stays run-for in this commit): short one-cell runs, each against a run-for twin of the same
-# arguments, nets.csv, nets.vcd and the whole events.jsonl: the spike (60 ms, and at
-# --renode-quantum 20us --max-quantum 20us), feedback (110 ms; held also with --engine-order
-# analog-first), adc (60 ms, --adc-push every --verify every) and E1 ok-cold (40 ms, the committed
-# project with --image) held; each held renode.log without an External Control warning or error and
-# with its twin's warning and error lines (Renode's wake diagnostic allowed); one held run with an
-# empty BB_CACHE_DIR that leaves exactly one JIT profile; the selection: the spike's, feedback's and
-# E1 ok-cold's one-cell runs under --renode-drive auto are held (the held summary: holds = t_end / L,
-# one t = 0 hold, registrations = reconnects + 1; E1's run.json options.renode_drive "held"; a board
-# file writes no run.json, ADR-003 Amendment 14), the spike's default run under auto is run-for and
-# gives its golden and held is refused there, and W1 and W2 (#bor) run-for under auto with its
-# reason and no run.json key, held refused before any output. 21 runs, every Renode fresh, 4 at a
-# time (scripts/held_equiv.sh's test set, scripts/check_held_equiv.py).
+# make held-equiv-test (HG2, O0b held step 3; a make test step, budget +30 s): short one-cell runs,
+# each against a run-for twin of the same arguments, nets.csv, nets.vcd and the whole events.jsonl:
+# the spike (60 ms, and at --renode-quantum 20us --max-quantum 20us), feedback (110 ms; held also
+# with --engine-order analog-first), adc (60 ms, --adc-push every --verify every) and E1 ok-cold
+# (40 ms, the committed project with --image) held; each held renode.log without an External Control
+# warning or error and with its twin's warning and error lines (Renode's wake diagnostic allowed);
+# one held run with an empty BB_CACHE_DIR that leaves exactly one JIT profile; the selection: the
+# spike's, feedback's and E1 ok-cold's one-cell runs under --renode-drive auto are held (the held
+# summary: holds = t_end / L, one t = 0 hold, registrations = reconnects + 1; E1's run.json
+# options.renode_drive "held"; a board file writes no run.json, ADR-003 Amendment 14), the spike's
+# default run under auto is run-for and gives its golden and held is refused there, and W1 and W2
+# (#bor) run-for under auto with its reason and no run.json key, held refused before any output;
+# since held step 3b (ADR-003 Amendment 15) the same selection with no --renode-drive, bb run's
+# default: the spike's, feedback's and E1 ok-cold's one-cell runs held, the spike's default run and
+# W1 run-for. 26 runs, every Renode fresh, 4 at a time (scripts/held_equiv.sh's test set,
+# scripts/check_held_equiv.py).
 HELD_EQUIV_TEST_OUT ?= out/held-equiv-test
 held-equiv-test: firmware bb
 	bash scripts/held_equiv.sh $(BB) $(HELD_EQUIV_TEST_OUT) test
@@ -1078,7 +1099,7 @@ adc-kicad-prepare: firmware bb
 # The project's one-cell reference (lookahead off, ADC pushed at every
 # lattice point), for golden-update.
 adc-kicad-ref: adc-kicad-prepare
-	$(BB) run $(ADC_KICAD_ARGS) --lookahead off --adc-push every --out $(ADC_KICAD_OUT)-ref
+	$(BB) run $(ADC_KICAD_ARGS) --lookahead off --adc-push every $(DRIVE_RUN_FOR) --out $(ADC_KICAD_OUT)-ref
 	$(PYTHON) scripts/check_adc.py $(ADC_KICAD_OUT)-ref
 
 # Gates M4b-M4f on the dial-me-spinner main board at 6854d25
@@ -1139,9 +1160,9 @@ dms-e1-system-prepare: bb
 # the protocol; also in make cost-table). Run it on an otherwise idle host.
 measured-cost-table-dms-e1-system: firmware bb dms-e1-system-prepare
 	env -u BB_RENODE_POOL bash scripts/perf_ab.sh $(BB) $(COST_OUT)/fresh/dms-e1-system $(PERF_N) \
-	    "--max-quantum 10us" "" - - - -- $(DMS_E1_SYSTEM_ARGS)
+	    "--max-quantum 10us $(DRIVE_RUN_FOR)" "" - - - -- $(DMS_E1_SYSTEM_ARGS)
 	$(BB) pool run --slots 1 -- bash scripts/perf_ab.sh $(BB) $(COST_OUT)/pool/dms-e1-system $(PERF_N) \
-	    "--max-quantum 10us" "" - - - -- $(DMS_E1_SYSTEM_ARGS)
+	    "--max-quantum 10us $(DRIVE_RUN_FOR)" "" - - - -- $(DMS_E1_SYSTEM_ARGS)
 
 # --- Phase 1 M3: component packages (ADR-006) ------------------------------
 # The example boards whose parts come from packages; each has a bb.lock.
@@ -1481,9 +1502,9 @@ dms-vsense-prepare: bb
 # protocol. Run it on an otherwise idle host.
 measured-cost-table-dms-vsense: firmware bb dms-vsense-prepare
 	env -u BB_RENODE_POOL bash scripts/perf_ab.sh $(BB) $(COST_OUT)/fresh/dms-vsense $(PERF_N) \
-	    "--lookahead off --adc-push every" "" - - - -- $(DMS_VSENSE_ARGS)
+	    "--lookahead off --adc-push every $(DRIVE_RUN_FOR)" "" - - - -- $(DMS_VSENSE_ARGS)
 	$(BB) pool run --slots 1 -- bash scripts/perf_ab.sh $(BB) $(COST_OUT)/pool/dms-vsense $(PERF_N) \
-	    "--lookahead off --adc-push every" "" - - - -- $(DMS_VSENSE_ARGS)
+	    "--lookahead off --adc-push every $(DRIVE_RUN_FOR)" "" - - - -- $(DMS_VSENSE_ARGS)
 
 # --- Phase 1 M10: E3, the detent homing H0-H5 on dial-me-spinner (route A) ---------------------
 # examples/dial-me-spinner/e3: hand-written board files (scripts/dms_home_boards.py writes them)
@@ -1561,18 +1582,18 @@ dms-home-update: dms-home-ref
 # PERF_N = 5).
 measured-cost-table-dms-home: firmware bb
 	env -u BB_RENODE_POOL bash scripts/perf_ab.sh $(BB) $(COST_OUT)/fresh/dms-home $(PERF_N) \
-	    "--lookahead off" "" - - - -- $(DMS_HOME_TYP_ARGS)
+	    "--lookahead off $(DRIVE_RUN_FOR)" "" - - - -- $(DMS_HOME_TYP_ARGS)
 	$(BB) pool run --slots 1 -- bash scripts/perf_ab.sh $(BB) $(COST_OUT)/pool/dms-home $(PERF_N) \
-	    "--lookahead off" "" - - - -- $(DMS_HOME_TYP_ARGS)
+	    "--lookahead off $(DRIVE_RUN_FOR)" "" - - - -- $(DMS_HOME_TYP_ARGS)
 
 # The Phase 2 R1 row (the project route, e3/step: homing_step.elf, 45 ms): the one-cell reference vs
 # bb's defaults (one partition on E3), fresh and on a 1-slot pool, with the protocol. Run it on an
 # otherwise idle host.
 measured-cost-table-dms-home-project: firmware bb
 	env -u BB_RENODE_POOL bash scripts/perf_ab.sh $(BB) $(COST_OUT)/fresh/dms-home-project $(PERF_N) \
-	    "--lookahead off" "" - - - -- $(DMS_HOME_PSTEP_ARGS)
+	    "--lookahead off $(DRIVE_RUN_FOR)" "" - - - -- $(DMS_HOME_PSTEP_ARGS)
 	$(BB) pool run --slots 1 -- bash scripts/perf_ab.sh $(BB) $(COST_OUT)/pool/dms-home-project $(PERF_N) \
-	    "--lookahead off" "" - - - -- $(DMS_HOME_PSTEP_ARGS)
+	    "--lookahead off $(DRIVE_RUN_FOR)" "" - - - -- $(DMS_HOME_PSTEP_ARGS)
 
 # --- Phase 2 H1: ngspice robustness (ADR-015 D1-D4) --------------------------------------------
 # ADR-015 G1, the progress watchdog (D1), with the lattice snap off (--ngspice-lattice-snap off,

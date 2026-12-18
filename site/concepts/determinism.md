@@ -59,6 +59,7 @@ for a project, the bench and its option set.
 | `make partition`, `feedback-open` | Every `--max-quantum` gives the committed one-cell reference hashes. |
 | `make feedback-order`, `adc-order` | The engines registered in the other order, byte-identical. |
 | `make pool-equiv` | Leased and fresh Renode give the same bytes. |
+| `make held-equiv-test`, `held-equiv` | Renode's two drives give the same bytes on one-cell runs, and the default (`auto`) drives one held where it may. |
 | `make dms-rail` | E1: one-cell references, both engine orders and 10-run determinism. |
 
 A new speed-up or a new board gets an equivalence gate against its one-cell

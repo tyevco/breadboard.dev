@@ -30,7 +30,7 @@
 #                                           convergence gate (each run completes 120 ms in under
 #                                           DMS_RAIL_MAX_WALL s, at both engine orders), the PIN_CNF
 #                                           audit's negative control, and 10-run determinism
-#   scripts/dms_rail.sh ref <bb> <out>      the one-cell references only (for golden-update)
+#   scripts/dms_rail.sh ref <bb> <out>      the one-cell references only (for golden-update, run-for)
 #   scripts/dms_rail.sh update <out>        write tests/golden/dms-rail from <out>'s references
 #   scripts/dms_rail.sh prepare <bb>        only make the project copies (pool-equiv, cost-table)
 set -euo pipefail
@@ -231,10 +231,15 @@ do_test_scripted() { # <bb> <out>
   fi
 }
 
+# The references' drive: empty (bb run's default, auto since ADR-003 Amendment 15: held where the run
+# may use it) except in the ref mode, which makes the goldens and runs them on the run-for drive
+# (ADR-003 decision 13, open point 4).
+REF_DRIVE=
 do_ref() { # <bb> <out>
   local bb=$1 out=$2 c
   for c in "${CASES[@]}"; do
-    run_case "$bb" "$out/$c-ref" "$c" --max-quantum 10us || continue
+    # shellcheck disable=SC2086
+    run_case "$bb" "$out/$c-ref" "$c" --max-quantum 10us $REF_DRIVE || continue
     checks "$out/$c-ref" "$c (one-cell reference)"
   done
 }
@@ -311,7 +316,7 @@ case $MODE in
   test) do_test "$BB" "$OUT" ;;
   test-scripted) do_test_scripted "$BB" "$OUT" ;;
   gate) do_gate "$BB" "$OUT" ;;
-  ref) prepare "$BB"; do_ref "$BB" "$OUT" ;;
+  ref) prepare "$BB"; REF_DRIVE="--renode-drive run-for"; do_ref "$BB" "$OUT" ;;
   *) sed -n '2,30p' "$0"; exit 2 ;;
 esac
 if [[ $status == 0 ]]; then echo "dms-rail: $MODE PASS"; else echo "dms-rail: $MODE FAIL"; fi

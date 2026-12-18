@@ -553,7 +553,9 @@ The run writes these files to `out/spike/`:
    byte for byte and with the same Renode warnings, and the drive that
    `--renode-drive auto` picks: held on a one-cell run, `RUN_FOR` on a
    run with longer grants and on W1 and W2, which bind a brown-out input
-   (on these three an explicit `held` is refused).
+   (on these three an explicit `held` is refused). `auto` is `bb run`'s
+   default (ADR-003 Amendment 15), and the same runs with no
+   `--renode-drive` pick the same drives.
 8. `make packages` (ADR-006): the package files and lockfiles against
    `spec/schema`, `bb pkg lint`, `bb pkg test` (each view's test vectors
    through the ngspice engine at two grant partitions) and the examples'
@@ -882,6 +884,43 @@ grants (`make partition`). A board with a feedback loop (an analog net read
 back by the MCU, `examples/feedback`) runs in one-cell grants unless the MCU
 sleeps: CPU lookahead (ADR-003 Part B, on by default) lifts the cap while it
 does, with byte-identical outputs.
+
+**Renode's held drive** (ADR-003 Amendment 13) cuts that fixed cost where
+the grants cannot be fewer: on a run whose every grant is one lattice
+cell, it keeps one `RUN_FOR` open across a chunk of 1 000 cells and holds
+Renode at every lattice point, instead of one `RUN_FOR` per cell. `bb run`
+drives such a run held by default (`--renode-drive auto`, ADR-003
+Amendment 15) unless it has `--gdb` or binds a brown-out input (every
+nRF52840 at `pi` fidelity does); `--renode-drive run-for` keeps the
+`RUN_FOR` drive, and the table above was measured on it. `make
+cost-table-held` (`make cost-table` runs it) measures the one-cell runs in
+both drives, `--renode-drive run-for` (A) against `held` (B), with the
+same protocol and an uncounted warm-up round, every Renode fresh. These
+figures are from a 4-CPU VM, not the development machine of the table
+above (held step 1, ADR-003 Amendment 14; N = 5, load 0.9–1.5), so compare
+within a row only. Every B run gave the same `nets.csv`, `nets.vcd` and
+whole `events.jsonl` as A.
+
+| One-cell run | Simulated | Grants | Simulation, `run-for` (A) | Simulation, held (B) | Total wall, A | Total wall, B |
+| --- | --- | --- | --- | --- | --- | --- |
+| spike, `--max-quantum 10us` | 500 ms | 50 000 | 13.90 s | **6.13 s** (2.27×) | 15.31 s | 7.73 s |
+| `examples/feedback --lookahead off` | 500 ms | 50 000 | 15.53 s | **6.63 s** (2.34×) | 17.30 s | 8.54 s |
+| `examples/feedback`, polling firmware, `--lookahead off` | 500 ms | 50 000 | 31.46 s | **18.18 s** (1.73×) | 33.37 s | 20.22 s |
+| `examples/adc --lookahead off --adc-push every` | 300 ms | 30 000 | 20.71 s | **12.30 s** (1.68×) | 22.57 s | 14.13 s |
+| `examples/nrf-feedback --lookahead off` | 500 ms | 50 000 | 20.33 s | **6.81 s** (2.99×) | 21.88 s | 8.60 s |
+| `examples/dial-me-spinner` E1 ok-cold, `--max-quantum 10us` | 120 ms | 12 000 | 9.52 s | **4.50 s** (2.12×) | 11.15 s | 6.17 s |
+| `examples/dial-me-spinner/e3` E3 step, `--lookahead off` | 45 ms | 4 500 | 14.91 s | **12.73 s** (1.17×) | 16.61 s | 14.34 s |
+
+The held drive saves Renode's per-grant cost, so it gains least where
+ngspice dominates (E3's step, with the whole detent sheet in the deck).
+Lookahead still wins where the firmware sleeps: `examples/feedback` at its
+defaults (117 grants, `RUN_FOR`) took 0.75 s of simulation against 6.83 s
+for its held one-cell run. Firmware that never sleeps inverts that: the
+polling firmware at its defaults (lookahead on, so not one-cell by its
+options, and `RUN_FOR` for all its 50 000 one-cell grants) took 28.46 s
+against 17.14 s with `--lookahead off`, which runs held. The gate form,
+`make held-perf`, requires the held drive at least 2.0× faster on the
+spike and 1.5× on E1 ok-cold (measured 2.51× and 2.20× on the same VM).
 
 **Edge times depend on the Renode quantum, not on the grant partition**
 (ADR-003 D2). Renode's quantum (`--renode-quantum`, default 10 µs) is a grid

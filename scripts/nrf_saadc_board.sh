@@ -21,9 +21,10 @@
 # toggles and 8 charge transfers per 8x burst, exactly; codes; UART lines;
 # no stop:ngspice); the lookahead runs print "0 promises broken"; ref gives
 # the committed hashes (nets.csv, events.jsonl, nets.vcd,
-# non-grant-records; `update` rewrites them); a, b-1ms, b-10ms and order
-# equal ref in nets.csv, nets.vcd and every non-grant record (order also
-# equals b-10ms byte for byte, grant records included).
+# non-grant-records; `update` rewrites them from a ref on the run-for
+# drive); a, b-1ms, b-10ms and order equal ref in nets.csv, nets.vcd and
+# every non-grant record (order also equals b-10ms byte for byte, grant
+# records included).
 set -euo pipefail
 
 bb=$1 out=$2 hashes=$(realpath -m "$3") mode=${4:-check}
@@ -49,6 +50,9 @@ declare -A args=(
     [refuse]="--netlist $board $common --renode-quantum 25us"
     [unloaded]="--netlist $out/unloaded-board/board.cir $common --renode-quantum 25us"
 )
+# update makes the golden from the reference on the run-for drive, the drive that always made it
+# (ADR-003 decision 13, open point 4); the gate's reference takes bb's default (auto: held).
+[[ $mode == update ]] && args[ref]+=" --renode-drive run-for"
 runs=(ref a b-1ms b-10ms order refuse unloaded)
 pids=()
 for r in "${runs[@]}"; do

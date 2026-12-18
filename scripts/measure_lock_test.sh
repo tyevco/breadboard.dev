@@ -39,14 +39,21 @@ out=$($MAKE -s --no-print-directory measure-lock-probe)
 [[ $out == *"measure-lock-probe: ran"* ]] || fail "the probe did not run with the lock free: $out"
 
 # 3. A probe holds the lock until $tmp/release exists.
+# Wait for the holder's owner line, which measure_lock.sh writes once it holds the lock. The wait
+# must not probe the lock itself: an outside `flock -n` takes it for an instant, and a holder whose
+# own `flock -n` falls in that instant is refused (exit 75), the race that made this test fail now
+# and then. Only once the holder has written its line does the outside `flock -n` check that the
+# lock is really held.
 $MAKE -s --no-print-directory measure-lock-probe PROBE_HOLD="$tmp/release" > "$tmp/holder.log" 2>&1 &
 holder=$!
 for _ in $(seq 100); do
-  if ! flock -n "$BB_MEASURE_LOCK" true 2>/dev/null; then break; fi
+  if grep -q "measure-lock-probe" "$BB_MEASURE_LOCK.owner" 2>/dev/null; then break; fi
+  kill -0 "$holder" 2>/dev/null || break
   sleep 0.1
 done
+grep -q "measure-lock-probe" "$BB_MEASURE_LOCK.owner" 2>/dev/null \
+  || fail "the holder never took the lock (its owner line is missing); holder: $(tr '\n' ' ' < "$tmp/holder.log")"
 flock -n "$BB_MEASURE_LOCK" true 2>/dev/null && fail "the holder never took the lock (the control did not act)"
-grep -q "measure-lock-probe" "$BB_MEASURE_LOCK.owner" || fail "the lock's owner file does not name the holder"
 
 targets=$($MAKE -s --no-print-directory print-MEASURE_TARGETS)
 n=0

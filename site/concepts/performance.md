@@ -17,6 +17,11 @@ result.
 - **Sampled inputs** (ADR-005). Breadboard's STM32F072 ADC model reads its
   input only at its sample instants, so a quiet grant runs from one timer
   trigger to the next.
+- **Renode's held drive** (ADR-003 Amendment 13). Where the grants cannot
+  be fewer (a one-cell run), one `RUN_FOR` covers a chunk of cells and
+  Renode is held at every lattice point, instead of one `RUN_FOR` per
+  cell. `bb run` uses it by default where the run may
+  (`--renode-drive auto`, ADR-003 Amendment 15).
 - **Engine startup** (ADR-004). A fresh Renode run uses tuned .NET settings,
   a cached JIT startup profile and a private copy of the firmware. A **warm
   Renode pool** (`bb pool run -- <command>`) lets each run lease a pre-warmed
@@ -78,6 +83,37 @@ Compare within a row and between the two startup columns, not across
 sessions. Per-run numbers are in `out/cost-table/{fresh,pool}/*/results.tsv`
 after a run.
 
+The one-cell rows (A) were measured on Renode's `run-for` drive, which
+`make cost-table` keeps for them (`--renode-drive run-for`) so that they
+stay comparable with earlier sessions.
+
+## The held drive
+
+`make cost-table-held` (run by `make cost-table`) measures one-cell runs in
+both Renode drives, `--renode-drive run-for` (A) against `held` (B), with
+the same protocol, every Renode fresh. These figures are copied from the
+README; they are from a **4-CPU VM**, not the development machine of the
+table above (ADR-003 Amendment 14; N = 5, load 0.9–1.5), so compare within
+a row only. Every B run gave the same `nets.csv`, `nets.vcd` and whole
+`events.jsonl` as A.
+
+| One-cell run | Simulated | Grants | Simulation, `run-for` | Simulation, held | Total wall, `run-for` | Total wall, held |
+| --- | --- | --- | --- | --- | --- | --- |
+| spike, `--max-quantum 10us` | 500 ms | 50 000 | 13.90 s | **6.13 s** (2.27×) | 15.31 s | 7.73 s |
+| `examples/feedback --lookahead off` | 500 ms | 50 000 | 15.53 s | **6.63 s** (2.34×) | 17.30 s | 8.54 s |
+| `examples/feedback`, polling firmware, `--lookahead off` | 500 ms | 50 000 | 31.46 s | **18.18 s** (1.73×) | 33.37 s | 20.22 s |
+| `examples/adc --lookahead off --adc-push every` | 300 ms | 30 000 | 20.71 s | **12.30 s** (1.68×) | 22.57 s | 14.13 s |
+| `examples/nrf-feedback --lookahead off` | 500 ms | 50 000 | 20.33 s | **6.81 s** (2.99×) | 21.88 s | 8.60 s |
+| `examples/dial-me-spinner` E1 ok-cold, `--max-quantum 10us` | 120 ms | 12 000 | 9.52 s | **4.50 s** (2.12×) | 11.15 s | 6.17 s |
+| `examples/dial-me-spinner/e3` E3 step, `--lookahead off` | 45 ms | 4 500 | 14.91 s | **12.73 s** (1.17×) | 16.61 s | 14.34 s |
+
+The held drive saves Renode's per-grant cost, so it gains least where
+ngspice dominates (E3's step). Lookahead still wins where the firmware
+sleeps: `examples/feedback` at its defaults took 0.75 s of simulation
+against 6.83 s held at one cell. Firmware that never sleeps inverts it: the
+polling firmware at its defaults (lookahead on, 50 000 one-cell grants on
+`run-for`) took 28.46 s against 17.14 s with `--lookahead off`, held.
+
 ## Startup
 
 **Engine startup** is the time `bb run` waits before the first grant; almost
@@ -90,7 +126,7 @@ by default (`POOL=0` runs them fresh).
 ## Measure it yourself
 
 ```sh
-make cost-table             # the whole table, fresh and on a 1-slot pool (reports only)
+make cost-table             # the whole table, fresh and on a 1-slot pool, and the held rows (reports only)
 make cost-table-dms-rail    # the E1 rows alone
 make perf                   # ADR-003 speed gate (spike)
 make lookahead-perf         # ADR-003 step 8 speed gates (feedback)

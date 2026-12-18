@@ -43,10 +43,10 @@
 //! outputs are the same either way.
 //!
 //! `--renode-drive` (ADR-003 Amendment 13) chooses how Renode is advanced:
-//! `run-for` (the default), one `RUN_FOR` per advance; `held`, for a run
-//! whose every grant is one lattice cell, one `RUN_FOR` per chunk of cells
-//! with Renode held at every lattice point; `auto`, `held` when the run may
-//! use it. The CLI decides with the engine's predicate
+//! `run-for`, one `RUN_FOR` per advance; `held`, for a run whose every
+//! grant is one lattice cell, one `RUN_FOR` per chunk of cells with Renode
+//! held at every lattice point; `auto` (the default since held step 3,
+//! Amendment 15), `held` when the run may use it. The CLI decides with the engine's predicate
 //! (`bb_cpu_renode::held_eligible`) before any engine starts, and checks its
 //! cyclic classification against the kernel's plan before the first grant.
 //! A held run starts Renode fresh. The outputs are the same in either
@@ -232,18 +232,18 @@ usage: bb run --netlist <board.cir> --firmware <elf> --target <ref> --for <time>
                  $BB_RENODE_POOL when one is idle (`bb pool run`, ADR-004),
                  else start Renode fresh; off: always fresh. Never changes
                  the outputs
-  --renode-drive run-for (default), held or auto: how Renode is advanced.
-                 held (one-cell runs only: --max-quantum equal to
-                 --renode-quantum, or a feedback board with lookahead off;
-                 not with --gdb or a brown-out input; a held run never
-                 leases from the pool) runs one RUN_FOR per chunk of cells
-                 and holds Renode at every lattice point by External
-                 Control's time-elapsed callback; auto picks held when the
-                 run may use it. Never changes the outputs (ADR-003
-                 Amendment 13). A held run, auto's included, fails if
-                 something other than bb resets the machine (a firmware
-                 reset or a watchdog), which run-for completes: use
-                 --renode-drive run-for there
+  --renode-drive auto (default), held or run-for: how Renode is advanced.
+                 run-for runs one RUN_FOR per advance. held (one-cell runs
+                 only: --max-quantum equal to --renode-quantum, or a
+                 feedback board with lookahead off; not with --gdb or a
+                 brown-out input; a held run never leases from the pool)
+                 runs one RUN_FOR per chunk of cells and holds Renode at
+                 every lattice point by External Control's time-elapsed
+                 callback; auto picks held when the run may use it, else
+                 run-for. Never changes the outputs (ADR-003 Amendment 13).
+                 A held run, auto's included, fails if something other than
+                 bb resets the machine (a firmware reset or a watchdog),
+                 which run-for completes: use --renode-drive run-for there
   --uart-log     on (default) or off: on the nRF52840, every line the firmware
                  writes to UARTE0/1 becomes an info log record at the time of
                  its last byte (ADR-008 D8)
@@ -408,12 +408,13 @@ fn parse_on_off(s: &str) -> Result<bool, String> {
 /// drive never changes the outputs.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum DriveChoice {
-    /// `run-for` (the default): one `RUN_FOR` per advance.
+    /// `run-for`: one `RUN_FOR` per advance.
     RunFor,
     /// `held`: Renode's held drive; refused before any engine starts and
     /// before any output is written when the run may not use it.
     Held,
-    /// `auto`: `held` when the run may use it, else `run-for`.
+    /// `auto` (the default since held step 3, ADR-003 Amendment 15):
+    /// `held` when the run may use it, else `run-for`.
     Auto,
 }
 
@@ -583,7 +584,7 @@ fn parse_args(args: &[String]) -> Result<RunArgs, String> {
     let mut adc_push = AdcPush::OnChange;
     let mut uart_log = true;
     let mut renode_pool = true;
-    let mut renode_drive = DriveChoice::RunFor;
+    let mut renode_drive = DriveChoice::Auto;
     let mut gdb = None;
     let mut gdb_wait = None;
     let mut inspect = None;
@@ -3212,8 +3213,9 @@ mod tests {
         let mut wo = v.clone();
         wo.extend(["--gdb-wait".into(), "on".into()]);
         assert!(parse_args(&wo).is_err(), "--gdb-wait without --gdb");
-        // ADR-003 Amendment 13: --renode-drive, run-for by default.
-        assert_eq!(a.renode_drive, DriveChoice::RunFor);
+        // ADR-003 Amendment 13: --renode-drive, auto by default since held
+        // step 3 (Amendment 15).
+        assert_eq!(a.renode_drive, DriveChoice::Auto);
         for (s, d) in [
             ("run-for", DriveChoice::RunFor),
             ("held", DriveChoice::Held),

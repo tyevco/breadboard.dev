@@ -131,15 +131,20 @@ added one step, which runs right after `ec-reconnect`:
     `--renode-drive auto` drives a one-cell run held, keeps the spike's
     default run (10 ms grants) on `RUN_FOR`, and keeps W1 and W2 on
     `RUN_FOR` with its reason, since they bind a brown-out input; on
-    these three an explicit `held` is refused before any output. Every
-    Renode starts fresh (a held run never leases from the pool).
+    these three an explicit `held` is refused before any output. The
+    same selection holds with no `--renode-drive` at all, since `auto` is
+    `bb run`'s default (ADR-003 Amendment 15). Every Renode starts fresh
+    (a held run never leases from the pool).
 
 ## Pooled or fresh: `POOL=0`
 
 `make test` and the gate targets run on a **warm Renode pool** by default
 (ADR-004 Part B): each `bb run` leases a pre-warmed Renode process instead of
 starting one. A run that finds no idle process starts Renode fresh, and the
-outputs are the same either way (`make pool-equiv` checks this).
+outputs are the same either way (`make pool-equiv` checks this). A one-cell
+reference that runs in Renode's held drive, as `bb run`'s default (`auto`)
+drives one where it may, never leases: it starts Renode fresh, so its drive
+depends only on its arguments (ADR-003 Amendments 13 and 15).
 
 ```sh
 make test              # on a warm pool (POOL_SLOTS, default 5)

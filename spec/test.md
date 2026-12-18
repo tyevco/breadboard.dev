@@ -82,7 +82,9 @@ Every path is relative to the test file. Unknown keys are errors.
   equal the reference's. When no grant of the case is longer than one
   lattice cell, the partitions coincide and `test.json` calls the
   comparison `"consistency"`, otherwise `"equivalence"`. The reference
-  takes the case's `renode_drive` (ADR-003 Amendment 13).
+  takes the case's `renode_drive` (ADR-003 Amendment 13); a case without
+  one names no drive, so its runs take `bb run`'s default, `auto`, and a
+  reference that may run held does (ADR-003 Amendment 15).
 - **`same_as = "<case>"`**: `nets.csv`, `nets.vcd` and `events.jsonl`
   byte-identical to that case's (an engine order, a pool). The named case
   may not have a `same_as` itself.

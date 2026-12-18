@@ -775,10 +775,11 @@ whether a run completes or fails with `NoProgress`, ADR-015 D1;
 `bb run --ngspice-lattice-snap off`, ngspice's step clamp before the
 lattice snap, kept to reproduce the SAADC stall (ADR-015 Amendment 4), and
 absent otherwise; `renode_drive`: `"held"`, only for a run in Renode's
-held drive (`bb run --renode-drive`, ADR-003 Amendment 13), recorded so
-that a reference can be traced to the drive that made it, and absent
-otherwise; with `--gdb` also `gdb` and `gdb_wait`); `debug`, `true` for a
-run with a debugger attached (`bb run --gdb`, ADR-008 D10 and Amendment 7)
-and absent otherwise: a debug run is never compared against a reference; and
-`versions`. `bb run` flags a view whose provenance is `estimated` or
+held drive (`bb run --renode-drive held`, or `auto`, the default since
+ADR-003 Amendment 15, on a run that may use it; ADR-003 Amendment 13),
+recorded so that a reference can be traced to the drive that made it, and
+absent otherwise; with `--gdb` also `gdb` and `gdb_wait`); `debug`, `true`
+for a run with a debugger attached (`bb run --gdb`, ADR-008 D10 and
+Amendment 7) and absent otherwise: a debug run is never compared against a
+reference; and `versions`. `bb run` flags a view whose provenance is `estimated` or
 `agent_generated` in its summary.
