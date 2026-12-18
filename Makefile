@@ -140,7 +140,7 @@ TEST_STEPS := measure-lock-test cargo-test spike determinism golden feedback fee
               nrf-feedback adc adc-order adc-model nrf-saadc-model nrf-power-model nrf-pwm-model \
               device-smoke multi-producer adc-kicad dms-rail-test dms-vsense-test dms-home-test \
               bench-test assert-test ec-reconnect packages pi-static-test pi-glue-test pi-idd-test \
-              gdb-test inspect-api vscode-templates dms-system dms-e1-system-test dms-w1-test dms-w2-test \
+              gdb-test vscode-templates dms-system dms-e1-system-test dms-w1-test dms-w2-test \
               registry-test limits-test docs-sync
 TEST_SKIP ?=
 pooled-test:
@@ -1636,9 +1636,11 @@ gdb gdb-test: firmware bb
 # ADR-017: the board inspector (bb run --gdb <port> --inspect <port>), on copies of E1's project
 # (dms_rail.sh prepare's files plus the main board's seven .kicad_sch sheets) in $(INSPECT_WORK)-api
 # and -test (scripts/inspect_test.py; fetches at a stop from GDB's shell, scripts/inspect_fetch.py).
-# make inspect-api (G4, in make test): five E1 runs in parallel. Passivity: --inspect without a stop
-# gives the four committed ok-cold hashes and every file of --out equal to the run without it, while
-# a client reads snapshot.json in a tight loop; a breakpoint session (regulator_disable, then
+# make inspect-api (G4; the nightly tier, NIGHTLY_STEPS, by ADR-017 approver decision 3: over its
+# +30 s make test budget on a 4-CPU host, median 35.7 s, until it is measured on the baseline host):
+# five E1 runs in parallel. Passivity: --inspect without a stop gives the four committed ok-cold
+# hashes and every file of --out equal to the run without it, while a client reads snapshot.json in
+# a tight loop; a breakpoint session (regulator_disable, then
 # regulator_enable) with and without --inspect gives the same files; at each stop the snapshot is
 # settled, the halt and PC are GDB's, every analog value equals the reference run's nets.csv at t_a
 # to the uV, the MCU levels and the pending CPU edges are the run's pin_edge records, every pin has a
@@ -1776,12 +1778,14 @@ workflows-check:
 
 # Phase 2 H6 (ADR-015 D11, Amendment 5): the nightly tier, by name. The `fresh` job (make test
 # POOL=0, the slowest CI PR job before H6), make ec-long, make ngspice-stall (H1's timing gate),
-# the full make dms-home (E3) and the full make dms-vsense (E2); .github/workflows/nightly.yml runs
-# the same targets, one job each. Every step runs even when an earlier one failed; their wall times
-# go to $(NIGHTLY_TIMING) and make nightly fails if any step did. A nightly failure blocks the
-# next milestone merge (D11). make test's dms-*-test targets stay in the PR tier.
+# the full make dms-home (E3), the full make dms-vsense (E2) and make inspect-api (the board
+# inspector's G4, over its make test budget: ADR-017 approver decision 3);
+# .github/workflows/nightly.yml runs the same targets, one job each. Every step runs even when an
+# earlier one failed; their wall times go to $(NIGHTLY_TIMING) and make nightly fails if any step
+# did. A nightly failure blocks the next milestone merge (D11). make test's dms-*-test targets stay
+# in the PR tier.
 NIGHTLY_TIMING ?= out/nightly-timing.tsv
-NIGHTLY_STEPS  ?= nightly-fresh ec-long ngspice-stall dms-home dms-vsense
+NIGHTLY_STEPS  ?= nightly-fresh ec-long ngspice-stall dms-home dms-vsense inspect-api
 .PHONY: nightly nightly-fresh
 nightly:
 	@mkdir -p $(dir $(NIGHTLY_TIMING)) && : > $(NIGHTLY_TIMING)

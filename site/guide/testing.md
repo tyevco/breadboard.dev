@@ -114,25 +114,6 @@ order they run in):
     the CLI reference, every `make test` step in this list and in the
     README.
 
-The board inspector (ADR-017, after Phase 2's technical exit) added one
-step, which runs right after `gdb-test`:
-
-33. **`inspect-api`**: `bb run --gdb --inspect` on E1, over HTTP (see
-    [Inspect the board at a breakpoint](./debugging#inspect-the-board-at-a-breakpoint)).
-    With no debugger stop the inspector is passive: the committed ok-cold
-    hashes, and every output file equal to the same run without
-    `--inspect`, while a client reads the snapshot in a tight loop. At
-    two breakpoints, every value equals the reference run's `nets.csv` at
-    the circuit's time to the µV, the halt, the PC and the pending CPU
-    changes are checked against GDB and the run's `pin_edge` records, the
-    colours against the assertions, and the same session without
-    `--inspect` gives the same files. Its local companion, `make
-    inspect-test`, adds the page in headless Chromium (Playwright, not
-    installed by `make setup`) with screenshots, a deliberately violated
-    assertion, the wrong-order negative control, an attach halt and five
-    repeats; `make stop-view-test` checks the CPU engine's stop view with
-    Renode and GDB alone.
-
 ## Pooled or fresh: `POOL=0`
 
 `make test` and the gate targets run on a **warm Renode pool** by default
@@ -197,9 +178,28 @@ clippy, packages, `make test` without `cargo-test`), `cargo-test`
 
 `.github/workflows/nightly.yml` is the nightly tier: once a day on `main`
 (and by hand), one job each for `make test POOL=0` (the `fresh` job),
-`make ec-long`, `make ngspice-stall`, `make dms-home` and `make dms-vsense`.
-`make nightly` runs the same locally. A nightly failure blocks the next
-milestone merge.
+`make ec-long`, `make ngspice-stall`, `make dms-home`, `make dms-vsense`
+and `make inspect-api`. `make nightly` runs the same locally. A nightly
+failure blocks the next milestone merge.
+
+`make inspect-api` is the board inspector's gate (ADR-017): `bb run --gdb
+--inspect` on E1, over HTTP (see
+[Inspect the board at a breakpoint](./debugging#inspect-the-board-at-a-breakpoint)).
+With no debugger stop the inspector is passive: the committed ok-cold
+hashes, and every output file equal to the same run without `--inspect`,
+while a client reads the snapshot in a tight loop. At two breakpoints,
+every value equals the reference run's `nets.csv` at the circuit's time
+to the µV, the halt, the PC and the pending CPU changes are checked
+against GDB and the run's `pin_edge` records, the colours against the
+assertions, and the same session without `--inspect` gives the same
+files. It took a median of 35.7 s on a 4-CPU host, over its `make test`
+budget of 30 s, so it runs in the nightly tier until it is measured on
+the baseline host (ADR-017, approver decision 3). Its local companion,
+`make inspect-test`, adds the page in headless Chromium (Playwright, not
+installed by `make setup`) with screenshots, a deliberately violated
+assertion, the wrong-order negative control, an attach halt and five
+repeats; `make stop-view-test` checks the CPU engine's stop view with
+Renode and GDB alone.
 
 `.github/workflows/docs.yml` builds this site and deploys it to GitHub Pages
 on a push to `main` that touches `site/`, `docs/`, `spec/` or `README.md`.

@@ -377,7 +377,7 @@ the halt's reason, virtual time, PC and symbol. `bb` prints the address
 See [Inspect the board at a breakpoint](https://tyevco.github.io/breadboard.dev/guide/debugging#inspect-the-board-at-a-breakpoint).
 
 ```sh
-make inspect-api    # in make test: passive without a stop, and two breakpoints checked over HTTP
+make inspect-api    # nightly tier: passive without a stop, and two breakpoints checked over HTTP
 make inspect-test   # local (Playwright and Chromium): the page at each stop, with screenshots
 ```
 
@@ -584,13 +584,6 @@ The run writes these files to `out/spike/`:
     against local fixtures), `make limits-test` (package limits as
     automatic assertions, ADR-009 D3) and `make docs-sync` (the quickstart
     page, the CLI reference and these lists in step with the code).
-12. `make inspect-api` (ADR-017, the board inspector): `bb run --gdb
-    --inspect` on E1. Without a debugger stop every output file equals the
-    run without `--inspect` and the committed hashes; at two breakpoints
-    the served values equal the reference run's `nets.csv` at the
-    circuit's time to the µV, and the halt, the pending CPU changes and
-    the colours are checked against GDB, the `pin_edge` records and the
-    assertions.
 
 The example boards take their MCU and its pin models from component
 packages (`packages/`, `spec/package.md`): `*bb part U1
@@ -605,7 +598,18 @@ gate of the open-loop variant), `make lookahead-inert` and
 job, and `make adc-equiv` (the ADC gates) and `make plugin-scope` in
 another. The nightly tier (Phase 2 H6, ADR-015 D11: `make nightly`, the
 `nightly` workflow) runs `make test POOL=0`, `make ec-long`,
-`make ngspice-stall`, `make dms-home` and `make dms-vsense`.
+`make ngspice-stall`, `make dms-home`, `make dms-vsense` and
+`make inspect-api`.
+
+`make inspect-api` (ADR-017, the board inspector) runs `bb run --gdb
+--inspect` on E1. Without a debugger stop every output file equals the
+run without `--inspect` and the committed hashes; at two breakpoints the
+served values equal the reference run's `nets.csv` at the circuit's time
+to the µV, and the halt, the pending CPU changes and the colours are
+checked against GDB, the `pin_edge` records and the assertions. It took
+a median of 35.7 s on a 4-CPU host, over its `make test` budget of 30 s,
+so it runs in the nightly tier until it is measured on the baseline host
+(ADR-017, approver decision 3).
 
 ## Feedback example
 

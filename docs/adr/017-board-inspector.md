@@ -1,12 +1,16 @@
 # ADR-017: The board inspector (`bb run --inspect`)
 
-- **Status:** Proposed (2026-12-18), revised the same day after two
-  reviews ("Review notes" at the end). The human approver decides.
-  Written before implementation: D3 and D4 add state to the GDB proxy and
-  to the Renode engine, D5 adds analog outputs to a debug run, D6 adds a
-  defaulted method to the kernel's `NetSampler` trait, and D10 opens a new
-  local listener. Each of them must be shown not to change a result before
-  it is built.
+- **Status:** Accepted (2026-12-18; see "Approver decisions
+  (2026-12-18)"). Proposed 2026-12-18, revised the same day after two
+  reviews ("Review notes" at the end). Written before implementation: D3
+  and D4 add state to the GDB proxy and to the Renode engine, D5 adds
+  analog outputs to a debug run, D6 adds a defaulted method to the
+  kernel's `NetSampler` trait, and D10 opens a new local listener. Each of
+  them must be shown not to change a result before it is built.
+  Implemented with the departures of Amendment 1. Seven questions keep
+  their defaults. Question 3's default changes: `make inspect-api` (G4)
+  runs in the nightly tier, not in `make test`, until it is measured on
+  the baseline host (approver decision 3).
 - **Part of:** a user request after Phase 2's technical exit (measured
   2026-11-17 at f91d025). It is not a milestone of `docs/phase2-plan.md`.
 - **Builds on:**
@@ -36,9 +40,10 @@
   exchange's records are written, and no engine can see it. Whether a new
   read on the sampler is a change to the spec is the approver's ruling
   (question 7); if it is ruled one, implementation stops and the spec
-  change gets its own amendment first. (Amendment 1: the `bbcore` pieces
-  were built before the ruling, which is still open; the change is not
-  merged until it is given.)
+  change gets its own amendment first. (Approver decision 7, 2026-12-18:
+  the read is not a change to `spec/time-grant.md`, so `spec/` does not
+  change. The `bbcore` pieces, built before the ruling, stay as they are;
+  Amendment 1.)
 - **Evidence:** the inspector mapping pass of 2026-12-18, read-only on
   the repository at 3be30cf (the base of this worktree), in four reports
   with their runs:
@@ -215,6 +220,8 @@ option and record why.
    should, so that `make test` keeps the passivity gate and one real
    breakpoint stop. `make inspect-test` is the task's end-to-end test,
    local only; `make inspect-api` is its HTTP half, in `make test`.
+   *(Changed by approver decision 3: over its budget, `make inspect-api`
+   runs in the nightly tier until it is measured on the baseline host.)*
 6. **Which project the test runs.** The page report ran the committed
    project with `--image`, because `scripts/dms_rail.sh prepare` copies
    only the netlist. **Chosen: a copy (G4),** as the task asks, made like
@@ -1199,7 +1206,7 @@ session without it (B0).
 | G1 | Unit tests per module (below) | `cargo-test` |
 | G2 | The renderer golden: the seven pages of E1's main board, each SVG's sha256 equal to `tests/golden/schematic/dms-main.sha256`; the cross-check counts | `cargo-test` |
 | G3 | The mirror rule: the orientation fixture. No vendored sheet mirrors a symbol and `kicad-cli` is not on this host, so the rule's independent confirmation by KiCad stays an open point | `cargo-test` |
-| G4 | `make inspect-api`: passivity, a breakpoint session checked over HTTP and against the same session without `--inspect`, the listener | `make test` |
+| G4 | `make inspect-api`: passivity, a breakpoint session checked over HTTP and against the same session without `--inspect`, the listener | the nightly tier (approver decision 3; proposed: `make test`) |
 | G5 | `make inspect-test`: the end-to-end test with the page in Chromium, the negative control, an attach halt, repeats | local only |
 | G6 | `make gdb-test` (in `make test`) and `make gdb` unchanged: `--gdb` without `--inspect` sends the same packets | `make test`; CI |
 | G7 | `make stop-view-test`: the CPU stream's own end-to-end test, Renode and GDB with no CLI | local only |
@@ -1292,9 +1299,10 @@ session without it (B0).
     because `bb-cli` is a binary crate and `cli/tests` can only run `bb`;
   - the option refusals, the memory bound included.
 
-**G4, `make inspect-api`** (`scripts/inspect_test.py api`, in `make
-test`). Two copies of the E1 project in `$(BB_SCRATCH)/bb-inspect`, made
-like `scripts/dms_rail.sh prepare` (`proj-ok`, `proj-wrong`) plus the main
+**G4, `make inspect-api`** (`scripts/inspect_test.py api`, proposed for
+`make test`; in the nightly tier by approver decision 3). Two copies of
+the E1 project in `$(BB_SCRATCH)/bb-inspect`, made like
+`scripts/dms_rail.sh prepare` (`proj-ok`, `proj-wrong`) plus the main
 board's seven `.kicad_sch` files, each image recorded with `bb flash`.
 `A` below is `--assert asserts/e1.toml --assert asserts/e1-rails.toml`,
 and `N` is one `--probe net:<name>` for every net of the bench's
@@ -1424,12 +1432,17 @@ with it on.
   most **+5 s** (the renderer's seven pages and the unit tests, about
   1 s; no Renode test is added to `cargo-test`). The milestone's commit
   records both, measured, in AGENTS.md's budget table, and the full
-  gate's wall time.
+  gate's wall time. (Approver decision 3: `inspect-api` measured a median
+  35.7 s on a 4-CPU host, over its +30 s, so it is in the nightly tier
+  until it is measured on the baseline host; the `cargo-test` additions
+  stay in `make test`.)
 - **Local only:** `make inspect-test` (Chromium; about 2 min with the
   repeats) and `make stop-view-test` (Renode and GDB on the spike).
   Playwright is not in `make setup` or CI.
 - **CI:** `inspect-api` runs in the `test` job with `make test`;
   `gdb-multiarch` is already installed by `make setup`. No new job.
+  (Approver decision 3: it is a job of the nightly workflow instead,
+  `.github/workflows/nightly.yml`, and a step of `make nightly`.)
 
 ## Docs
 
@@ -1460,6 +1473,10 @@ with it on.
   `asserts/e1-rails.toml`), and the budget row.
 - `make docs-sync` checks the usage block, the CLI reference and the test
   steps; it must stay green.
+- (Approver decision 3: `inspect-api` is not a `make test` step, so
+  `site/guide/testing.md` and the README name it with the nightly tier,
+  not among the steps of `make test`; AGENTS.md's targets table, its
+  "Gate budgets" and the budget row say the same.)
 
 ## Rejected alternatives
 
@@ -1529,16 +1546,19 @@ with it on.
 
 Question 7 must be answered before stream C changes `bbcore`; the rest
 of the work does not wait for it. (Amendment 1: stream C built the
-`bbcore` pieces before the ruling; the ruling is still open, and the
-amendment states what follows from either answer.) **Defaults (apply unless the approver
-objects):**
+`bbcore` pieces before the ruling. Approver decision 7 answers it: the
+read is not a change to the spec, so the pieces stay.) The approver's
+answers to all eight are "Approver decisions (2026-12-18)" below.
+**Defaults (apply unless the approver objects):**
 
 1. **A token in the path** (D10). Recommended: yes. It costs a long URL;
    without it any local user could read the board while a run lasts.
 2. **`--inspect` requires `--gdb`** (D1). A live view without a debugger
    is the later viewer panel's question.
 3. **`inspect-api` in `make test`** (G4, about +30 s), the browser test
-   and the engine-level stop view test local only (G5, G7).
+   and the engine-level stop view test local only (G5, G7). *(Changed by
+   approver decision 3: `inspect-api` is in the nightly tier until it is
+   measured on the baseline host; G5 and G7 stay local only.)*
 4. **Three colours and two glyph marks** (D8), as the user asked, instead
    of a fourth colour for "failed earlier".
 5. **State reads in breakpoint, watchpoint and step epochs** (D3), in
@@ -1552,9 +1572,58 @@ objects):**
    `on_window`, and the read is invisible to every engine. If the
    approver rules it a spec change, implementation stops and the change
    to the spec gets its own amendment first, as the task requires.
+   *(Accepted by approver decision 7: not a spec change. The `bbcore`
+   pieces built before the ruling stay, Amendment 1.)*
 8. **A committed rails assertion file for E1**
    (`asserts/e1-rails.toml`, D8), read only by the inspector's gates and
    docs, so that the demonstration colours more than one net.
+
+## Approver decisions (2026-12-18)
+
+The human approver accepted this ADR on 2026-12-18 by asking to continue
+with its recommendations. The answers below resolve the numbered
+"Questions for the approver" above and are binding on the implementation.
+Seven take their default as written. Question 3's default changes,
+because the step was measured over its budget (Amendment 1, "Budgets").
+
+1. **A token in the path** (D10). Accepted: every route is under the
+   per-run token, and a request without it gets a 404 that discloses
+   nothing.
+2. **`--inspect` requires `--gdb`** (D1). Accepted. A live view without a
+   debugger stays the later viewer panel's question.
+3. **`make inspect-api` runs in the nightly tier, not in `make test`**
+   (G4). The default put it in `make test` at about +30 s. Measured as a
+   `make test` step on a warm pool, under the measurement lock, on a
+   4-CPU host, it took 31.1, 35.7 and 38.3 s (N = 3, median 35.7 s,
+   19 % over its +30 s budget; Amendment 1). AGENTS.md's rule moves a
+   gate over its budget to the nightly tier, and the target does not
+   move: `make inspect-api` is a step of `NIGHTLY_STEPS` (`make nightly`)
+   and a job of `.github/workflows/nightly.yml`. It stays there until it
+   is measured on the baseline host (an idle ext4 worktree, under the
+   lock). If it is within +30 s there, a later change may return it to
+   `make test` with that measurement recorded in AGENTS.md's budget
+   table. `make inspect-test` (G5) and `make stop-view-test` (G7) stay
+   local only, as the default said, and the `cargo-test` additions (G1,
+   G2, G3) stay in `make test`.
+4. **Three colours and two glyph marks** (D8). Accepted: green (`in`),
+   red (`out`) and grey (none), with `!` for a failure earlier in the
+   window and `~` for a `settle` instance before its deadline.
+5. **State reads in breakpoint, watchpoint and step epochs** (D3).
+   Accepted, in runs that are already marked, repeated while the CPU
+   sleeps.
+6. **No node filter in this build** (D5). Accepted: every in-scope node
+   is saved, the estimate is printed, and a run whose estimate exceeds
+   2048 MB is refused.
+7. **`NetSampler::assertions` is not a change to `spec/time-grant.md`**
+   (D6, "Normative changes"). Accepted: the read-only `bbcore` accessors,
+   `NetSampler::assertions` and `Assertions::expectations`, leave
+   Exchange step 5 calling only `on_window`, and no `spec/` file
+   changes. The `bbcore` pieces that stream C built before the ruling
+   stay as they are (Amendment 1).
+8. **A committed rails assertion file for E1**
+   (`asserts/e1-rails.toml`, D8). Accepted, read only by the inspector's
+   gates and docs. As built it holds `3V3-VDD` and `VSYS-VIN`;
+   `VSENSE-AIN` comes when its datasheet section is cited (Amendment 1).
 
 ## Interfaces
 
@@ -2492,10 +2561,10 @@ a review of the uncommitted change. No `spec/` file, no protocol message,
 no record and no output file changes. The SVGs, and so
 `tests/golden/schematic/`, do not change.
 
-**Question 7 is still open, and the `bbcore` pieces exist.** The text says
-that question 7 must be answered before stream C changes `bbcore`. Stream
-C built the four pieces before the ruling, under default 7: the defaulted
-`NetSampler::assertions` (`bbcore/src/probe.rs`), the field
+**Question 7, and the `bbcore` pieces built before its ruling.** The text
+says that question 7 must be answered before stream C changes `bbcore`.
+Stream C built the four pieces before the ruling, under default 7: the
+defaulted `NetSampler::assertions` (`bbcore/src/probe.rs`), the field
 `WindowSampler.assertions` (`bbcore/src/scheduler.rs`), and
 `Assertions::expectations` with `Expectation` and `ExpectState`, and the
 private `State.verdict` (`bbcore/src/assert.rs`). They are what D6 and D8
@@ -2503,7 +2572,8 @@ describe: step 5 still calls only `on_window`, the evaluator is borrowed
 immutably after the exchange's records are written, `expectations` is a
 pure read, `verdict` is read only by it, and `bbcore/tests/scheduler.rs`
 shows the records, `nets.csv` and `nets.vcd` byte-identical with and
-without an observer. The change is not merged until the approver rules:
+without an observer. This amendment first said that the change would not
+merge until the approver ruled, with two outcomes:
 
 - if the approver rules that the read is not a change to
   `spec/time-grant.md`, the ruling is recorded here and nothing else
@@ -2515,6 +2585,12 @@ without an observer. The change is not merged until the approver rules:
   coloured. The colour checks of G4 and G5 cannot pass without the
   evaluator, so they would wait for the spec change with it; no other
   part of the inspector depends on the four pieces.
+
+**The ruling (approver decision 7, 2026-12-18).** The read is not a
+change to `spec/time-grant.md`, the first outcome above. The ruling is
+recorded here and nothing else changes: the four `bbcore` pieces stay as
+built, no `spec/` file changes, and the colours come from the run's own
+evaluator, as D6 and D8 describe. The second outcome does not apply.
 
 **Sheets are routed by their position (D9, D10, D11; Interfaces E and
 F).** KiCad's page number is free text: it can be missing (the reader
@@ -2623,13 +2699,16 @@ that could not fail; they are replaced:
 where it has not been measured. On a 4-CPU host, as a `make test` step on
 a warm pool and under the measurement lock, N = 3: 31.1, 35.7 and 38.3 s
 (median 35.7 s, 19 % over; the five E1 runs share four CPUs, and P1, with
-the tight-loop client, is the long pole). The change does not merge
-before the step is measured on the baseline host under the lock; if it
-takes more than 30 s there, it moves to the nightly tier, as AGENTS.md's
-budget rule says, and question 3's default changes with it. The
-`cargo-test` addition is within its +5 s: the renderer's tests 0.29 s,
-the CLI's `inspect::` tests 1.25 s (1 s of it the shutdown test's grace
-for an idle connection), and under 0.1 s for the rest.
+the tight-loop client, is the long pole). This amendment first said that
+the change would not merge before the step was measured on the baseline
+host under the lock, and that it would move to the nightly tier if it
+took more than 30 s there. Approver decision 3 (2026-12-18) moved it to
+the nightly tier on this measurement instead, until it is measured on
+the baseline host, so the change does not wait for that measurement, and
+`make test` gains no step from it. The `cargo-test` addition is within
+its +5 s: the renderer's tests 0.29 s, the CLI's `inspect::` tests
+1.25 s (1 s of it the shutdown test's grace for an idle connection), and
+under 0.1 s for the rest.
 
 **Docs.** The AGENTS.md repo map now lists `cli/src/inspect/`, the new
 `bb-kicad` modules, `tests/golden/schematic/` and

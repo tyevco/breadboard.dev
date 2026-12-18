@@ -233,11 +233,11 @@ A session with breakpoints gives the same files with and without it.
 nothing to `--out` or into the project. When the run ends, the summary
 says how many requests it answered, and the server stops.
 
-Its gates: `make inspect-api` (in `make test`) checks this passivity, two
-breakpoint stops on E1 over HTTP and the listener's rules; `make
-inspect-test` (local: it needs Playwright with Chromium, which `make
-setup` does not install) loads this page in headless Chromium at each
-stop, with screenshots, a deliberately violated assertion
+Its gates: `make inspect-api` (in the nightly tier) checks this
+passivity, two breakpoint stops on E1 over HTTP and the listener's rules;
+`make inspect-test` (local: it needs Playwright with Chromium, which
+`make setup` does not install) loads this page in headless Chromium at
+each stop, with screenshots, a deliberately violated assertion
 (`tests/inspect/e1-red.toml`), the wrong-order firmware's negative
 control, an attach halt and repeats.
 

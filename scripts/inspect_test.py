@@ -2,7 +2,7 @@
 """The board inspector's gates (ADR-017 G4, G5): `bb run --gdb --inspect`.
 
     inspect_test.py api  --bb BB --gdb GDB --out DIR --work DIR
-        (make inspect-api, in make test)
+        (make inspect-api, in the nightly tier: ADR-017 approver decision 3)
     inspect_test.py test --bb BB --gdb GDB --out DIR --work DIR
                          [--repeats N] [--screens DIR] [--node NODE]
         (make inspect-test, local only: Playwright and Chromium)
