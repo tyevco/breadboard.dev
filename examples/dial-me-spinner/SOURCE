@@ -12,7 +12,10 @@
 # method      git archive <commit> <paths> | tar -x; bytes unchanged
 # licence     vendored by approver decision A (plan Q2): distributed with
 #             breadboard.dev under its licence (Apache-2.0). dial-me-spinner
-#             itself carries no LICENSE file at either commit.
+#             itself carries no LICENSE file at either commit. The two
+#             .kicad_pcb layouts (the board inspector's PCB view, ADR-017
+#             Amendment 3) are vendored the same way; that amendment records
+#             the approver's word on them.
 # suite       hardware/sim at the reference commit is not vendored; it is
 #             re-run from a git archive export by scripts/dms_suite.sh, and
 #             its results are in suite/results.json. The one migrated suite
@@ -35,9 +38,11 @@ e3fa85122c1aa8351a5c1399eba52b31f2112138b2b3cf049b3d1ea3db4f0106  kicad/main/det
 ef66da2a194c2a9f0a8a951e79953555a6f73110c8a57a2cf3bcf18481e5f4dd  kicad/main/sensors.kicad_sch  6854d25e0fde9b5d60da07b2c2b6183fd36dfc5a:hardware/kicad/main/sensors.kicad_sch
 be5c9f041c3aa67c3c596344f2cd0b9f8d2eb68f8d5b231c112bf2af8f817905  kicad/main/sym-lib-table  6854d25e0fde9b5d60da07b2c2b6183fd36dfc5a:hardware/kicad/main/sym-lib-table
 5a8b18011e08896f8183713c1c192c486512695b3c358599c4ee5e0e6e271457  kicad/main/lib/dial_spinner.kicad_sym  6854d25e0fde9b5d60da07b2c2b6183fd36dfc5a:hardware/kicad/main/lib/dial_spinner.kicad_sym
+23148160ab3a1d57731d2e94547bb4e29e66879b86dba157efb60d7d160ee7fd  kicad/main/dial-me-spinner-main.kicad_pcb  6854d25e0fde9b5d60da07b2c2b6183fd36dfc5a:hardware/kicad/main/dial-me-spinner-main.kicad_pcb
 b41575fc22b42587b25e6bfe4f6f5757827b82a482bee519529eff35a8cb3edf  kicad/base/dial-me-spinner-base.net  6854d25e0fde9b5d60da07b2c2b6183fd36dfc5a:hardware/kicad/base/dial-me-spinner-base.net
 a3705155a86a4973c96a9f6e33774186fce2817d8234d2eca283c46e6fe61066  kicad/base/dial-me-spinner-base.kicad_pro  6854d25e0fde9b5d60da07b2c2b6183fd36dfc5a:hardware/kicad/base/dial-me-spinner-base.kicad_pro
 359ee7aa8ecffb770778209b71b1ebea571684eaa070a98d28f23d9c944741ba  kicad/base/dial-me-spinner-base.kicad_sch  6854d25e0fde9b5d60da07b2c2b6183fd36dfc5a:hardware/kicad/base/dial-me-spinner-base.kicad_sch
+76c8b397eab5acc632715983eae67506c9300eb0634d0deaf822d03548a6fac8  kicad/base/dial-me-spinner-base.kicad_pcb  6854d25e0fde9b5d60da07b2c2b6183fd36dfc5a:hardware/kicad/base/dial-me-spinner-base.kicad_pcb
 c3362a53229e1afa24f9f4fb2c404510b6efa5a448bf06a488bf44bd10be2c6f  kicad/base/base.kicad_sch  6854d25e0fde9b5d60da07b2c2b6183fd36dfc5a:hardware/kicad/base/base.kicad_sch
 be5c9f041c3aa67c3c596344f2cd0b9f8d2eb68f8d5b231c112bf2af8f817905  kicad/base/sym-lib-table  6854d25e0fde9b5d60da07b2c2b6183fd36dfc5a:hardware/kicad/base/sym-lib-table
 2e0072faa0a6ce348a76e3c519bfdac47be0bd10053d4592fb764fa2e9902d50  kicad/base/lib/dial_spinner.kicad_sym  6854d25e0fde9b5d60da07b2c2b6183fd36dfc5a:hardware/kicad/base/lib/dial_spinner.kicad_sym

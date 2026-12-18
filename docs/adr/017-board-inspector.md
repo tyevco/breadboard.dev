@@ -1118,7 +1118,8 @@ lists are in Interfaces.
 
 ### D13. Not built
 
-- **A PCB view.** The layout is not read.
+- **A PCB view.** The layout is not read. (Amendment 3: the PCB view,
+  proposed.)
 - **A VS Code panel.** The planned viewer panel (a webview, for example
   inside the extension ADR-016 D4 left for later) would read this ADR's
   three resources from the URL `bb` prints. ADR-016 D3's site viewer reads
@@ -2830,3 +2831,257 @@ Makefile's `NIGHTLY_STEPS`; `make workflows-check` now requires the two
 to name the same targets in the same order, with three edited copies of
 `nightly.yml` as its negative controls (a gap that predates this change,
 fixed in its own commit).
+
+### Amendment 3: the PCB view (proposed 2026-12-18)
+
+The approver asked for the layout view that D13 listed as not built
+(2026-12-18: a PCB view in the inspector, its pads coloured by voltage
+from each pad's own net). This amendment designs it. The inspector's
+outputs, records, `spec/` files, options and `make test` steps do not
+change. One point needs the approver's word before it is pushed: the
+vendoring of the two layouts (V below).
+
+**What it is.** The layout of each board, drawn from its `.kicad_pcb`
+as two static SVGs, the board seen from the front (`top`) and from the
+back (`bottom`). Each pad is linked to its pin, and each copper item
+(pad, track, via, zone fill) carries its board net. The page colours
+them from the same `snapshot.json` as the sheets. A pad of a part pin
+shows exactly what that pin's label shows on its sheet (D12), from the
+same function. A track, a via or a zone shows its net's value. D13's
+first item, "A PCB view. The layout is not read.", is replaced by this
+amendment; the rest of D13 stands.
+
+**V. The layouts (the approver's word needed).**
+`examples/dial-me-spinner/kicad/main/dial-me-spinner-main.kicad_pcb`
+(2 414 489 bytes) and `kicad/base/dial-me-spinner-base.kicad_pcb`
+(396 650 bytes) are vendored from the reference commit `6854d25` by
+`git archive`, bytes unchanged, like the schematics. Each has a line in
+`SOURCE` and an entry in `scripts/dms_vendor.sh`, and `make dms-source`
+checks them: 22 files, each equal to its `commit:path` in the
+dial-me-spinner repository. Phase 1 approver decision A (plan Q2) named
+the `.net`, `.kicad_sch` and `.kicad_pro` files only. **Question V:**
+may the two `.kicad_pcb` files be vendored under decision A's terms
+(distributed with breadboard.dev under Apache-2.0)? Until the approver
+answers, the commits stay local.
+
+**Where the layout comes from.** As D9 finds the schematic: the
+`x.kicad_pcb` next to the board's source, `kicad = "x.kicad_pro"` or
+`netlist = "x.net"`. No `bb.toml` key is added. A board without a
+layout has no layout tab and a note says why; a layout that does not
+read, has a version this `bb` refuses, or fails the cross-check below
+shows its reasons in place of the drawing. None of these fails the run.
+The layout is read at startup, before the run, like the sheets. It is
+not board content: `bb open` does not read it, and `board.bbm` and
+`bb.lock` do not change. `bb run` stays read-only on the project.
+
+**Reading (`bb-kicad`, `pcb.rs`).** The S-expression reader of the
+sheets reads the file:
+
+- **The version gate** (`check_pcb_version`): KiCad 9 (20241229) up to
+  KiCad 10 (20260206) are supported. KiCad 6 to 8 read with a warning
+  ("untested"). An older file is refused, and so is a newer one: each
+  newer KiCad needs its own amendment, as ADR-007 D2 says for netlists.
+- **Nets in both forms.** KiCad 10 writes `(net "GND")`; KiCad 9 writes
+  `(net 3 "GND")` and a net table. The name is the item's last string.
+  An item without a net, or with the empty name, has none.
+- **What is read.** The layer table (the copper layers in stack order);
+  the footprints (side, position, angle, the `Reference` property, the
+  pads and the Fab-layer graphics); the pads (number, type, shape, `at`,
+  size, layers including `*.Cu` and `F&B.Cu`, `roundrect_rratio`,
+  drill, net); the tracks (`segment`, and `arc` by its three points);
+  the vias; the copper zones' `filled_polygon`s (keepouts are skipped);
+  and the board outline (`Edge.Cuts` lines, arcs, circles, rectangles
+  and polygons, on the board and in footprints).
+- **What is not drawn.** Silkscreen, board text, dimensions, images,
+  custom pad primitives (their anchor shape is drawn), trapezoid deltas
+  and chamfers (drawn as rectangles). Each kind is listed once, with
+  its count, among the layout's warnings.
+- **Lengths and angles.** Lengths become integer nanometres. A length
+  with more than six decimals is a problem. Angles become integer
+  thousandths of a degree.
+
+**Geometry without trigonometry.** In the file, a pad's position is in
+its footprint's frame and its angle is in the board's frame. A
+back-side footprint is stored already flipped, so no mirror is applied
+to it. Both facts were measured before this amendment, and the copper
+self-check below gates them. The SVG keeps the file's numbers and lets
+the browser rotate:
+
+- a footprint is `<g transform="translate(x y) rotate(-a)">`;
+- a pad inside it is `<g transform="translate(px py) rotate(-(pa - a))">`;
+- a pad's value slot is counter-rotated by `rotate(pa)`, so its text
+  stands upright.
+
+SVG turns clockwise where KiCad turns counter-clockwise, hence the
+minus. Every number in the output comes from integer arithmetic:
+
+- the roundrect radius is `rratio x min(w, h)` in integers, rounded half
+  away from zero to 1 nm;
+- an arc's radius and flags come from its three points through IEEE 754
+  `+ - x / sqrt` (which round the same everywhere), rounded to 1 nm.
+
+No `sin`, `cos` or `atan2` reaches an output byte. Coordinates are
+written as exact decimal millimetres.
+
+**The SVGs.**
+
+- **Routes.** `pcb/<board>/top.svg` and `pcb/<board>/bottom.svg`
+  (`GET` and `HEAD`, the same token, `Host` check and headers as the
+  sheets; anything else is 404). They are rendered once at startup.
+- **The view box.** The outline's bounding box plus a 1 mm margin, or
+  the items' box when there is no outline.
+- **`top`** draws the copper layers from the back to the front (B.Cu,
+  inner layers in reverse stack order, F.Cu), then F.Fab and the
+  references.
+- **`bottom`** is the board seen from behind. It is mirrored about the
+  box's vertical centre line (`<g transform="matrix(-1 0 0 1 X 0)">`)
+  and draws from F.Cu to B.Cu, then B.Fab. Its value slots and
+  references carry `scale(-1 1)`, so their text reads left to right.
+- **Groups.** Each layer is a `<g class="layer" data-layer="F.Cu">`.
+  The classes are `outline`, `zone`, `trk`, `via`, `pad`, `hole`, `fab`
+  and `ref`, styled by the page (no `style` attribute or element, as in
+  D9).
+- **Copper nets.** Every copper item carries `data-net`: the board net
+  of its PCB net, which is the name the importer gives it (ADR-007 D7:
+  `<board>:<name>` in a project of more than one board). It is empty
+  when the item has no net or its net is not a board net.
+- **Pads.** A pad is `<g class="pad" id="..." data-pin="..."
+  data-net="..." data-ref="..." data-pad="...">` with its shape, its
+  hole and an empty value slot `<text class="pv">`. Its id is
+  `d-<board>-<ref>-<pad>`, each part escaped as in `pin_id` (D9). When a
+  (reference, pad number) pair occurs more than once on the board,
+  every occurrence gets `-<k>`, its 0-based place in file order (a
+  switch with two pads `1`). `data-pin` is the pin's D9 id when
+  `board.bbm`'s part has that pin, otherwise empty (mounting holes,
+  fiducials).
+- **References.** Each footprint's reference is a `<text class="ref">`
+  at its origin, upright.
+- **Bytes.** Items are written in file order within each layer group,
+  attributes in a fixed order, with no date, path or tool string. The
+  same file and parts give the same bytes on every host.
+
+**The cross-check** (`cross_check_pcb`, against the same `Parts` as
+D9). These are **problems**; any one of them means the layout is not
+drawn, and its reasons are listed on its tab:
+
+- a part's pad whose board net is not its pin's net;
+- a part's pad that has a net but whose number is not one of the part's
+  pins;
+- a part pin with no pad on a footprint of that part;
+- a part reference on more than one footprint.
+
+These are **warnings**:
+
+- a part with no footprint ("not on the layout");
+- a copper item whose PCB net is not a board net.
+
+A footprint that is not a part (a mounting hole, a fiducial, a logo) is
+drawn, and board.json counts it. On the two boards: main has 209
+footprints, 699 pads, 2 436 tracks, 366 vias, 84 fill polygons and 8
+footprints that are not parts (2 holes, 6 fiducials). Base has 25, 102,
+284, 123, 8 and 4. Neither has a problem or a warning beyond the
+undrawn kinds.
+
+**board.json.** Each board gains `pcb`. It is `null` without a layout,
+or else:
+
+`{"file", "drawn", "problems", "warnings", "views": [{"side": "top",
+"svg"}, {"side": "bottom", "svg"}], "w_nm", "h_nm", "footprints",
+"pads", "extra_footprints"}`
+
+`svg` is `null` when the layout is not drawn. board.json stays
+canonical JSON and static.
+
+**The page.**
+
+- **Tabs.** Each drawn board gets a tab "layout" after its sheets, with
+  a front/back switch.
+- **Status mode** (the default). A net's copper and a pin's pad take
+  the D12 status colours (the same `merge` of the net's and the pin's
+  states). Copper with no status is a neutral copper tone, never green
+  or red.
+- **Voltage mode.** One blue ramp from light (0 V) to dark (the scale's
+  top), in 13 bins. The top is the highest analog value on the board at
+  this snapshot, rounded up to 0.5 V, and the legend shows it. Ground
+  is 0 V. A digital-only net shows a hatch for its level (light 0, dark
+  1). No value is grey.
+- **Pads.** Each pad of a part pin goes through D12's `pinView`, so its
+  slot text, glyph, `data-uv`, `data-level`, `data-status`,
+  `data-marks` and `data-why` equal the pin's label on its sheet. Other
+  copper takes its net's value.
+- **Value text** shows when the view is at most 20 mm across, or with a
+  "values" switch.
+- **Highlighting.** Hovering or clicking a pad or a track highlights its
+  net's copper and shows D12's tooltip lines in the side panel. The net
+  list gains a "layout" link.
+- **Switches** for the board's copper layers (from its layer table),
+  Fab and the references. The inner layers start hidden.
+- **The legend.** In status mode, the status colours with their glyphs.
+  In voltage mode, the ramp with ticks in volts, the hatch and grey,
+  each named.
+- **Nothing new is needed.** No new resource kind beyond the two SVGs,
+  no dependency, and the CSP is unchanged (the hatch pattern is created
+  through the DOM).
+
+**Passivity and determinism.** The layout is read before the run and
+changes no output of it. `inspect-api`'s P0 now runs on a copy of the
+project that includes the layout and must still give the committed
+hashes. The SVG bytes are a pure function of the file and the parts.
+
+**Gates.**
+
+- **G1 (`cargo-test`, `bb-kicad`).**
+  - Unit tests in `pcb.rs`: the version gate, both net forms, every pad
+    shape and type, the id rule with repeated pads, the undrawn-kind
+    warnings, and the integer roundrect and arc arithmetic.
+  - A hand-written fixture, `importers/kicad/tests/fixtures/pcb/orient.kicad_pcb`:
+    one footprint at each of 0, 90, 180, 270 and -165 degrees on each
+    side, every pad shape, both net forms, an arc, a via and a zone,
+    with the expected SVG fragments.
+  - `importers/kicad/tests/pcb.rs` on the two vendored layouts: the
+    counts above, and the cross-check against each board's parts from
+    its vendored netlist (no problem).
+  - **The copper self-check**, in f64 in the test only. Every track
+    endpoint that lies within a pad on its layer lies within a pad of
+    its own net (none fails). The endpoints on no pad, via or track
+    number exactly main 4 and base 0 (GND stubs into the pour). Two
+    negative controls must fail it: the footprint rotation's sign
+    flipped (323 endpoints on another net's pad), and back-side
+    footprints mirrored again (211).
+  - The SVG goldens `tests/golden/pcb/dms-{main,base}.sha256` (both
+    views), with every pad id unique and every part pin's pad present
+    with its `data-pin`. `make pcb-golden-update` rewrites them, as
+    `schematic-golden-update` does the sheets'.
+- **G4 (`make inspect-api`, nightly).** board.json's `pcb` entry (drawn,
+  both views); both SVGs served with the token, 404 without it and for
+  an unknown side; the pad count and every pin's pad; and, at B's stops,
+  the snapshot's values on the pads' nets.
+- **G5 (`make inspect-test`, local).** At S's two stops, the top view in
+  both modes:
+  - every pad with a `data-pin` shows the same text, level and status as
+    that pin's label on its sheet;
+  - +3V3's pads and tracks are red at stop 1 (`e1-red.toml`);
+  - VLED's copper is in the ramp's lightest bin at stop 1 and at its
+    rail value at stop 2;
+  - the legend is drawn; values show when zoomed in;
+  - the bottom view is mirrored, and every value text is upright and
+    reads left to right (its screen matrix has no rotation or
+    reflection);
+  - there is no console error;
+  - screenshots: the whole board, top and bottom, in both modes, and a
+    detail of the LED rail's load switch and D101.
+
+  At W's stop, LED_DIN's pads are red.
+
+**Budgets.** `cargo-test` +2 s, `inspect-api` +2 s (the layout's read
+at startup, five runs), `inspect-test` +20 s; each is recorded as
+measured in AGENTS.md's budget table.
+
+**Docs.**
+
+- `site/guide/debugging.md`: the layout tab, its modes and legend.
+- AGENTS.md: `pcb-golden-update` in the targets table, the
+  `inspect-api` and `inspect-test` rows, and the repo map (`pcb.rs`,
+  `tests/golden/pcb/`, `tests/fixtures/pcb/`).
+
+`make docs-sync` is unaffected: no option or `make test` step changes.
