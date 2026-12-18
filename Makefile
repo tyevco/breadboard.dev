@@ -139,7 +139,7 @@ pooled-cargo-test:
 TEST_STEPS := measure-lock-test cargo-test spike determinism golden feedback feedback-order \
               nrf-feedback adc adc-order adc-model nrf-saadc-model nrf-power-model nrf-pwm-model \
               device-smoke multi-producer adc-kicad dms-rail-test dms-vsense-test dms-home-test \
-              bench-test assert-test ec-reconnect packages pi-static-test pi-glue-test pi-idd-test \
+              bench-test assert-test ec-reconnect held-equiv-test packages pi-static-test pi-glue-test pi-idd-test \
               gdb-test vscode-templates dms-system dms-e1-system-test dms-w1-test dms-w2-test \
               registry-test limits-test docs-sync
 TEST_SKIP ?=
@@ -661,7 +661,14 @@ pooled-adc-equiv: firmware bb
 # ec-reconnect (in `make test`): the one-cell references of examples/adc
 # (sampled ADC input, host port, GPIO outputs) and examples/feedback (GPIO
 # input SET_STATE) reconnecting every $(EC_MESSAGES) messages must give their
-# committed hashes. ec-long: the ADC board's one-cell reference over
+# committed hashes, every line (the whole events.jsonl). Since O0b held step 3
+# (ADR-003 Amendment 13, gate HG3) its legs are adc and feedback in the held
+# drive at K = 1000 and K = 100 (the held drive reconnects at chunk starts),
+# each with registrations = reconnects + 1 and one t = 0 hold, and feedback
+# run-for (the RUN_FOR reconnect path), five fresh Renodes, 4 at a time
+# (scripts/held_equiv.sh's ec set, checked by scripts/check_held_equiv.py).
+# Budget: +20 s net of the legs' own held saving against the two run-for legs
+# it had before. ec-long: the ADC board's one-cell reference over
 # $(EC_LONG_FOR) (it used to crash after 81 746 grants) must finish and equal
 # the lookahead run except grant records (scripts/ec_long.sh, about 2.5 min).
 EC_OUT      ?= out/ec-reconnect
@@ -669,17 +676,7 @@ EC_MESSAGES ?= 2000
 EC_LONG_FOR ?= 1500ms
 EC_LONG_OUT ?= out/ec-long
 ec-reconnect: firmware bb
-	rm -rf $(EC_OUT) && mkdir -p $(EC_OUT)
-	BB_RENODE_EC_MESSAGES=$(EC_MESSAGES) $(BB) run $(ADC_ARGS) --lookahead off --adc-push every \
-	    --out $(EC_OUT)/adc > $(EC_OUT)/adc.log 2>&1 || { tail -8 $(EC_OUT)/adc.log; exit 1; }
-	BB_RENODE_EC_MESSAGES=$(EC_MESSAGES) $(BB) run $(FEEDBACK_ARGS) --lookahead off \
-	    --out $(EC_OUT)/feedback > $(EC_OUT)/feedback.log 2>&1 || { tail -8 $(EC_OUT)/feedback.log; exit 1; }
-	grep 'External Control reconnected' $(EC_OUT)/adc.log $(EC_OUT)/feedback.log
-	cd $(EC_OUT)/adc && grep -v '"type":"grant"' events.jsonl > non-grant-records \
-	    && grep -v ' events.jsonl$$' $(CURDIR)/$(ADC_HASHES) | sha256sum -c
-	cd $(EC_OUT)/feedback && grep -v '"type":"grant"' events.jsonl > non-grant-records \
-	    && grep -v ' events.jsonl$$' $(CURDIR)/$(FEEDBACK_HASHES) | sha256sum -c
-	@echo "ec-reconnect: PASS (one-cell references identical with a reconnect every $(EC_MESSAGES) messages)"
+	EC_MESSAGES=$(EC_MESSAGES) bash scripts/held_equiv.sh $(BB) $(EC_OUT) ec
 ec-long: firmware bb
 	bash scripts/ec_long.sh $(BB) $(EC_LONG_OUT) -- $(subst --for $(ADC_FOR),--for $(EC_LONG_FOR),$(ADC_ARGS))
 # ADR-015 D5/G4 (Phase 2 H3): the External Control exposure gate. Renode
@@ -696,13 +693,14 @@ ec-exposure: firmware
 	    | tee out/ec-exposure.log | grep -E '^ec-exposure|^test result'; \
 	    test $${PIPESTATUS[0]} -eq 0
 
-# --- ADR-003 Amendment 13 (O0b, held step 1): the held Renode drive ---------
+# --- ADR-003 Amendment 13 (O0b, held steps 1 and 3): the held Renode drive ---
 # bb run --renode-drive auto|held|run-for (run-for is the default): a run whose every grant is one
 # lattice cell may drive Renode held, one RUN_FOR per chunk of K cells with Renode held at every
 # lattice point by External Control's time-elapsed callback and the exchange done while it is held.
 # A held run never leases from a pool (decision 13). Its engine and protocol tests (HG1) are in
 # cargo-test (engines/cpu-renode/tests/held.rs, held_drop.rs); rule 0's source scan is in
-# plugin-scope.
+# plugin-scope. The standing gate (held step 3) is in make test: make held-equiv-test (HG2, below)
+# and ec-reconnect's held legs (HG3, above).
 #
 # make held-equiv (HG4; the nightly tier: NIGHTLY_STEPS and nightly.yml; at most 10 min on the
 # baseline host): every committed one-cell reference that may run held (one cell, no --gdb, no #bor,
@@ -726,16 +724,34 @@ ec-exposure: firmware
 # directory). First the CLI's end-to-end drive tests that start Renode (cli/tests/renode_drive.rs,
 # its ignored tests: the spike's drives, a project's run.json, bb test's renode_drive; ADR-003
 # Amendment 14 moved them here from cargo-test, whose share of HG1's budget they exceeded on the
-# 4-CPU VM). scripts/held_equiv.sh (the cases; HELD_EQUIV_JOBS, HELD_EQUIV_ONLY) and
+# 4-CPU VM). scripts/held_equiv.sh's full set (the cases; HELD_EQUIV_JOBS, HELD_EQUIV_ONLY) and
 # scripts/check_held_equiv.py (the checks); project copies in $(HELD_EQUIV_WORK). Held step 1
 # measured 6 min 7 s on a 4-CPU VM at the default HELD_EQUIV_JOBS=5 and 6 min 48 s at 4 (121 runs,
 # 76 of them held), not on the baseline host.
 HELD_EQUIV_OUT  ?= out/held-equiv
 HELD_EQUIV_WORK ?= $(BB_SCRATCH)/bb-held-equiv
-.PHONY: held-equiv
+.PHONY: held-equiv held-equiv-test
 held-equiv: firmware bb
 	BB_REQUIRE_RENODE=1 $(CARGO) test -p bb-cli --test renode_drive -- --ignored
-	HELD_EQUIV_WORK=$(HELD_EQUIV_WORK) bash scripts/held_equiv.sh $(BB) $(HELD_EQUIV_OUT)
+	HELD_EQUIV_WORK=$(HELD_EQUIV_WORK) bash scripts/held_equiv.sh $(BB) $(HELD_EQUIV_OUT) full
+
+# make held-equiv-test (HG2, O0b held step 3; a make test step, budget +30 s; the default drive
+# stays run-for in this commit): short one-cell runs, each against a run-for twin of the same
+# arguments, nets.csv, nets.vcd and the whole events.jsonl: the spike (60 ms, and at
+# --renode-quantum 20us --max-quantum 20us), feedback (110 ms; held also with --engine-order
+# analog-first), adc (60 ms, --adc-push every --verify every) and E1 ok-cold (40 ms, the committed
+# project with --image) held; each held renode.log without an External Control warning or error and
+# with its twin's warning and error lines (Renode's wake diagnostic allowed); one held run with an
+# empty BB_CACHE_DIR that leaves exactly one JIT profile; the selection: the spike's, feedback's and
+# E1 ok-cold's one-cell runs under --renode-drive auto are held (the held summary: holds = t_end / L,
+# one t = 0 hold, registrations = reconnects + 1; E1's run.json options.renode_drive "held"; a board
+# file writes no run.json, ADR-003 Amendment 14), the spike's default run under auto is run-for and
+# gives its golden and held is refused there, and W1 and W2 (#bor) run-for under auto with its
+# reason and no run.json key, held refused before any output. 21 runs, every Renode fresh, 4 at a
+# time (scripts/held_equiv.sh's test set, scripts/check_held_equiv.py).
+HELD_EQUIV_TEST_OUT ?= out/held-equiv-test
+held-equiv-test: firmware bb
+	bash scripts/held_equiv.sh $(BB) $(HELD_EQUIV_TEST_OUT) test
 
 # make cost-table-held (HG7; in MEASURE_TARGETS, and make cost-table runs it): the one-cell
 # references of the spike, feedback, adc, nrf-feedback, E1 ok-cold, E3 step and the polling

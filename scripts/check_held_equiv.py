@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""ADR-003 Amendment 13 (O0b, held step 1), gate HG4: the checks of `make held-equiv`.
+"""ADR-003 Amendment 13 (O0b): the checks of `make held-equiv` (HG4, held step 1), `make
+held-equiv-test` (HG2) and `make ec-reconnect` (HG3, its held legs; both held step 3).
 
-scripts/held_equiv.sh runs every case of its manifest (<out>/cases.tsv) and this script checks the
-runs it left in <out>. One manifest line per run, tab-separated:
+scripts/held_equiv.sh runs every case of its manifest (<out>/cases.tsv) for one case set (full,
+test or ec) and this script checks the runs it left in <out>. One manifest line per run,
+tab-separated:
 
     name  drive  gold  twin  flags  env  args
 
 - drive: `held` (`--renode-drive held`), `run-for` (`--renode-drive run-for`, a twin), `auto`
-  (`--renode-drive auto`) or `refuse` (`--renode-drive held`, which must be refused);
+  (`--renode-drive auto`, which must pick run-for), `auto-held` (`--renode-drive auto`, which must
+  pick held: the selection) or `refuse` (`--renode-drive held`, which must be refused);
 - gold: a committed hash file (sha256sum format, relative to the repository), or `-`; every line of
   it must hold, the whole events.jsonl included where it has that line;
 - twin: the name of a `run-for` run of the same arguments, or `-`; nets.csv, nets.vcd and the whole
@@ -15,11 +18,14 @@ runs it left in <out>. One manifest line per run, tab-separated:
   is one cell in both drives);
 - flags, comma-separated: `logset` (the run's Renode warning and error lines equal its twin's),
   `uart` (at least one UART log record: the UARTE's PPI path ran), `reconnect` (at least one
-  External Control reconnect), `autoline` / `noautoline` (`auto`'s stderr line "Renode drive
-  run-for (auto: <reason>)" present / absent), `nolog` (run without BB_RENODE_LOG_COPY: the log
-  knob's control, which must leave no copy), `det=<group>` (a determinism group: every member
-  byte-identical), and
-  `expect=<text>` (a refusal's reason contains it);
+  External Control reconnect: the engine's stderr line "External Control reconnected <n> times",
+  and on a held run n equal to the summary's reconnects), `autoline` / `noautoline` (`auto`'s
+  stderr line "Renode drive run-for (auto: <reason>)" present / absent), `nolog` (run without
+  BB_RENODE_LOG_COPY: the log knob's control, which must leave no copy), `jit` (run with an empty
+  BB_CACHE_DIR, <out>/<name>.cache, which must then hold exactly one JIT startup profile in
+  renode-jit/ and nothing else there: the gather's end of run, ADR-004 Amendments 6 and 9),
+  `det=<group>` (a determinism group: every member byte-identical), and `expect=<text>` (a
+  refusal's reason contains it);
 - env: the environment the run had (`-` for none), e.g. `BB_RENODE_HELD_CHUNK=100`;
 - args: the bb run arguments (without --out and --renode-drive).
 
@@ -28,9 +34,9 @@ exit status) and, unless `nolog`, <name>.logs/<engine>.renode.log (BB_RENODE_LOG
 
 What a run must show, by drive:
 
-- held: exit 0; exactly one held summary line, mode=held, k = BB_RENODE_HELD_CHUNK or 1000,
-  holds = t_end / L, chunks = ceil(holds / k), registrations = reconnects + 1, one t = 0 hold
-  (stray = 1), no machine reset; a project run's run.json, which must exist, with
+- held and auto-held: exit 0; exactly one held summary line, mode=held, k = BB_RENODE_HELD_CHUNK
+  or 1000, holds = t_end / L, chunks = ceil(holds / k), registrations = reconnects + 1, one t = 0
+  hold (stray = 1), no machine reset; a project run's run.json, which must exist, with
   options.renode_drive "held" (a board file writes no run.json: the summary is its record); its
   renode.log copy with no External Control warning or error (`[ERROR] bb:`, `[WARNING] bb:`);
 - run-for: exit 0; no held summary; run.json (required on a project run) without renode_drive; no
@@ -45,8 +51,9 @@ answer (the lines HG1's `Fault::BadHoldAck` runs produce: an InvalidCommand answ
 a wrong id) must be flagged; a warning line only the held log has must fail the warning-set
 comparison; Renode's `Thread has been woken up` diagnostic must not; a missing log must fail.
 
-    check_held_equiv.py <repo> <out>           every check; exit 0 iff all pass
-    check_held_equiv.py --self-test [<log>]    the log check's negative controls alone
+    check_held_equiv.py <repo> <out> [<label>]  every check; exit 0 iff all pass (<label>, default
+                                                held-equiv, prefixes every line)
+    check_held_equiv.py --self-test [<log>]     the log check's negative controls alone
 """
 import hashlib
 import json
@@ -59,6 +66,9 @@ SUMMARY = re.compile(
     r"stray=(\d+) reconnects=(\d+) resets=(\d+)"
 )
 AUTO_LINE = "Renode drive run-for (auto:"
+RECONNECTED = re.compile(r"(\S+): External Control reconnected ([0-9]+) times")
+# The startup JIT profile a gathering run leaves (ADR-004 Amendment 6; as make jit-profile-stress).
+JIT_PROFILE = re.compile(r"renode-[0-9a-f]{16}_[^ /]*\.prof")
 # Renode's MonitorCondition diagnostic, which both drives produce (ADR-003 Amendment 13, "What the
 # spike measured", Logs): allowed, never compared.
 WAKE = re.compile(r"Thread has been woken up [0-9]+ times")
@@ -233,7 +243,7 @@ def read_manifest(path):
     return cases
 
 
-def check(repo, out):
+def check(repo, out, label="held-equiv"):
     cases = read_manifest(os.path.join(out, "cases.tsv"))
     fails, report = [], []
 
@@ -249,7 +259,7 @@ def check(repo, out):
         sums = [m.groups() for m in SUMMARY.finditer(log)]
         rlogs = renode_logs(out, n)
         wall = re.search(r"wall time ([0-9.]+) s total", log)
-        line = f"{n:28} {drive:8} {wall.group(1) + ' s' if wall else '':>10}"
+        line = f"{n:28} {drive:9} {wall.group(1) + ' s' if wall else '':>10}"
 
         if drive == "refuse":
             if rc in (None, 0):
@@ -290,7 +300,7 @@ def check(repo, out):
             fail(n, "no run.json (a project run writes one)")
         rd = (rj or {}).get("options", {}).get("renode_drive")
 
-        if drive == "held":
+        if drive in ("held", "auto-held"):
             if len(sums) != 1:
                 fail(n, f"{len(sums)} held summary lines, expected 1 (a run counted as held prints one)")
             else:
@@ -315,8 +325,12 @@ def check(repo, out):
                     fail(n, f"stray={stray}, expected one t = 0 hold")
                 if resets:
                     fail(n, f"resets={resets}: a machine reset bb did not make")
-                if c["flags"].get("reconnect") and recs < 1:
-                    fail(n, "no External Control reconnect (BB_RENODE_EC_MESSAGES)")
+                if c["flags"].get("reconnect"):
+                    told = [int(m.group(2)) for m in RECONNECTED.finditer(log)]
+                    if recs < 1:
+                        fail(n, "no External Control reconnect (BB_RENODE_EC_MESSAGES)")
+                    elif told != [recs]:
+                        fail(n, f"reconnects={recs}, but the engine's reconnect lines say {told}")
                 line += f"  k={k} holds={holds} chunks={chunks} reg={regs} rec={recs}"
             if is_project and rd != "held":
                 fail(n, f"run.json options.renode_drive is {rd!r}, expected 'held'")
@@ -326,6 +340,12 @@ def check(repo, out):
             if rd is not None:
                 fail(n, f"run.json options.renode_drive {rd!r} on a {drive} run (only held runs name it)")
             line += "  run-for"
+            if c["flags"].get("reconnect"):
+                told = [int(m.group(2)) for m in RECONNECTED.finditer(log)]
+                if len(told) != 1 or told[0] < 1:
+                    fail(n, f"no External Control reconnect line (BB_RENODE_EC_MESSAGES): {told}")
+                else:
+                    line += f" rec={told[0]}"
         if c["flags"].get("autoline") and AUTO_LINE not in log:
             fail(n, f"auto did not say why it picked run-for ({AUTO_LINE!r})")
         if c["flags"].get("noautoline") and AUTO_LINE in log:
@@ -360,6 +380,17 @@ def check(repo, out):
             if u < 1:
                 fail(n, "no UART log record (the UARTE's PPI path did not run)")
             line += f"  uart={u}"
+
+        if c["flags"].get("jit"):
+            # A gathering run (an empty BB_CACHE_DIR): Renode stopped with SIGTERM once its External
+            # Control client was gone, so the runtime wrote the profile (ADR-004 Amendment 9); a held
+            # run's end must reach that path too (a chunk in flight would kill Renode instead).
+            jd = os.path.join(out, n + ".cache", "renode-jit")
+            left = sorted(os.listdir(jd)) if os.path.isdir(jd) else []
+            if len(left) != 1 or not JIT_PROFILE.fullmatch(left[0]):
+                fail(n, f"{jd} holds {left}, expected exactly one JIT startup profile")
+            else:
+                line += "  one JIT profile"
 
         if c["flags"].get("nolog"):
             # The knob's control: without BB_RENODE_LOG_COPY a held run leaves no copy, so every
@@ -397,19 +428,20 @@ def check(repo, out):
         report.append(f"determinism {g}: {len(names)} runs, one hash per file")
 
     ok_self, msgs = self_test(next((renode_logs(out, c["name"])[0] for c in cases
-                                    if c["drive"] == "held" and len(renode_logs(out, c["name"])) == 1), None))
+                                    if c["drive"] in ("held", "auto-held")
+                                    and len(renode_logs(out, c["name"])) == 1), None))
     for m in msgs:
         (report if ok_self else fails).append(("log check negative controls: " if ok_self else "") + m)
 
     for r in report:
-        print(f"held-equiv: {r}")
-    held = sum(1 for c in cases if c["drive"] == "held")
+        print(f"{label}: {r}")
+    held = sum(1 for c in cases if c["drive"] in ("held", "auto-held"))
     if fails:
         for f in fails:
-            print(f"held-equiv: FAIL: {f}")
-        print(f"held-equiv: FAIL ({len(fails)} findings; {held} held runs, {len(cases)} runs in all)")
+            print(f"{label}: FAIL: {f}")
+        print(f"{label}: FAIL ({len(fails)} findings; {held} held runs, {len(cases)} runs in all)")
         return 1
-    print(f"held-equiv: PASS ({held} held runs, {len(cases)} runs in all)")
+    print(f"{label}: PASS ({held} held runs, {len(cases)} runs in all)")
     return 0
 
 
@@ -420,10 +452,10 @@ def main():
             print(f"held-equiv: self-test: {m}")
         print("held-equiv: self-test " + ("PASS" if ok else "FAIL"))
         return 0 if ok else 1
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4):
         print(__doc__, file=sys.stderr)
         return 2
-    return check(sys.argv[1], sys.argv[2])
+    return check(*sys.argv[1:])
 
 
 if __name__ == "__main__":

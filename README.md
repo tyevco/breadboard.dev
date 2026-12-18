@@ -546,7 +546,14 @@ The run writes these files to `out/spike/`:
    `make ec-reconnect` (ADR-004 Amendment 8): the one-cell references of
    the ADC and feedback boards with the Renode engine replacing its
    External Control connection every 2 000 messages, against their
-   committed hashes.
+   committed hashes: both in Renode's held drive, in chunks of 1 000 and
+   of 100 cells, and feedback in the `RUN_FOR` drive (ADR-003 Amendment
+   13, gate HG3). `make held-equiv-test` (gate HG2): short one-cell runs
+   of the spike, feedback, the ADC board and E1 in both Renode drives,
+   byte for byte and with the same Renode warnings, and the drive that
+   `--renode-drive auto` picks: held on a one-cell run, `RUN_FOR` on a
+   run with longer grants and on W1 and W2, which bind a brown-out input
+   (on these three an explicit `held` is refused).
 8. `make packages` (ADR-006): the package files and lockfiles against
    `spec/schema`, `bb pkg lint`, `bb pkg test` (each view's test vectors
    through the ngspice engine at two grant partitions) and the examples'
