@@ -48,6 +48,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+# bb's Renode workdirs, where the engine makes them (Rust's std::env::temp_dir).
+TMP = os.environ.get("TMPDIR") or "/tmp"
 FAILS = []
 
 
@@ -180,8 +182,23 @@ class Run:
 
     def wait_port(self):
         if not self.got_port.wait(120):
+            # bb's own startup timeout is as long, so its error would come
+            # too late: report what its Renode workdir says (ADR-008
+            # Amendment 13).
+            diag = self.workdir_state()
             self.p.kill()
-            raise RuntimeError(f"{self.out}: no GDB port: {self.err}")
+            raise RuntimeError(f"{self.out}: no GDB port: {self.err}{diag}")
+
+    def workdir_state(self):
+        out = []
+        for d in sorted(Path(TMP).glob(f"bb-renode-{self.p.pid}-*")):
+            for name, tail in (("gdb-stub.log", 20), ("renode.log", 15)):
+                try:
+                    lines = (d / name).read_text(errors="replace").splitlines()[-tail:]
+                except OSError:
+                    lines = ["(none)"]
+                out.append(f"\n  {d / name}:\n    " + "\n    ".join(lines))
+        return "".join(out) or "\n  (no Renode workdir)"
 
     def _read_err(self):
         for line in self.p.stderr:
@@ -236,8 +253,9 @@ def frame(p):
 class Intruder:
     """A client of Renode's internal GDB stub port (ADR-008 Amendment 8).
 
-    It finds the port in the run's Renode workdir (session.resc), connects as
-    soon as the port listens, sends qSupported and a `monitor python` (which
+    It finds the port in the run's Renode workdir (the `ready <port>` line of
+    gdb-stub.log: Renode's listener binds port 0, ADR-008 Amendment 13),
+    connects as soon as the port listens, sends qSupported and a `monitor python` (which
     would reach Renode's monitor if the stub served it) and records what came
     back: a GDB packet, or EOF/reset/silence. `connected` is its local
     endpoint, as bb reports a refused connection."""
@@ -250,12 +268,21 @@ class Intruder:
         self.t.start()
 
     def _stub_port(self):
-        for d in Path("/tmp").glob(f"bb-renode-{self.run.p.pid}-*"):
+        for d in Path(TMP).glob(f"bb-renode-{self.run.p.pid}-*"):
+            m = None
             try:
-                m = re.search(r"(?:bb_gdb_stub\(monitor\.Machine, |StartGdbServer )(\d+)",
-                              (d / "session.resc").read_text())
+                m = re.search(r"^ready (\d+)$", (d / "gdb-stub.log").read_text(), re.M)
             except OSError:
-                continue
+                pass
+            if m is None:
+                # A bb before ADR-008 Amendment 13 chose the port and wrote it
+                # into the session script (so Amendment 8's negative control
+                # against 14e95b5 still runs).
+                try:
+                    m = re.search(r"(?:bb_gdb_stub\(monitor\.Machine, |StartGdbServer )(\d+)",
+                                  (d / "session.resc").read_text())
+                except OSError:
+                    pass
             if m:
                 return int(m.group(1))
         return None

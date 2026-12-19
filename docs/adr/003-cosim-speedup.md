@@ -1049,7 +1049,10 @@ engines MUST NOT do") is updated in the same change.
   engines concurrently in one process (the verify gate starts six) exposed a
   race in `free_port`: the OS can hand the same ephemeral port to two
   `bind(0)` probes, and one engine then connected to the other's server. The
-  engine now never reuses a port within a process.
+  engine now never reuses a port within a process. *(2026-12-19: `free_port`
+  and its set are gone. External Control binds its own listener since
+  ADR-015 D5, and the GDB stub's listener binds port 0, ADR-008 Amendment
+  13; a port chosen and released was also open to other processes.)*
 
 ### Amendment 2: step 2 (D2) as implemented (2026-11-08)
 

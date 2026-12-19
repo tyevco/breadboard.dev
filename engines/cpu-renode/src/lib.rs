@@ -198,9 +198,7 @@ pub mod manager;
 pub mod pool;
 pub mod protocol;
 
-use std::collections::BTreeSet;
 use std::io::Read;
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2452,27 +2450,6 @@ fn ns_to_seconds_str(ns: u64) -> String {
     format!("{}.{:09}", ns / 1_000_000_000, ns % 1_000_000_000)
 }
 
-/// Ports already handed to a Renode instance of this process. The OS may
-/// hand the same ephemeral port to two `bind(0)` calls once the first probe
-/// socket is closed; two engines started concurrently would then race for
-/// one server port and one would connect to the other's Renode. Since
-/// ADR-015 D5 only the GDB stub's internal port comes from here; External
-/// Control uses the engine's own bound listener ([`ec::EcListener`]).
-static PORTS: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
-
-pub(crate) fn free_port() -> Result<u16, EngineError> {
-    for _ in 0..64 {
-        let l = TcpListener::bind("127.0.0.1:0")?;
-        let port = l.local_addr()?.port();
-        if PORTS.lock().unwrap_or_else(|e| e.into_inner()).insert(port) {
-            return Ok(port);
-        }
-    }
-    Err(EngineError::Other(
-        "no unused local port for the GDB stub".into(),
-    ))
-}
-
 fn log_tail(path: &Path) -> String {
     let mut s = String::new();
     if let Ok(mut f) = std::fs::File::open(path) {
@@ -2605,10 +2582,12 @@ impl RenodeEngine {
                 "GDB passthrough needs lookahead off (ADR-008 D10)".into(),
             ));
         }
-        let gdb_stub_port = match cfg.gdb {
-            Some(_) => Some(free_port()?),
-            None => None,
-        };
+        // ADR-008 Amendment 13: Renode's stub listener binds port 0 and logs
+        // the port it got (`gdb::claim_stub` reads it). No port is chosen
+        // here: a port bb picked and released could be taken by another
+        // process before Renode bound it, and the run then waited out its
+        // startup timeout.
+        let gdb_stub = cfg.gdb.is_some();
         if !cfg.pin_cnf_audit.is_empty() && cfg.platform != Platform::Nrf52840Bb {
             return Err(EngineError::Other(
                 "the PIN_CNF audit is for the nRF52840 platform only".into(),
@@ -2719,19 +2698,18 @@ impl RenodeEngine {
             proxy_file: workdir.join("gdb-proxy"),
             log_file: workdir.join("gdb-stub.log"),
         };
-        let gdb_server = match gdb_stub_port {
-            Some(p) => {
-                let py = workdir.join("gdb_stub.py");
-                std::fs::write(&py, gdb::GDB_STUB_PY)?;
-                let wait_ms = cfg.startup_timeout.as_millis();
-                format!(
-                    "python \"exec(open('{}').read()); bb_gdb_stub(monitor.Machine, {p}, '{}', '{}', {wait_ms})\"\n",
-                    python_path(&py)?,
-                    python_path(&gdb_handshake.proxy_file)?,
-                    python_path(&gdb_handshake.log_file)?,
-                )
-            }
-            None => String::new(),
+        let gdb_server = if gdb_stub {
+            let py = workdir.join("gdb_stub.py");
+            std::fs::write(&py, gdb::GDB_STUB_PY)?;
+            let wait_ms = cfg.startup_timeout.as_millis();
+            gdb::stub_call(
+                &python_path(&py)?,
+                &python_path(&gdb_handshake.proxy_file)?,
+                &python_path(&gdb_handshake.log_file)?,
+                wait_ms,
+            )
+        } else {
+            String::new()
         };
         // ADR-008 D4, mid-run: a write hook on each audited GPIO port's
         // DIR/DIRSET/DIRCLR and PIN_CNF registers appends `<t_ns> <port>
@@ -3053,13 +3031,12 @@ impl RenodeEngine {
         // the first RUN_FOR (Renode then switches the CPU to single-step
         // mode, so it parks at the start of the first RUN_FOR), and RUN_FOR
         // reads have no timeout.
-        let gdb = match (&cfg.gdb, gdb_stub_port) {
-            (Some(g), Some(p)) => {
+        let gdb = match &cfg.gdb {
+            Some(g) => {
                 if let Err(e) = client.set_read_timeout(None) {
                     return Err(fail(&mut host, format!("setup failed: {e}")));
                 }
                 match gdb::GdbProxy::start(
-                    p,
                     g,
                     &gdb_handshake,
                     Instant::now() + cfg.startup_timeout,
@@ -3069,7 +3046,7 @@ impl RenodeEngine {
                     Err(e) => return Err(fail(&mut host, format!("GDB: {e}"))),
                 }
             }
-            _ => None,
+            None => None,
         };
         if t0 != 0 {
             return Err(fail(

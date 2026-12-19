@@ -18,7 +18,10 @@
 //! and the stub serves whichever client its listener accepts first. So the
 //! session script does not start the stub. It runs `gdb_stub.py`
 //! ([`GDB_STUB_PY`]): a listener of its own on the internal port, with an
-//! accept hook attached before it listens. The hook creates the stub (the
+//! accept hook attached before it listens. The listener binds port 0 and
+//! logs the port the OS gave it, which the proxy reads: a port bb chose and
+//! released before Renode bound it could be taken by another process in
+//! between (ADR-008 Amendment 13). The hook creates the stub (the
 //! `StartGdbServer(terminal, cpus)` variant, for a terminal that already
 //! has its client) only for the connection whose remote endpoint the proxy
 //! wrote to the workdir after its connect returned; every other connection
@@ -137,6 +140,24 @@ pub const GDB_TRACE_ENV: &str = "BB_GDB_TRACE";
 /// internal stub port, so that a gate can connect there first (never set in
 /// normal use; it changes no output).
 pub const STUB_DELAY_ENV: &str = "BB_GDB_STUB_DELAY_MS";
+
+/// How long the proxy waits for the hook's `ready` (or `error`) line. The
+/// session script runs [`GDB_STUB_PY`] before it connects External Control,
+/// and the proxy starts only after that connection, so the line is already
+/// in the log: the script turns its own failures into an `error` line too.
+/// The grace covers only a hook that could not write its log (ADR-008
+/// Amendment 13).
+const STUB_READY_GRACE: Duration = Duration::from_secs(2);
+
+/// The session script's line that runs [`GDB_STUB_PY`]: `bb_gdb_stub` with
+/// the machine, the proxy's endpoint file, the hook's log and the hook's
+/// wait for the proxy (ms). No port: the hook's listener binds port 0 and
+/// logs the one it got (ADR-008 Amendment 13).
+pub(crate) fn stub_call(py: &str, proxy_file: &str, log_file: &str, wait_ms: u128) -> String {
+    format!(
+        "python \"exec(open('{py}').read()); bb_gdb_stub(monitor.Machine, '{proxy_file}', '{log_file}', {wait_ms})\"\n"
+    )
+}
 
 /// The Renode side of the stub handshake ("Who gets the stub"), written to
 /// the engine's workdir and run by the session script.
@@ -399,14 +420,47 @@ fn stub_verdict(log: &str, me: &str) -> Verdict {
     Verdict::Pending
 }
 
-/// Connect to Renode's internal stub port and make sure the stub serves
-/// this connection and no other ("Who gets the stub"). Returns the
-/// connection and the connections refused before it.
-fn claim_stub(
-    stub_port: u16,
-    hs: &StubHandshake,
-    deadline: Instant,
-) -> Result<(TcpStream, Vec<String>), String> {
+/// The internal port of the hook's `ready <port>` line, `None` before it,
+/// or the hook's `error` (its listener did not start). Renode's listener
+/// binds port 0, so only this line names the port (ADR-008 Amendment 13).
+fn stub_ready(log: &str) -> Result<Option<u16>, String> {
+    for line in log.lines() {
+        let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+        match word {
+            "ready" => {
+                return match rest.parse::<u16>() {
+                    Ok(p) if p != 0 => Ok(Some(p)),
+                    _ => Err(format!("Renode's GDB stub log: bad ready line {line:?}")),
+                }
+            }
+            "error" => return Err(format!("Renode's GDB stub hook failed: {rest}")),
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+/// Connect to Renode's internal stub port, once the hook has logged it,
+/// and make sure the stub serves this connection and no other ("Who gets
+/// the stub"). Returns the connection and the connections refused before
+/// it.
+fn claim_stub(hs: &StubHandshake, deadline: Instant) -> Result<(TcpStream, Vec<String>), String> {
+    // Without a `ready` or `error` line the hook could not write its log:
+    // fail now, not at the startup timeout.
+    let grace = deadline.min(Instant::now() + STUB_READY_GRACE);
+    let stub_port = loop {
+        let log = std::fs::read_to_string(&hs.log_file).unwrap_or_default();
+        match stub_ready(&log)? {
+            Some(p) => break p,
+            None if Instant::now() >= grace => {
+                return Err(format!(
+                    "Renode's GDB stub hook wrote no `ready` or `error` line (its log: {:?})",
+                    log.trim_end()
+                ))
+            }
+            None => std::thread::sleep(Duration::from_millis(2)),
+        }
+    };
     if let Some(ms) = std::env::var(STUB_DELAY_ENV)
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -503,20 +557,20 @@ const RETRY: Duration = Duration::from_millis(2);
 const INFO_AFTER_T: Duration = Duration::from_millis(50);
 
 impl GdbProxy {
-    /// Connect to Renode's stub on `127.0.0.1:stub_port`, make sure it is
-    /// this connection's and no other's ("Who gets the stub"), and listen
+    /// Connect to Renode's stub on the internal port its listener logged
+    /// (`ready <port>` in `gdb-stub.log`, ADR-008 Amendment 13), make sure
+    /// it is this connection's and no other's ("Who gets the stub"), and listen
     /// for a debugger. Renode switches the CPU to single-step mode when it
     /// creates the stub, so the CPU parks at the start of the first
     /// `RUN_FOR`. With `inspect` (`bb run --inspect`, ADR-017 D3) the brain
     /// also publishes the [`StopView`]; without it nothing of that exists.
     pub fn start(
-        stub_port: u16,
         cfg: &GdbConfig,
         hs: &StubHandshake,
         deadline: Instant,
         inspect: bool,
     ) -> Result<GdbProxy, String> {
-        let (renode, refused) = claim_stub(stub_port, hs, deadline)?;
+        let (renode, refused) = claim_stub(hs, deadline)?;
         for peer in &refused {
             eprintln!(
                 "bb run: GDB: refused a connection from {peer} to Renode's internal GDB stub port \
@@ -2128,6 +2182,52 @@ mod tests {
         for w in ["\"ready ", "\"stub ", "\"refused ", "\"error "] {
             assert!(GDB_STUB_PY.contains(w), "{w}");
         }
+    }
+
+    /// Amendment 13: the internal port is the one the hook's listener bound
+    /// (port 0) and logged; a listener that did not start fails the run at
+    /// once instead of at the startup timeout.
+    #[test]
+    fn stub_port_from_the_log() {
+        // The session script's call passes exactly the script's parameters.
+        let call = stub_call("/w/gdb_stub.py", "/w/gdb-proxy", "/w/gdb-stub.log", 120000);
+        let args = |s: &str, open: &str| {
+            let a = &s[s.find(open).unwrap() + open.len()..];
+            a[..a.find(')').unwrap()].split(", ").count()
+        };
+        assert_eq!(
+            args(&call, "bb_gdb_stub("),
+            args(GDB_STUB_PY, "def bb_gdb_stub(")
+        );
+        assert!(call.ends_with(
+            "bb_gdb_stub(monitor.Machine, '/w/gdb-proxy', '/w/gdb-stub.log', 120000)\"\n"
+        ));
+        assert_eq!(stub_ready(""), Ok(None));
+        assert_eq!(stub_ready("ready 45991\n"), Ok(Some(45991)));
+        assert_eq!(
+            stub_ready("refused 127.0.0.1:40542\nready 45991\n"),
+            Ok(Some(45991))
+        );
+        for bad in [
+            "error listener: Unable to create '0.0.0.0:0' socket\n",
+            "ready 0\n",
+            "ready x\n",
+            "ready\n",
+            "ready 70000\n",
+        ] {
+            assert!(stub_ready(bad).is_err(), "{bad:?}");
+        }
+        // The script binds port 0, logs the port it got, and logs a listener
+        // that did not start; bb passes it no port.
+        for w in [
+            "terminal.Start(0)",
+            "terminal.Port",
+            "\"error listener: ",
+            "\"error script: ",
+        ] {
+            assert!(GDB_STUB_PY.contains(w), "{w}");
+        }
+        assert!(GDB_STUB_PY.contains("def bb_gdb_stub(machine, proxy_file, log_file, wait_ms):"));
     }
 
     /// R1: a resume reaches Renode only with the time source running, the
