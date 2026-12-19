@@ -3245,10 +3245,11 @@ hashes. The SVG bytes are a pure function of the file and the parts.
     inner tone (checked on at least one item), and the values shown are
     those of the pads that span it, and no other;
   - a mode chosen while the layout loads: a page entered from a sheet,
-    the layout's drawing held back 1.5 s by a Playwright route, Voltage
-    pressed while the tools show and no layout is on the canvas; the
-    drawing is painted in voltage mode and the mode hook, the pressed
-    button and the legend say voltage too;
+    the layout's drawing held back by a Playwright route until Voltage
+    has been pressed (pressed once the route holds the request, while
+    the tools show and no layout is on the canvas, so the press always
+    falls inside the load); the drawing is painted in voltage mode and
+    the mode hook, the pressed button and the legend say voltage too;
   - the digital-only hatch: E1's runs have no digital-only net, so a
     second page is fed `board.json` and `snapshot.json` (Playwright's
     routes) with two analog nets made digital-only, at 0 and at 1; in
@@ -3262,6 +3263,18 @@ hashes. The SVG bytes are a pure function of the file and the parts.
     detail of the LED rail's load switch and D101.
 
   At W's stop, LED_DIN's pads are red.
+
+  A page check runs the sheets on the page as it opens and the layout
+  on a second page of the same browser context at the same time: two
+  copies of the page on the same halted snapshot, which share no state
+  (the page keeps none in storage). Only the comparison of the pads
+  with their pins' labels waits for the sheets, and the problems and
+  screenshots are listed in the order of a check that runs the sheets
+  first. The hatch's and the mode's pages open after the layout's page
+  has closed (the server's `MAX_HANDLERS`). No step waits a fixed time:
+  a wheel resolves once the page's wheel handler (a blocking one) has
+  run, and the pointer's leaving is waited for by its effect (no
+  highlight, no tooltip).
 
 **Budgets.** `cargo-test` +2 s, `inspect-api` +2 s (the layout's read
 at startup, five runs), `inspect-test` +20 s; each is recorded as
@@ -3412,5 +3425,31 @@ the pads and their values). Measured on the same 4-CPU VM, not an
 A/B: `make inspect-test` 116.8 and 121.0 s (its own wall time; the S,
 W, T phase 57.3 and 57.1 s), against 104.7 and 115.0 s at the first
 fix; the new checks run in the page checks, three at a time (the mode
-check holds a drawing back 1.5 s, the inner-layer state and the hit
-tests add a few seconds each); `inspect-api` 29.0 s.
+check then held a drawing back 1.5 s, no longer since the page check's
+time below; the inner-layer state and the hit tests add a few seconds
+each); `inspect-api` 29.0 s.
+
+**The page check's time (2026-12-19).** The page checks were most of
+`inspect-test`'s overrun of its +20 s, and their time went to round
+trips that each wait for a frame of the large layout, to fixed waits
+and to serializing large results, not to the checks' own reads. Four
+changes to `scripts/inspect_page.js` keep every check, every item set
+and every screenshot: the layout on a second page beside the sheets
+(G5 above); no fixed wait after a wheel, and the waits for the pointer's
+leaving on its effect; the mode check's drawing held until Voltage has
+been pressed in place of 1.5 s; and the three largest reads (each
+sheet's labels, each layout view's pads and copper, the layer state)
+returned as one JSON string, parsed in node, with NaN, the infinities,
+-0 and undefined tagged and put back. At each of the gate's three page
+checks the new check's `page.json` (counts, problems, the layout's
+summary, the hatch, the screenshots' list) equals the old one's and its
+23 screenshots are byte-identical. Seven negative controls, scratch
+mutations served through a Playwright route on the context (so to every
+page), give the same problems in the same order with the old check and
+the new at S's first stop, and each makes `make inspect-test` fail
+exactly its three page checks, on its own check alone: `setMode`'s old
+guard (the mode check), a span's layer among the outer layers only (the
+inner-layer state, from both sides), a via over C32's pad 2 (the hit
+test, with the values switch and with In1.Cu on), the spans ignored,
+the hatch patterns not added, the values' layer fixed on F.Cu, and the
+values not fitted to their pads.
