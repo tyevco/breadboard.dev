@@ -25,7 +25,8 @@ result.
 - **Engine startup** (ADR-004). A fresh Renode run uses tuned .NET settings,
   a cached JIT startup profile and a private copy of the firmware. A **warm
   Renode pool** (`bb pool run -- <command>`) lets each run lease a pre-warmed
-  Renode instead of starting one.
+  Renode instead of starting one; a held run (the default for an eligible
+  one-cell run) and a `--gdb` run start Renode fresh.
 
 See [Co-simulation and time grants](./cosim) for how each one keeps results
 identical.
@@ -121,7 +122,10 @@ all of it is Renode's own start (.NET, Renode init, the platform load). On an
 idle host (load 1.1–1.2) fresh startup was 1.32 s for the spike, 1.39 s for
 the feedback board and 1.46 s for the ADC board. On a warm pool it falls to
 0.08–0.39 s in the table above. `make test` and the gate targets run on a pool
-by default (`POOL=0` runs them fresh).
+by default (`POOL=0` runs them fresh); a one-cell reference that runs held under
+the default starts fresh, and one that stays on `run-for` (pinned to
+`--renode-drive run-for`, as the golden writers, the measurements and `make
+pool-equiv` are, or on a brown-out board) still leases.
 
 ## Measure it yourself
 

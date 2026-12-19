@@ -77,8 +77,12 @@ ADC_OPEN_HASHES := tests/golden/adc-open/outputs.sha256
 # --- ADR-004 Part B: make test and the gates on a warm Renode pool ---------
 # Each target below runs its recipe (pooled-<target>) under `bb pool run`
 # (scripts/with_pool.sh), so its bb runs and the Renode engine tests lease
-# pre-warmed Renode processes; a nested make joins the pool already in
-# BB_RENODE_POOL. A run that finds no idle process starts Renode fresh, and
+# pre-warmed Renode processes (except a run in Renode's held drive, which bb
+# run's default auto picks for an eligible one-cell run since ADR-003
+# Amendment 15, and a --gdb run: they never lease and start Renode fresh);
+# a nested make
+# joins the pool already in BB_RENODE_POOL. A run that finds no idle
+# process starts Renode fresh, and
 # the outputs are the same either way (make pool-equiv). POOL=0 runs
 # everything fresh (the nightly job `fresh`, make nightly-fresh, since Phase 2 H6); POOL_SLOTS
 # sets the pool size.

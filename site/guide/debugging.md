@@ -123,7 +123,10 @@ free port. The path carries a token that `bb` draws for every run; the
 inspector answers nothing without it, and it listens on `127.0.0.1` only.
 It needs a project (a board file has no schematic) and `--gdb`, so it runs
 on Renode's `run-for` drive, as every `--gdb` run does: `--renode-drive
-held` is refused there and `auto` picks `run-for` (ADR-003 Amendment 13).
+held` is refused there, and `auto`, the default (ADR-003 Amendment 15),
+picks `run-for`; on a one-cell run (a feedback board such as E1, which
+`--gdb` makes one-cell) it says so on stderr, before GDB's line (ADR-003
+Amendment 13).
 
 ### What the page shows
 

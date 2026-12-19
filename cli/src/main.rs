@@ -230,8 +230,10 @@ usage: bb run --netlist <board.cir> --firmware <elf> --target <ref> --for <time>
                  same conversions either way (a test knob)
   --renode-pool  env (default): lease a pre-warmed Renode from the pool in
                  $BB_RENODE_POOL when one is idle (`bb pool run`, ADR-004),
-                 else start Renode fresh; off: always fresh. Never changes
-                 the outputs
+                 else start Renode fresh; off: always fresh. A held run
+                 (held, or auto, the default, on an eligible one-cell run)
+                 and a --gdb run always start fresh. Never changes the
+                 outputs
   --renode-drive auto (default), held or run-for: how Renode is advanced.
                  run-for runs one RUN_FOR per advance. held (one-cell runs
                  only: --max-quantum equal to --renode-quantum, or a
@@ -267,12 +269,15 @@ usage: bb run --netlist <board.cir> --firmware <elf> --target <ref> --for <time>
                  http://127.0.0.1:<port>/<token>/ (0: a free port; the URL
                  with its per-run token is printed). Its KiCad sheets with
                  each pin labelled by its net's value at the last exchange,
-                 coloured by the run's assertions, and the CPU's halt
-                 (reason, virtual time, PC and symbol), for reading while
-                 GDB holds the CPU (ADR-017). Reads only: the outputs are
-                 those of the same run without it, and run.json does not
-                 record it. Like --gdb, it runs on the run-for drive
-                 (--renode-drive held is refused, auto picks run-for)
+                 coloured by the run's assertions, each board's layout where
+                 it has one (its .kicad_pcb, from the front and the back)
+                 with its pads and copper coloured the same way or by
+                 voltage, and the CPU's halt (reason, virtual time, PC and
+                 symbol), for reading while GDB holds the CPU (ADR-017).
+                 Reads only: the outputs are those of the same run without
+                 it, and run.json does not record it. Like --gdb, it runs
+                 on the run-for drive (--renode-drive held is refused;
+                 auto, the default, picks run-for)
   --ngspice-watchdog
                  <points per cell>,<points without progress> (default
                  200000,10000): ngspice's progress watchdog (ADR-015 D1). A

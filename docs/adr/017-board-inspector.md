@@ -2754,7 +2754,17 @@ a one-cell run and on an acyclic run at 10 ms grants, and, as its
 control, that the same one-cell run without them runs held. The
 `--inspect` help, its row in `site/reference/cli.md` and
 `site/guide/debugging.md` say that the run is on `run-for`, which is
-true in both cases.
+true in both cases. *(2026-12-19, after held step 3 was merged into this
+line with the PCB view, merge commit 80423a2: since ADR-003 Amendment
+15 `bb run`'s default drive is `auto`, so an inspected run without
+`--renode-drive` takes `auto`, which picks `run-for` as above: on E1, a
+feedback board made one-cell by `--gdb`, with `auto`'s line on stderr
+before GDB's line. `make inspect-api`'s reference run R has no `--gdb`
+and runs at bb's defaults, lookahead on, so it is not one-cell and runs
+`run-for` without a line. No inspector gate changed: its `--gdb` runs
+are compared with each other, with the `run-for` goldens and, at B's and
+S's first stop, with R's `nets.csv`, and R takes `run-for` under the old
+default and under `auto` alike, so no compared run changed its drive.)*
 
 **The grant mirror in the held drive (D4).** The mirror is fed in both
 drives, not refused in the held one. Its reset is at the start of

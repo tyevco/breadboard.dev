@@ -371,9 +371,12 @@ make gdb        # the M9 gate, about 5 min
 While GDB holds the CPU, `bb run --gdb <port> --inspect 0` shows the
 whole board in a browser (ADR-017): the project's KiCad sheets with every
 pin labelled by its net's voltage or level at the circuit's last exchange,
-green or red against the run's assertions (grey where none applies), and
-the halt's reason, virtual time, PC and symbol. `bb` prints the address
-(on `127.0.0.1`, with a per-run token); the inspector changes no output.
+green or red against the run's assertions (grey where none applies), each
+board's layout where it has one, from the front and the back, with its
+pads and copper green or red by the same assertions (their layer's copper
+tone where none applies) or coloured by voltage, and the halt's reason,
+virtual time, PC and symbol. `bb` prints the address (on `127.0.0.1`,
+with a per-run token); the inspector changes no output.
 See [Inspect the board at a breakpoint](https://tyevco.github.io/breadboard.dev/guide/debugging#inspect-the-board-at-a-breakpoint).
 
 ```sh
@@ -615,13 +618,16 @@ reference, ADR-003 Amendment 13) and `make inspect-api`.
 
 `make inspect-api` (ADR-017, the board inspector) runs `bb run --gdb
 --inspect` on E1. Without a debugger stop every output file equals the
-run without `--inspect` and the committed hashes; at two breakpoints the
-served values equal the reference run's `nets.csv` at the circuit's time
-to the µV, and the halt, the pending CPU changes and the colours are
-checked against GDB, the `pin_edge` records and the assertions. It took
-a median of 35.7 s on a 4-CPU host, over its `make test` budget of 30 s,
-so it runs in the nightly tier until it is measured on the baseline host
-(ADR-017, approver decision 3).
+run without `--inspect` and the committed hashes, and at reset both views
+of the layout (the board's `.kicad_pcb` from the front and the back) are
+served, only with the token. At two breakpoints the served values equal
+`nets.csv` at the circuit's time to the µV (the reference run's at the
+first, the run's own at the second), every pad of the front view is on
+its net with its net's value, and the halt, the pending CPU changes and
+the colours are checked against GDB, the `pin_edge` records and the
+assertions. It took a median of 35.7 s on a 4-CPU host, over its `make
+test` budget of 30 s, so it runs in the nightly tier until it is
+measured on the baseline host (ADR-017, approver decision 3).
 
 ## Feedback example
 
@@ -858,9 +864,14 @@ startup-perf`: 0.69–0.74 s on an idle host, 0.58–0.66 s at load 1.2–1.4,
 copy saves more), and by 0.95–1.09 s against the commit before ADR-004
 (ADR-004 Part A, Amendments 6, 7 and 8). On
 a warm pool (`bb pool run -- <command>`), each run leases a pre-warmed
-Renode process instead of starting one, and startup falls to 0.08–0.39 s.
-`make test` and the gate targets run on a pool by default (`POOL=0` runs
-them fresh).
+Renode process instead of starting one, and startup falls to 0.08–0.39 s;
+a run in Renode's held drive, which `bb run`'s default `auto` picks for
+an eligible one-cell run, and a `--gdb` run start Renode fresh (ADR-003
+Amendments 13 and 15). `make test` and the gate targets run on a pool by
+default (`POOL=0` runs them fresh); a one-cell reference that runs held
+under the default starts fresh, and one that stays on `run-for` (pinned
+to `--renode-drive run-for`, as the golden writers, the measurements and
+`make pool-equiv` are, or on a brown-out board) still leases.
 
 On Breadboard's ADC model (ADR-005) the ADC board gains 10× over its
 one-cell run: the model reads ADC_IN only at its sample instants, so the

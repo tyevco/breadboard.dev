@@ -216,17 +216,21 @@ runs the same locally. A nightly failure blocks the next milestone merge.
 [Inspect the board at a breakpoint](./debugging#inspect-the-board-at-a-breakpoint)).
 With no debugger stop the inspector is passive: the committed ok-cold
 hashes, and every output file equal to the same run without `--inspect`,
-while a client reads the snapshot in a tight loop. At two breakpoints,
-every value equals the reference run's `nets.csv` at the circuit's time
-to the µV, the halt, the PC and the pending CPU changes are checked
-against GDB and the run's `pin_edge` records, the colours against the
-assertions, and the same session without `--inspect` gives the same
-files. It took a median of 35.7 s on a 4-CPU host, over its `make test`
-budget of 30 s, so it runs in the nightly tier until it is measured on
+while a client reads the snapshot in a tight loop; at reset the layout's
+two views are served, only with the token. At two breakpoints, every
+value equals `nets.csv` at the circuit's time to the µV (the reference
+run's at the first, the run's own at the second), the halt, the PC and
+the pending CPU changes are checked against GDB and the run's `pin_edge`
+records, the colours against the assertions, every pad of the layout's
+front view is on its net of the `.kicad_pcb` with its net's value, each
+analog one against `nets.csv` as the labels are, and the same session
+without `--inspect` gives the same files. It took a median of 35.7 s on
+a 4-CPU host, over its `make test` budget of 30 s, so it runs in the nightly tier until it is measured on
 the baseline host (ADR-017, approver decision 3). Its local companion,
 `make inspect-test`, adds the page in headless Chromium (Playwright, not
-installed by `make setup`) with screenshots, a deliberately violated
-assertion, the wrong-order negative control, an attach halt and five
+installed by `make setup`) with screenshots, the layout from the front
+and the back in both colour modes with its layer switches, a deliberately
+violated assertion, the wrong-order negative control, an attach halt and five
 repeats; `make stop-view-test` checks the CPU engine's stop view with
 Renode and GDB alone.
 

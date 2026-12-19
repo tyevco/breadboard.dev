@@ -4000,9 +4000,11 @@ the commit step 3a starts from, on the same 4-CPU VM on 2026-12-18, in
 - **`make held-equiv`** (the full set, with the CLI's end-to-end drive
   tests first) PASS in 8 min 0 s (121 runs, 76 held; load 6.1 at its
   start).
-- **`make inspect-api`** PASS in 31.0 s: its four `--gdb --inspect` runs on
-  E1 take the `run-for` drive under the default, each with `auto`'s line
-  ("--gdb keeps the run-for drive").
+- **`make inspect-api`** PASS in 31.0 s: its four `--gdb` runs on E1 (P0,
+  P1, B and B0; P1 and B with `--inspect`) take the `run-for` drive under
+  the default, each with `auto`'s line ("--gdb keeps the run-for drive");
+  its fifth, R (no `--gdb`, at bb's defaults, so lookahead on), is not
+  one-cell and takes `run-for` without a line.
 - **`make dms-rail`** (E1's full gate, pooled) PASS in 57.6 s: its four
   one-cell references (`--max-quantum 10us`, no `--renode-drive`) ran held
   (each log has the held summary, 12 000 holds in 12 chunks, and the line
