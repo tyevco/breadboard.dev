@@ -2940,8 +2940,8 @@ the browser rotate:
 
 - a pad is `<g class="pad" ... transform="translate(x y) rotate(-a)
   translate(px py) rotate(-(pa - a))">`, its footprint's frame and then
-  its own, a direct child of its layer's group or of the `through`
-  group (below); the difference
+  its own, a direct child of its layer's pads group or of the last
+  `through` group (below); the difference
   is taken to (-180, 180] degrees, and a zero rotation is left out;
 - footprints are grouped only in the Fab layer, `<g data-ref="<ref>"
   transform="translate(x y) rotate(-a)">`; a copper graphic or an
@@ -2981,16 +2981,21 @@ written as exact decimal millimetres.
   `pcb::tests::view_box_of_a_turned_footprint_edge`). Neither vendored
   layout has such an item.
 - **`top`** draws the copper layers from the back to the front (B.Cu,
-  inner layers in reverse stack order, F.Cu), then F.Fab and the
-  references.
+  inner layers in reverse stack order, F.Cu), then the pads that span
+  layers, F.Fab and the references.
 - **`bottom`** is the board seen from behind. It is mirrored about the
   box's vertical centre line (`<g transform="matrix(-1 0 0 1 X 0)">`)
-  and draws from F.Cu to B.Cu, then B.Fab. Its value slots and
+  and draws from F.Cu to B.Cu, then the pads that span layers and
+  B.Fab. Its value slots and
   references carry `scale(-1 1)`, so their text reads left to right.
-- **Groups.** Each layer is a `<g class="layer" data-layer="F.Cu">`.
-  The classes are `outline`, `zone`, `cug`, `trk`, `via`, `pad`,
-  `hole`, `fab` and `ref`, styled by the page (no `style` attribute or element, as in
-  D9).
+- **Groups.** Each layer is drawn in `<g class="layer"
+  data-layer="F.Cu">`; a copper layer in two such groups, its items
+  (zones, copper graphics, tracks) and then its pads, with the vias that
+  face the viewer on it between them in a group `data-layer="through"`
+  (below). The classes are `outline`, `zone`, `cug`, `trk`, `via`,
+  `pad` (a pad's group), `cu` (a pad's copper shape, inside its `g.pad`),
+  `hole`, `pv` (a pad's value slot, see Pads), `fab` and `ref`, styled by
+  the page (no `style` attribute or element, as in D9).
 - **Copper nets.** Every copper item carries `data-net`: the board net
   of its PCB net, which is the name the importer gives it (ADR-007 D7:
   `<board>:<name>` in a project of more than one board). It is empty
@@ -3015,22 +3020,36 @@ written as exact decimal millimetres.
   directory.
 - **Items that span layers.** A via, and a pad whose copper is on more
   than one copper layer (a through-hole pad, an unplated hole on `*.Cu`
-  or `F&B.Cu`), is drawn once, so its id stays unique, in the group
-  `<g class="layer" data-layer="through">` after the copper layers' (so
-  over all of them; its presentation colour is the facing layer's). It
-  carries `data-span`, its copper layers in stack order: a via's from its
-  front layer to its back one (`<g data-span="F.Cu In1.Cu In2.Cu
-  B.Cu">` holding the via and its hole), a pad's as its layer list names
-  them (on the pad's group). The page shows it while any layer of its
-  span is shown (below). Main has 366 vias and 32 such pads (27 plated,
-  5 unplated), base 123 and 7 (4 and 3).
-- **Bytes.** Within each copper layer group come its zone fills, then
-  its copper graphics, its tracks and the pads whose copper is on that
-  layer alone, each kind in file order (so the pads are drawn over the
-  pours); the `through` group holds the vias, then the pads that span
-  layers, each in file order; the Fab group holds each footprint's
-  graphics (footprints in file order), then the board's own; the outline
-  and reference groups hold theirs in file order.
+  or `F&B.Cu`), is drawn once, so its id stays unique, outside every
+  copper layer's group, in a group `<g class="layer"
+  data-layer="through">`. A via goes in the one of the layer of its span
+  that faces the viewer (its front layer from the front, its back layer
+  from the back), written between that layer's items and its pads and
+  left out where no via faces on a layer: so a pad and its value stand
+  over a via in it, and a blind or buried via stays under every nearer
+  layer it does not reach. The pads go in the last such group, after
+  the copper layers (so over all of them). A group's presentation colour
+  is its layer's, the last one's the facing side's. Each item carries
+  `data-span`, its copper layers in stack order: a via's from its front
+  layer to its back one (`<g data-span="F.Cu In1.Cu In2.Cu B.Cu">`
+  holding the via and its hole), a pad's as its layer list names them
+  (on the pad's group). The page shows it while any layer of its span is
+  shown (below). Main has 366 vias and 32 such pads (27 plated, 5
+  unplated), base 123 and 7 (4 and 3); every via of both goes through,
+  so each view has two `through` groups, the vias' after the facing
+  layer's items. One case is left: with the facing layer switched off, a
+  via sits over the next layer's pads, so a via inside one of them would
+  cover its value (neither layout has one; the drawing order is fixed,
+  the switches are not).
+- **Bytes.** For each copper layer, in drawing order: its items group
+  (its zone fills, then its copper graphics, then its tracks), the
+  `through` group of the vias that face the viewer on it (when there is
+  one), and its pads group (the pads whose copper is on that layer
+  alone), each kind in file order, so the pads are drawn over the pours
+  and the vias. Then the last `through` group, the pads that span
+  layers in file order; the Fab group holds each footprint's graphics
+  (footprints in file order), then the board's own; the outline and
+  reference groups hold theirs in file order.
   Attributes are in a fixed order, with no date, path or tool string. The
   same file and parts give the same bytes on every host.
 
@@ -3080,13 +3099,20 @@ its layer switches. `file` is the layout as the project names it,
 never an absolute path: a source given as an absolute path, or one
 that leaves the project directory, is named by its path inside the
 project, or else by its file name. The schematic's label follows the
-same rule (it had the same hole), and so does the reader's message for
-a child sheet that is missing or does not read: `bb-kicad`'s
-`read_schematic` names it as its parent's Sheetfile does, relative to
-the root's directory, never by its full path (the unit test
-`inspect::schematic::tests::a_missing_child_sheet_is_named_relative`,
-on a project at an absolute path). board.json stays canonical JSON and
-static.
+same rule (it had the same hole), and so do its child sheets: `bb-kicad`'s
+`read_schematic` names each relative to the root's directory, an
+absolute Sheetfile too when it lies inside that directory, and a file
+outside it by its file name alone, in its pages (board.json's
+`pages[].file`), its sheet boxes (the sheet SVG's `File:` text), its
+warnings and its message for a child sheet that is missing or does not
+read; the full path is only the reader's key for opening the file (the
+unit tests `inspect::schematic::tests::a_missing_child_sheet_is_named_relative`
+and `an_absolute_sheetfile_is_named_without_its_path`, on a project at
+an absolute path, and `sheet::tests::absolute_sheet_files_are_named_without_their_path`,
+with a relative child of an outside file and a missing Windows path).
+Whether KiCad writes an absolute Sheetfile (for a file on another
+drive, say) is not verified here; the reader takes one either way.
+board.json stays canonical JSON and static.
 
 **The page.**
 
@@ -3109,7 +3135,8 @@ static.
 - **Value text** shows when the view is at most 20 mm across, or with a
   "values" switch, on the nearest copper layer shown (F.Cu from the
   front, B.Cu from the back, unless switched off), so that a value of
-  the far side never stands over a near pad. A value is drawn at its
+  the far side never stands over a near pad, and no via or track of
+  its own or a farther layer stands over it. A value is drawn at its
   slot's size, made smaller where the text with its glyph would be
   wider than its pad along its line, so that the values of neighbouring
   pads never run together; while the values show, the Fab lines and the
@@ -3119,12 +3146,14 @@ static.
   list gains a "layout" link.
 - **Switches** for the board's copper layers (from its layer table),
   Fab and the references. The inner layers start hidden. A layer's
-  switch hides its group; an item that spans layers stays while any
+  switch hides its groups; an item that spans layers stays while any
   layer of its span is shown, takes the neutral tone of the nearest of
   them shown, and shows its value when that is the nearest copper layer
   shown of all. So with F.Cu switched off from the front, every via and
   through-hole pad stays, in the back's tone, with the values of B.Cu.
   A layout that is not drawn shows its reasons and none of these tools.
+  A mode chosen while a layout loads applies to its chrome at once and
+  to its drawing when it arrives.
 - **The legend.** In status mode, the status colours with their
   glyphs, and the three copper tones in place of the sheets' grey. In
   voltage mode, the ramp with ticks in volts, the hatch and grey, each
@@ -3149,8 +3178,14 @@ hashes. The SVG bytes are a pure function of the file and the parts.
     0, 90, 180, 270 and -165 degrees on each side, every pad shape, an
     arc, a via and a zone, solder-mask openings on a track and a copper
     polygon, a rounded rectangle (the outline's and a copper one's) and
-    a hatched fill, with the expected SVG fragments, the `through` group
-    and every spanning item's `data-span`; `orient9.kicad_pcb` (KiCad
+    a hatched fill, with the expected SVG fragments, the group order (each
+    copper layer's items, its vias, its pads; then the spanning pads, from
+    both sides) and every spanning item's `data-span`; an inline 4-layer
+    layout (`via_order`): a through via inside an SMD pad, which comes
+    after its layer's track and before the pad, and two blind vias under
+    pads of other nets, In1.Cu-B.Cu (from the front in In1.Cu's slot,
+    before every F.Cu group) and F.Cu-In2.Cu (from the back in In2.Cu's);
+    `orient9.kicad_pcb` (KiCad
     9, 20241229): the numbered net form and the net table on pads,
     tracks, vias and a zone, and the view box without an outline;
     `noconnect.kicad_pcb`: a no-connect pin's two mounting pads (`X`,
@@ -3170,15 +3205,20 @@ hashes. The SVG bytes are a pure function of the file and the parts.
     footprints mirrored again (211).
   - The SVG goldens `tests/golden/pcb/dms-{main,base}.sha256` (both
     views), with every pad id unique, every part pin's pad present
-    with its `data-pin`, and every via and spanning pad once, in the
-    `through` group, with its span. `make pcb-golden-update` rewrites them, as
-    `schematic-golden-update` does the sheets'.
+    with its `data-pin`, every via once, with its span, in the `through`
+    group between its facing layer's items and pads, every spanning pad
+    once, with its span, in the last `through` group, nothing else in
+    either and no span anywhere else; its negative controls (a track
+    moved into the last `through` group, a zone fill into the vias', the
+    vias drawn after the pads) each fail it. `make pcb-golden-update`
+    rewrites them, as `schematic-golden-update` does the sheets'.
 - **G4 (`make inspect-api`, nightly).** board.json's `pcb` entry (drawn,
   both views); both SVGs served with the token, 404 without it and for
   an unknown side; the pad count and every pin's pad; and, at B's stops,
   the snapshot's values on the pads' nets.
-- **G5 (`make inspect-test`, local).** At S's two stops, the top view in
-  both modes:
+- **G5 (`make inspect-test`, local).** At each page check (S's two
+  stops and W's stop), the layout from the front and from the back, in
+  both modes (the colour checks of +3V3 and VLED below read the front):
   - every pad with a `data-pin` shows the same text, level and status as
     that pin's label on its sheet;
   - +3V3's pads and tracks are red at stop 1 (`e1-red.toml`);
@@ -3190,12 +3230,25 @@ hashes. The SVG bytes are a pure function of the file and the parts.
     the grey); values show when zoomed in, only on the nearest copper
     layer shown (F.Cu from the front, B.Cu from the back, checked from
     both sides by the drawing order and by the page's own mark), each
-    within its pad's width along its line, and no two overlapping;
+    within its pad's width along its line, no two overlapping, and each
+    shown on the canvas hit-tested at its centre: the item there is its
+    own pad (its text or copper), not a via, a track or another pad
+    (another pad of the same footprint and number, which shows the same
+    value, is counted and allowed);
   - the layer switches, from both sides: the inner layers start off;
     the facing layer switched off hides its group alone, and every via
     and pad that spans layers stays, in the tone of the nearest of its
     layers shown, with the values of the next layer, its through-hole
-    pads' among them; an inner layer switched on shows its group alone;
+    pads' among them; an inner layer switched on shows its groups alone;
+    and with the facing layer off and that inner layer on, the inner
+    layer is the nearest shown: every item that spans it is shown in the
+    inner tone (checked on at least one item), and the values shown are
+    those of the pads that span it, and no other;
+  - a mode chosen while the layout loads: a page entered from a sheet,
+    the layout's drawing held back 1.5 s by a Playwright route, Voltage
+    pressed while the tools show and no layout is on the canvas; the
+    drawing is painted in voltage mode and the mode hook, the pressed
+    button and the legend say voltage too;
   - the digital-only hatch: E1's runs have no digital-only net, so a
     second page is fed `board.json` and `snapshot.json` (Playwright's
     routes) with two analog nets made digital-only, at 0 and at 1; in
@@ -3287,8 +3340,9 @@ gates do:
   its radius and a hatched fill is drawn solid and counted; an angle in
   `%.10g`'s exponent form and a corner ratio with 16 decimals read. Each
   has its fixture case; `noconnect.kicad_pcb` is new.
-- **The schematic's child sheets** are named relative to the root (the
-  last absolute path a board.json could carry).
+- **The schematic's child sheets** are named relative to the root when
+  their Sheetfile is (an absolute Sheetfile kept its full path until the
+  second review fixes, below).
 - **The page.** A layout that is not drawn shows its reasons without the
   layout's tools.
 - **G5.** The nearest layer is now checked from the back as well, by the
@@ -3309,3 +3363,54 @@ against the 106.5-113.2 s (48.0-52.0 s) of the three runs measured
 above; `inspect-api` 32.7 s. The SVG goldens were rewritten twice,
 byte-identical, and the four views looked at whole and with the facing
 layer off.
+
+**Second review fixes (2026-12-19).** A third read-only review of the
+fix commit confirmed eight findings (two of them one fault, the vias'
+place); each is fixed at its cause, and the text above says what the
+bytes and the gates now do:
+
+- **The vias' place.** The first fix drew every via in the one
+  `through` group after all the copper, so a via stood over the facing
+  layer's pads and their values, and took the pointer there, and a blind
+  via of the far side stood over near copper it does not reach. A via is
+  now drawn between its facing layer's items and pads, in a `through`
+  group of its own, outside the layer's groups (so a layer's switch
+  still leaves it to its span), and a copper layer is drawn in two
+  groups for it; the pads that span layers keep the last `through`
+  group. G1's `via_order` (a via inside an SMD pad, blind In1.Cu-B.Cu
+  and F.Cu-In2.Cu vias under pads of other nets, from both sides) fails
+  on the first fix's renderer; G1's group checks now require that order
+  and nothing else in either `through` group, with three negative
+  controls; G5 hit-tests every value shown (1 655 at each page check;
+  105 of them stand under a larger pad of the same pin, a mounting
+  hole's ring of stitching pads, which shows the same value). The page
+  needed no change beyond reading a layer's names once.
+- **A mode chosen while the layout loads** left the chrome in the old
+  mode: `setMode` refreshed it only when a layout was already on the
+  canvas. It now does whenever the layout is drawn; G5 presses Voltage
+  while the drawing is held back.
+- **G5's layer switches** never made an inner layer the nearest shown;
+  they now also switch the facing layer off with an inner layer on.
+- **An absolute Sheetfile** reached board.json's `pages[].file`, the
+  sheet SVG's `data-file` and `File:` text and the problems verbatim,
+  against D11 (the first fix had closed only the relative case). The
+  reader now names it relative to the root's directory when it lies
+  inside it, else by its file name, keeping the full path only as its
+  key for opening the file (above).
+- **The text.** The class list (`cu`, `pv`), G5's lead (every page
+  check, both sides) and G1's.
+
+Negative controls, as before scratch mutations through a Playwright
+route (not committed): `setMode`'s old guard fails exactly the mode
+check, and a span's layer chosen among the outer layers only fails
+exactly the new inner-layer state, from both sides, at every page check
+(17 problems at each); a via added over C32's pad 2 in the served front
+view fails exactly the hit test (with the values switch and with
+In1.Cu on). The SVG goldens were rewritten twice, byte-identical, and
+the front view looked at (U2's detail: the vias over their tracks, under
+the pads and their values). Measured on the same 4-CPU VM, not an
+A/B: `make inspect-test` 116.8 and 121.0 s (its own wall time; the S,
+W, T phase 57.3 and 57.1 s), against 104.7 and 115.0 s at the first
+fix; the new checks run in the page checks, three at a time (the mode
+check holds a drawing back 1.5 s, the inner-layer state and the hit
+tests add a few seconds each); `inspect-api` 29.0 s.

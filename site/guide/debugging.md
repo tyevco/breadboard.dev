@@ -210,7 +210,10 @@ by an absolute path.
   through: it stays while any of them is shown, in the tone of the
   nearest one shown, with its label on that layer. Switch the front
   copper off and the back's tracks still end at their vias and pads, with
-  the through-hole pads' labels.
+  the through-hole pads' labels. A via is drawn with the layer of its
+  span nearest you, under that layer's pads: a pad and its label stand
+  over a via in it, and a via that does not reach the front (a blind
+  one) stays under the front's copper.
 
 The layout's SVGs are drawn once, from the file and `board.bbm`'s parts
 only, so they do not change while the run lasts; the page colours them

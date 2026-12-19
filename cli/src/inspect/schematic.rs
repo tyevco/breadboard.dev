@@ -301,6 +301,84 @@ mod tests {
         );
     }
 
+    /// The same for a Sheetfile written as an absolute path: inside the
+    /// root's directory it is named relative to it (the page list, the
+    /// sheet SVG's `data-file` and its sheet box's `File:` text, as for a
+    /// relative Sheetfile); outside it and missing, the problem names its
+    /// file name alone. E1's main sheets copied to a temporary directory,
+    /// the root's `Sheetfile "sensors.kicad_sch"` rewritten.
+    #[test]
+    fn an_absolute_sheetfile_is_named_without_its_path() {
+        let from = repo().join("examples/dial-me-spinner/kicad/main");
+        let tmp = std::env::temp_dir().join(format!("bb-inspect-abs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dir = tmp.join("proj/kicad/main");
+        std::fs::create_dir_all(&dir).unwrap();
+        for e in std::fs::read_dir(&from).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_some_and(|x| x == "kicad_sch") {
+                std::fs::copy(&p, dir.join(p.file_name().unwrap())).unwrap();
+            }
+        }
+        let root = dir.join("dial-me-spinner-main.kicad_sch");
+        let text = std::fs::read_to_string(&root).unwrap();
+        let rel = "(property \"Sheetfile\" \"sensors.kicad_sch\"";
+        assert_eq!(text.matches(rel).count(), 1);
+        let proj = tmp.join("proj");
+        assert!(proj.is_absolute());
+        let src = Source::Netlist("kicad/main/dial-me-spinner-main.net".into());
+        let abs = tmp.to_string_lossy().into_owned();
+        let bbm = bbcore::board::Board::parse(
+            &std::fs::read_to_string(repo().join("examples/dial-me-spinner/board.bbm")).unwrap(),
+        )
+        .unwrap();
+        let scope = crate::elab::InspectScope::default();
+        let map = crate::inspect::map::build(&bbm, &scope, &[], "main:U10", &[]);
+        let parts = &map.boards[0].parts;
+        // Inside: the same pages and SVGs as with the relative name.
+        let (label, root_path) = root_of(&proj, &src);
+        let want = draw("main", Some((&label, &root_path)), parts);
+        assert!(want.drawn, "{:?}", want.problems);
+        let inside = dir.join("sensors.kicad_sch");
+        std::fs::write(
+            &root,
+            text.replace(
+                rel,
+                &format!("(property \"Sheetfile\" \"{}\"", inside.display()),
+            ),
+        )
+        .unwrap();
+        let d = draw("main", Some((&label, &root_path)), parts);
+        let files: Vec<&str> = d.pages.iter().map(|p| p.file.as_str()).collect();
+        let want_files: Vec<&str> = want.pages.iter().map(|p| p.file.as_str()).collect();
+        assert!(d.drawn, "{:?}", d.problems);
+        assert_eq!(files, want_files);
+        assert!(files.contains(&"sensors.kicad_sch"), "{files:?}");
+        assert_eq!(d.svgs, want.svgs);
+        assert!(!d.svgs.values().any(|v| v.contains(&abs)));
+        // Outside and missing.
+        let outside = tmp.join("elsewhere/sensors.kicad_sch");
+        std::fs::write(
+            &root,
+            text.replace(
+                rel,
+                &format!("(property \"Sheetfile\" \"{}\"", outside.display()),
+            ),
+        )
+        .unwrap();
+        let d = draw("main", Some((&label, &root_path)), parts);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(!d.drawn);
+        assert_eq!(d.problems.len(), 1, "{:?}", d.problems);
+        assert!(
+            d.problems[0]
+                .starts_with("kicad/main/dial-me-spinner-main.kicad_sch: read sensors.kicad_sch: "),
+            "{:?}",
+            d.problems
+        );
+        assert!(!d.problems[0].contains(&abs), "{:?}", d.problems);
+    }
+
     /// A board without its schematic, or with a stale one, is a table with
     /// the reason; nothing fails.
     #[test]

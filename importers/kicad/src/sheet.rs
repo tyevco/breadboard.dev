@@ -229,13 +229,18 @@ pub fn read_schematic(root: &Path) -> Result<Schematic, String> {
         .and_then(|n| n.to_str())
         .ok_or_else(|| "the root schematic's path has no file name".to_string())?
         .to_string();
-    // A file is named as the parent's Sheetfile names it, relative to the
-    // root's directory, never by its full path (the inspector serves these
-    // messages, ADR-017 D11 and Amendment 3).
-    let mut load = |rel: &str| -> Result<String, String> {
-        std::fs::read_to_string(dir.join(rel)).map_err(|e| format!("read {rel}: {e}"))
+    // A file is named relative to the root's directory, or by its file name
+    // when it lies outside it, never by its full path (the inspector serves
+    // these names and messages, ADR-017 D11 and Amendment 3; see
+    // `Reader::child_file`). The loader gets the reader's key, which is the
+    // full path of a file outside the root's directory.
+    let base = std::path::absolute(&dir)
+        .ok()
+        .and_then(|p| p.to_str().map(lexical_abs));
+    let mut load = |key: &str| -> Result<String, String> {
+        std::fs::read_to_string(dir.join(key)).map_err(|e| e.to_string())
     };
-    Reader::new(&mut load).read(&name)
+    Reader::new(&mut load, base).read(&name)
 }
 
 /// The same from file texts keyed by the path relative to the root's
@@ -244,13 +249,13 @@ pub fn read_schematic_texts(
     files: &BTreeMap<String, String>,
     root: &str,
 ) -> Result<Schematic, String> {
-    let mut load = |rel: &str| -> Result<String, String> {
+    let mut load = |key: &str| -> Result<String, String> {
         files
-            .get(rel)
+            .get(key)
             .cloned()
-            .ok_or_else(|| format!("{rel}: no such file"))
+            .ok_or_else(|| "no such file".to_string())
     };
-    Reader::new(&mut load).read(root)
+    Reader::new(&mut load, None).read(root)
 }
 
 // ---------------------------------------------------------------------------
@@ -262,7 +267,15 @@ struct File {
 }
 
 struct Reader<'a> {
+    /// A file's text by its key (the error without the file's name).
     load: &'a mut dyn FnMut(&str) -> Result<String, String>,
+    /// The root's directory as an absolute path ('/'-separated, without
+    /// `.` or `..`), when known: an absolute Sheetfile inside it is named
+    /// relative to it.
+    base: Option<String>,
+    /// The files read from outside the root's directory: their key (the
+    /// full path) and the name everything returned shows (the file name).
+    outside: BTreeMap<String, String>,
     files: BTreeMap<String, File>,
     warnings: Vec<String>,
     seen_warnings: BTreeSet<String>,
@@ -285,9 +298,14 @@ struct Inst {
 }
 
 impl<'a> Reader<'a> {
-    fn new(load: &'a mut dyn FnMut(&str) -> Result<String, String>) -> Reader<'a> {
+    fn new(
+        load: &'a mut dyn FnMut(&str) -> Result<String, String>,
+        base: Option<String>,
+    ) -> Reader<'a> {
         Reader {
             load,
+            base,
+            outside: BTreeMap::new(),
             files: BTreeMap::new(),
             warnings: Vec::new(),
             seen_warnings: BTreeSet::new(),
@@ -307,7 +325,7 @@ impl<'a> Reader<'a> {
         if self.files.contains_key(rel) {
             return Ok(());
         }
-        let text = (self.load)(rel)?;
+        let text = (self.load)(rel).map_err(|e| format!("read {rel}: {e}"))?;
         let sx = sexp::parse(&text).map_err(|e| format!("{rel}: {e}"))?;
         if sx.head() != Some("kicad_sch") {
             return Err(format!("{rel}: not a KiCad schematic"));
@@ -323,7 +341,35 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
+    /// The hierarchy, with every file read from outside the root's
+    /// directory shown by its file name in the pages, the sheet boxes, the
+    /// warnings and the error (its full path is only the reader's key).
     fn read(mut self, root: &str) -> Result<Schematic, String> {
+        let res = self.read_tree(root);
+        // The longest key first, so that no key's replacement cuts another.
+        let mut keys: Vec<(&String, &String)> = self.outside.iter().collect();
+        keys.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+        let shown = |t: &str| -> String {
+            let mut t = t.to_string();
+            for (k, v) in &keys {
+                t = t.replace(k.as_str(), v);
+            }
+            t
+        };
+        let mut sch = res.map_err(|e| shown(&e))?;
+        for p in &mut sch.pages {
+            p.file = shown(&p.file);
+            for b in &mut p.sheets {
+                b.file = shown(&b.file);
+            }
+        }
+        for w in &mut sch.warnings {
+            *w = shown(w);
+        }
+        Ok(sch)
+    }
+
+    fn read_tree(&mut self, root: &str) -> Result<Schematic, String> {
         self.load_file(root)?;
         let rsx = &self.files[root].sx;
         let root_uuid = rsx
@@ -380,8 +426,41 @@ impl<'a> Reader<'a> {
         Ok(Schematic {
             root_uuid,
             pages,
-            warnings: self.warnings,
+            warnings: std::mem::take(&mut self.warnings),
         })
+    }
+
+    /// The key a sub-sheet's file is read and named by. KiCad resolves a
+    /// sheet file against the directory of the file that holds the sheet
+    /// (`SCH_IO_KICAD_SEXPR::loadHierarchy`). A relative name under a file
+    /// of the root's directory is named relative to that directory
+    /// ([`rel_join`]). An absolute name (a leading `/` or `\`, or a drive
+    /// letter), or a relative one under a file read from outside, is named
+    /// relative to the root's directory when it lies inside it; else its
+    /// full path is its key, recorded in `outside` with its file name,
+    /// which [`Reader::read`] shows in its place.
+    fn child_file(&mut self, parent: &str, name: &str) -> String {
+        let full = if is_abs(name) {
+            lexical_abs(name)
+        } else if self.outside.contains_key(parent) {
+            let dir = parent.rfind('/').map_or("", |i| &parent[..i]);
+            lexical_abs(&format!("{dir}/{name}"))
+        } else {
+            return rel_join(parent, name);
+        };
+        if let Some(rest) = self
+            .base
+            .as_deref()
+            .and_then(|b| full.strip_prefix(b))
+            .and_then(|r| r.strip_prefix('/'))
+        {
+            if !rest.is_empty() {
+                return rest.to_string();
+            }
+        }
+        let file = full.rsplit('/').next().unwrap_or("").to_string();
+        self.outside.insert(full.clone(), file);
+        full
     }
 
     fn walk(
@@ -604,7 +683,7 @@ impl<'a> Reader<'a> {
         }
         let name = name.unwrap_or("").to_string();
         let file = file.ok_or_else(|| format!("{rel}: sheet {name:?} names no file"))?;
-        let file = rel_join(rel, file);
+        let file = self.child_file(rel, file);
         // The page number of this instance: the entry for the parent's
         // instance path, or a KiCad 6 root's sheet_instances.
         let mut page = None;
@@ -896,10 +975,44 @@ fn unit_style(name: &str) -> Option<(u32, u32)> {
     Some((u, st))
 }
 
+/// A path that does not depend on the directory it is read from: a
+/// leading `/` or `\`, or a drive letter and a colon (a Windows path,
+/// which names no file here and is only shown by its file name).
+fn is_abs(name: &str) -> bool {
+    let b = name.as_bytes();
+    name.starts_with('/')
+        || name.starts_with('\\')
+        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+}
+
+/// An absolute path with `\` as `/` and without `.`, `..` or empty
+/// components (lexically: a `..` drops the component before it, none above
+/// the root), keeping a drive prefix.
+fn lexical_abs(path: &str) -> String {
+    let p = path.replace('\\', "/");
+    let (head, rest) = match p.find('/') {
+        Some(0) => ("", &p[1..]),
+        Some(i) if p[..i].ends_with(':') => (&p[..i], &p[i + 1..]),
+        _ => ("", p.as_str()),
+    };
+    let mut out: Vec<&str> = Vec::new();
+    for part in rest.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            x => out.push(x),
+        }
+    }
+    format!("{head}/{}", out.join("/"))
+}
+
 /// A sub-sheet's file relative to the root's directory: KiCad resolves a
 /// sheet file against the directory of the file that holds the sheet
 /// (`SCH_IO_KICAD_SEXPR::loadHierarchy`). A `..` above the root's
-/// directory is kept; an absolute path stays as it is.
+/// directory is kept; an absolute path stays as it is (the reader names
+/// one by [`Reader::child_file`] instead).
 fn rel_join(base: &str, name: &str) -> String {
     if name.starts_with('/') {
         return name.to_string();
@@ -1451,6 +1564,84 @@ mod tests {
         );
         let e = read_schematic_texts(&new, "top.kicad_sch").err().unwrap();
         assert!(e.contains("newer"), "{e}");
+    }
+
+    /// An absolute Sheetfile names its file by the file name alone in the
+    /// pages, the sheet boxes, the warnings and the error (ADR-017 D11): a
+    /// file outside the root's directory, a relative child of it (resolved
+    /// against its own directory, as KiCad does), and a missing Windows
+    /// path.
+    #[test]
+    fn absolute_sheet_files_are_named_without_their_path() {
+        let sheet = |uuid: &str, file: &str, page: &str, parent: &str| {
+            format!(
+                "(sheet (at 10 10) (size 20 10) (uuid \"{uuid}\") \
+                 (property \"Sheetname\" \"{uuid}\") (property \"Sheetfile\" \"{file}\") \
+                 (instances (project \"p\" (path \"{parent}\" (page \"{page}\")))))"
+            )
+        };
+        let mut files = BTreeMap::new();
+        files.insert(
+            "top.kicad_sch".to_string(),
+            format!(
+                "(kicad_sch (version 20250114) (uuid \"R\") (paper \"A4\") {} \
+                 (sheet_instances (path \"/\" (page \"1\"))))",
+                sheet("o", "/home/someone/shared/./lib/o.kicad_sch", "2", "/R"),
+            ),
+        );
+        // Newer than this build reads: a warning that names the file.
+        files.insert(
+            "/home/someone/shared/lib/o.kicad_sch".to_string(),
+            format!(
+                "(kicad_sch (version 20990101) (uuid \"O\") (paper \"A4\") {})",
+                sheet("p", "../p.kicad_sch", "3", "/R/o"),
+            ),
+        );
+        files.insert(
+            "/home/someone/shared/p.kicad_sch".to_string(),
+            "(kicad_sch (version 20250114) (uuid \"P\") (paper \"A4\"))".to_string(),
+        );
+        let r = read_schematic_texts(&files, "top.kicad_sch");
+        // 20990101 is refused, not warned: read it at a version it takes.
+        assert!(r.is_err());
+        let e = r.err().unwrap();
+        assert!(e.starts_with("o.kicad_sch: "), "{e}");
+        assert!(!e.contains("/home"), "{e}");
+        files.insert(
+            "/home/someone/shared/lib/o.kicad_sch".to_string(),
+            format!(
+                "(kicad_sch (version 20250114) (uuid \"O\") (paper \"A4\") {} (frobnicate))",
+                sheet("p", "../p.kicad_sch", "3", "/R/o"),
+            ),
+        );
+        let s = read_schematic_texts(&files, "top.kicad_sch").unwrap();
+        let got: Vec<&str> = s.pages.iter().map(|p| p.file.as_str()).collect();
+        assert_eq!(got, ["top.kicad_sch", "o.kicad_sch", "p.kicad_sch"]);
+        assert_eq!(s.pages[0].sheets[0].file, "o.kicad_sch");
+        assert_eq!(s.pages[1].sheets[0].file, "p.kicad_sch");
+        assert!(!s.warnings.is_empty());
+        assert!(
+            s.warnings.iter().all(|w| !w.contains("/home")),
+            "{:?}",
+            s.warnings
+        );
+        // A missing file outside, written as a Windows path.
+        let mut win = files.clone();
+        win.insert(
+            "top.kicad_sch".to_string(),
+            format!(
+                "(kicad_sch (version 20250114) (uuid \"R\") (paper \"A4\") {})",
+                sheet("w", "D:\\\\work\\\\w.kicad_sch", "2", "/R"),
+            ),
+        );
+        let e = read_schematic_texts(&win, "top.kicad_sch").err().unwrap();
+        assert_eq!(e, "read w.kicad_sch: no such file");
+        // The helpers.
+        assert!(is_abs("/a") && is_abs("\\\\srv\\x") && is_abs("C:/x") && is_abs("c:\\x"));
+        assert!(!is_abs("a/b") && !is_abs("../b") && !is_abs("x"));
+        assert_eq!(lexical_abs("/a/./b/../c//d"), "/a/c/d");
+        assert_eq!(lexical_abs("D:\\w\\..\\x.kicad_sch"), "D:/x.kicad_sch");
+        assert_eq!(lexical_abs("/../a"), "/a");
     }
 
     #[test]

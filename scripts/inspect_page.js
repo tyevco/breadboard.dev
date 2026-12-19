@@ -86,6 +86,8 @@ const [url, outDir, tag] = args;
 
 const problems = [];
 const bad = (m) => problems.push(m);
+// The values hit-tested by coverCheck, and those under a pad of their own pin.
+const hits = { hit: 0, samePin: 0 };
 
 function rank(s) {
   return s === 'out' ? 2 : s === 'in' ? 1 : 0;
@@ -168,7 +170,13 @@ async function viewWidth(page) {
 // being on it when its pad is in its group or its pad's span (data-span)
 // holds it; and how many filled slots of any other layer are displayed
 // (none may be: a far value never stands over a near pad). Displayed is
-// measured up the tree (a hidden group hides its children).
+// measured up the tree (a hidden group hides its children). And each
+// displayed value whose centre is on the canvas is hit-tested there: the
+// item under the pointer must be its own pad (its text or its copper), so
+// that no via, track or other pad stands over a value shown (`hit`
+// values tested, `covered` not their pad's, `coverEx` the first few;
+// `samePin` under another pad of the same footprint and number, which
+// shows the same value and is no fault).
 async function valuesShown(page) {
   const { w, hook } = await viewWidth(page);
   const r = await page.evaluate(() => {
@@ -180,13 +188,31 @@ async function valuesShown(page) {
     const cu = [...svg.querySelectorAll('g.layer')].filter((g) => (g.getAttribute('data-layer') || '').endsWith('.Cu') && vis(g));
     const near = cu.length ? cu[cu.length - 1].getAttribute('data-layer') : null;
     const pvl = svg.querySelector('g.layer.pv-layer');
-    const out = { near, pvLayer: pvl ? pvl.getAttribute('data-layer') : null, n: 0, shown: 0, far: 0, spanShown: 0 };
+    const out = { near, pvLayer: pvl ? pvl.getAttribute('data-layer') : null, n: 0, shown: 0, far: 0, spanShown: 0, hit: 0, covered: 0, coverEx: [], samePin: 0 };
+    const cv = document.getElementById('canvas').getBoundingClientRect();
     for (const t of svg.querySelectorAll('g.pad text.pv')) {
       if (!t.textContent) continue;
       const g = t.closest('g.pad');
       const sp = g.getAttribute('data-span');
       const onNear = sp ? sp.split(' ').includes(near) : t.closest('g.layer').getAttribute('data-layer') === near;
       const v = vis(t);
+      if (v) {
+        const r = t.getBoundingClientRect();
+        const [x, y] = [(r.left + r.right) / 2, (r.top + r.bottom) / 2];
+        if (x > cv.left && x < cv.right && y > cv.top && y < cv.bottom) {
+          out.hit += 1;
+          const e = document.elementFromPoint(x, y);
+          const h = e && e.closest('g.pad');
+          // Another pad of the same footprint and number (a mounting hole's
+          // ring of stitching pads under its large pad) is the same pin
+          // with the same value: counted, not a fault.
+          if (h && h !== g && h.dataset.ref === g.dataset.ref && h.dataset.pad === g.dataset.pad) out.samePin += 1;
+          else if (h !== g) {
+            out.covered += 1;
+            if (out.coverEx.length < 5) out.coverEx.push(`${g.id} under ${e ? `${e.tagName.toLowerCase()}.${e.getAttribute('class') || ''}${h ? ` of ${h.id}` : ''}` : 'nothing'}`);
+          }
+        }
+      }
       if (onNear) {
         out.n += 1;
         if (v) {
@@ -198,7 +224,14 @@ async function valuesShown(page) {
     return out;
   });
   const shown = r.n === 0 ? null : r.shown === r.n ? true : r.shown === 0 ? false : `${r.shown} of ${r.n}`;
-  return { w, hook, shown, far: r.far, near: r.near, pvLayer: r.pvLayer, spanShown: r.spanShown };
+  return { w, hook, shown, far: r.far, near: r.near, pvLayer: r.pvLayer, spanShown: r.spanShown, hit: r.hit, covered: r.covered, coverEx: r.coverEx, samePin: r.samePin };
+}
+
+// No value shown stands under another item (valuesShown's hit test).
+function coverCheck(v, where) {
+  hits.hit += v.hit;
+  hits.samePin += v.samePin;
+  if (v.covered) bad(`${where}: ${v.covered} of ${v.hit} values shown are under another item: ${v.coverEx.join('; ')}`);
 }
 
 // The display of the layout's groups and of the items that span layers:
@@ -238,9 +271,12 @@ async function layerState(page) {
 // that layer's group alone, and every via and every pad on more than one
 // copper layer stays drawn while a layer of its span is shown, in the tone
 // of the nearest of them, with its value when that is the nearest copper
-// layer shown; switching an inner layer on shows that layer's group alone.
-// Every switch is put back. `shot`, with --screens, takes a screenshot
-// with the facing layer off.
+// layer shown; switching an inner layer on shows that layer's groups
+// alone; with the facing layer off and that inner layer on, the inner layer
+// is the nearest shown: every item that spans it is drawn in the inner
+// tone, the values are those of that layer (the pads that span it) and no
+// other. Every switch is put back. `shot`, with --screens, takes a
+// screenshot with the facing layer off.
 async function layerSwitches(page, b, side, where, legend, shot) {
   const cuNames = b.pcb.layers;
   const facing = side === 'top' ? 'F.Cu' : 'B.Cu';
@@ -254,20 +290,24 @@ async function layerSwitches(page, b, side, where, legend, shot) {
   // The nearest of an item's layers shown, by the drawing order of the groups.
   const order = Object.keys(s0.groups).filter((n) => n.endsWith('.Cu'));
   const tone = (n) => (n === 'F.Cu' ? legend.front : n === 'B.Cu' ? legend.back : legend.inner);
+  // Returns the layers whose tone was checked on at least one item.
   const spanCheck = (st, label) => {
     const shownCu = order.filter((n) => st.groups[n]);
     let wrong = 0;
+    const toned = new Set();
     for (const x of st.span) {
       let on = '';
       for (const n of shownCu) if (x.span.includes(n)) on = n;
       const tag = `${label}: ${x.id} on ${x.span.join(' ')}`;
       if (x.shown !== (on !== '')) {
         if (wrong++ < 5) bad(`${where}: ${tag}: ${x.shown ? 'shown' : 'hidden'} with ${shownCu.join(', ')} shown`);
-      } else if (on && x.cls.includes('st-none') && x.tone !== tone(on)) {
-        if (wrong++ < 5) bad(`${where}: ${tag}: drawn in ${x.tone}, not ${on}'s copper tone ${tone(on)}`);
+      } else if (on && x.cls.includes('st-none')) {
+        toned.add(on);
+        if (x.tone !== tone(on) && wrong++ < 5) bad(`${where}: ${tag}: drawn in ${x.tone}, not ${on}'s copper tone ${tone(on)}`);
       }
     }
     if (wrong > 5) bad(`${where}: ${label}: and ${wrong - 5} more`);
+    return toned;
   };
   spanCheck(s0, 'default switches');
   const sw = (n) => page.click(`#layers input[data-layer="${n}"]`);
@@ -291,6 +331,7 @@ async function layerSwitches(page, b, side, where, legend, shot) {
   if (v.near !== other || v.pvLayer !== other) bad(`${where}: ${facing} off: the nearest copper layer shown is ${v.near}, the values' ${v.pvLayer} (want ${other})`);
   if (v.shown !== true || v.far) bad(`${where}: ${facing} off: the values of ${v.near} shown: ${v.shown}, ${v.far} of a farther layer`);
   if (pads.some((x) => x.span.includes(other)) && !v.spanShown) bad(`${where}: ${facing} off: no value of a pad on more than one layer shown`);
+  coverCheck(v, `${where}: ${facing} off`);
   await sw(facing);
   // An inner layer on: its group alone appears.
   const inner = cuNames.find((n) => n !== 'F.Cu' && n !== 'B.Cu');
@@ -304,6 +345,25 @@ async function layerSwitches(page, b, side, where, legend, shot) {
     spanCheck(s2, `${inner} on`);
     const v2 = await valuesShown(page);
     if (v2.near !== facing || v2.pvLayer !== facing || v2.far) bad(`${where}: ${inner} on: the values' layer ${v2.pvLayer}, nearest ${v2.near}, ${v2.far} of a farther layer`);
+    coverCheck(v2, `${where}: ${inner} on`);
+    // The facing layer off as well: the inner layer is the nearest shown.
+    await sw(facing);
+    const s4 = await layerState(page);
+    const label4 = `${facing} off, ${inner} on`;
+    for (const [n, d] of Object.entries(s0.groups)) {
+      const want = n === facing ? false : n === inner ? true : d;
+      if (s4.groups[n] !== want) bad(`${where}: ${label4}: the group ${n} is ${s4.groups[n] ? 'shown' : 'hidden'}`);
+    }
+    const toned = spanCheck(s4, label4);
+    const across = s4.span.filter((x) => x.span.includes(inner));
+    if (across.some((x) => !x.shown)) bad(`${where}: ${label4}: ${across.filter((x) => !x.shown).length} of ${across.length} items on ${inner} hidden`);
+    if (across.length && !toned.has(inner)) bad(`${where}: ${label4}: no item drawn in ${inner}'s tone was checked`);
+    const v4 = await valuesShown(page);
+    if (v4.near !== inner || v4.pvLayer !== inner) bad(`${where}: ${label4}: the nearest copper layer shown is ${v4.near}, the values' ${v4.pvLayer} (want ${inner})`);
+    if (v4.shown !== true || v4.far) bad(`${where}: ${label4}: the values of ${v4.near} shown: ${v4.shown}, ${v4.far} of a farther layer`);
+    if (across.some((x) => !x.via) && !v4.spanShown) bad(`${where}: ${label4}: no value of a pad on ${inner} shown`);
+    coverCheck(v4, `${where}: ${label4}`);
+    await sw(facing);
     await sw(inner);
   }
   await page.click('#values');
@@ -481,6 +541,72 @@ async function hatchCheck(ctx, url, b, board, snap, gen) {
   }
 }
 
+// A mode chosen while the layout loads (Amendment 3, G5): entered from a
+// sheet with its drawing held back by the route, the Voltage button is
+// pressed while the layout's tools are shown and no layout is on the
+// canvas yet. When the drawing arrives it is painted in voltage mode, and
+// the page's chrome says so too: the mode hook, the pressed button and the
+// voltage legend. Returns true when the race was run.
+async function modeRace(ctx, url, b, gen) {
+  const where = `${b.board} layout: a mode chosen while it loads`;
+  const view = b.pcb.views.find((v) => v.side === 'top');
+  const page = await ctx.newPage();
+  page.on('console', (m) => {
+    if (m.type() === 'error') bad(`${where}: console error: ${m.text()}`);
+  });
+  page.on('pageerror', (e) => bad(`${where}: page error: ${e}`));
+  let held = 0;
+  await page.route(
+    (u) => u.pathname.endsWith(`/${view.svg}`),
+    async (route) => {
+      held += 1;
+      await new Promise((r) => setTimeout(r, 1500));
+      try {
+        await route.continue();
+      } catch (e) {
+        // The page closed first.
+      }
+    },
+  );
+  try {
+    await page.goto(url);
+    await page.waitForSelector('body[data-settled="1"]', { timeout: 15000 });
+    if ((await page.evaluate(() => document.body.dataset.view)) === 'layout') {
+      bad(`${where}: the page starts on a layout`);
+      return false;
+    }
+    await page.click(`button.tab[data-board="${b.board}"][data-layout="1"]`);
+    await page.waitForFunction(() => !document.getElementById('pcb-tools').hidden, null, { timeout: 5000 });
+    const loading = await page.evaluate(() => !document.querySelector('#canvas svg.pcb'));
+    await page.click('#mode-voltage');
+    await page.waitForFunction(
+      (g) => {
+        const s = document.querySelector('#canvas svg.pcb');
+        return document.body.dataset.settled === '1' && s && s.getAttribute('data-labelled') === `${g} voltage`;
+      },
+      String(gen),
+      { timeout: 30000 },
+    );
+    const got = await page.evaluate(() => ({
+      mode: document.body.dataset.pcbMode,
+      status: document.getElementById('mode-status').getAttribute('aria-pressed'),
+      voltage: document.getElementById('mode-voltage').getAttribute('aria-pressed'),
+      legendS: !document.getElementById('legend').hidden,
+      legendV: !document.getElementById('legend-v').hidden,
+    }));
+    if (!loading || held !== 1) {
+      bad(`${where}: the race was not run (a layout on the canvas: ${!loading}, ${held} requests held)`);
+      return false;
+    }
+    if (got.mode !== 'voltage' || got.status !== 'false' || got.voltage !== 'true' || got.legendS || !got.legendV) {
+      bad(`${where}: painted in voltage mode, but the chrome shows ${JSON.stringify(got)}`);
+    }
+    return true;
+  } finally {
+    await page.close();
+  }
+}
+
 // What the snapshot gives one pin: {uv, level, status}, by D8 and D11.
 function expected(p, nets, snap) {
   const by = (arr, key) => new Map((arr || []).map((x) => [x[key], x]));
@@ -515,7 +641,7 @@ function expected(p, nets, snap) {
   if (screens) fs.mkdirSync(screens, { recursive: true });
   const origin = new URL(url).origin;
   const browser = await chromium.launch();
-  const counts = { pins: 0, slots: 0, filled: 0, why: 0, pages: 0, overlaps: 0, screens: [], pads: 0, copper: 0, views: 0, fitted: 0, switches: 0, hatched: 0 };
+  const counts = { pins: 0, slots: 0, filled: 0, why: 0, pages: 0, overlaps: 0, screens: [], pads: 0, copper: 0, views: 0, fitted: 0, switches: 0, hatched: 0, raced: 0 };
   const pcbOut = {}; // board -> side -> mode -> {nets: {net: summary}, scale_top_uv}
   let hatchOut = null; // the digital-only hatch check: {nets, hatched, pads, copper}
   try {
@@ -880,6 +1006,8 @@ function expected(p, nets, snap) {
             const v1 = await valuesShown(page);
             if (!(v1.w <= 20 && v1.shown === true)) bad(`${where}: values shown ${v1.shown} at a view ${v1.w} mm across`);
             if (v1.far) bad(`${where}: ${v1.far} values of a farther copper layer shown`);
+            coverCheck(v1, `${where}: zoomed in`);
+            if (!v1.hit) bad(`${where}: zoomed in, no value shown on the canvas to hit-test`);
             if (v1.near !== 'F.Cu' || v1.pvLayer !== 'F.Cu') bad(`${where}: zoomed in, the nearest copper layer shown is ${v1.near} and the values' ${v1.pvLayer} (want F.Cu)`);
             if (!(Math.abs(v1.hook - v1.w) <= 0.002 * v1.w + 0.002)) bad(`${where}: the page's view width ${v1.hook} mm, the canvas shows ${v1.w} mm`);
             await page.mouse.move(5, 5);
@@ -900,6 +1028,7 @@ function expected(p, nets, snap) {
             if (vs.near !== want || vs.pvLayer !== want) bad(`${where}: the nearest copper layer shown is ${vs.near} and the values' ${vs.pvLayer} (want ${want})`);
             if (vs.shown !== true) bad(`${where}: the values switch shows ${vs.shown} of the values of ${vs.near}`);
             if (vs.far) bad(`${where}: ${vs.far} values of a farther copper layer shown`);
+            coverCheck(vs, `${where}: the values switch`);
             await page.click('#values');
           }
           // The geometry: with the values on, every value text and
@@ -1047,6 +1176,7 @@ function expected(p, nets, snap) {
     if (hb) {
       hatchOut = (await hatchCheck(ctx, url, hb, board, snap, snap.kernel.gen)) || null;
       if (hatchOut) counts.hatched = hatchOut.hatched;
+      if (await modeRace(ctx, url, hb, snap.kernel.gen)) counts.raced += 1;
     }
     // Back to the first sheet (it clears the selection).
     const first = board.boards.find((x) => x.drawn && x.pages.length);
@@ -1057,6 +1187,8 @@ function expected(p, nets, snap) {
   } finally {
     await browser.close();
   }
+  counts.hit = hits.hit;
+  counts.samePin = hits.samePin;
   const res = { ok: problems.length === 0, problems, counts, pcb: pcbOut, hatch: hatchOut };
   fs.writeFileSync(path.join(outDir, `${tag}.page.json`), JSON.stringify(res, null, 1) + '\n');
   console.log(`inspect_page: ${tag}: ${res.ok ? 'ok' : 'FAIL'} (${counts.slots} slots, ${counts.filled} values, ${counts.why} reasons, ${counts.pages} pages, ${counts.views} layout views with ${counts.pads} pads and ${counts.copper} copper items, ${counts.screens.length} screenshots)`);

@@ -58,16 +58,23 @@
 //! integers; an arc's centre and radius come from its three points through
 //! IEEE 754 `+ - * / sqrt` only (which round the same on every platform),
 //! and its flags from exact integer cross and dot products. No `sin`,
-//! `cos` or `atan2` reaches an output byte. Within each copper layer group
-//! come its zone fills, then its copper graphics, its tracks and the pads
-//! whose copper is on that layer alone, each kind in file order. After the
-//! copper layers, the group `data-layer="through"` holds the items that
-//! span layers, each once: every via (with its hole, in a `<g
-//! data-span="..">`), then every pad on more than one copper layer (with
-//! `data-span` on its group), so that one layer switched off leaves them
-//! in view while another layer of their span is shown. The Fab group
-//! holds each footprint's graphics (footprints in file order), then the
-//! board's own; the outline and reference groups hold theirs in file
+//! `cos` or `atan2` reaches an output byte. The copper layers are drawn
+//! from the farthest to the one facing the viewer, each in two groups of
+//! its own `data-layer`: first its zone fills, its copper graphics and its
+//! tracks, then the pads whose copper is on that layer alone, each kind in
+//! file order. Between the two, a group `data-layer="through"` holds the
+//! vias that face the viewer on that layer (the front layer of their span
+//! from the front, its back layer from the back), each with its hole in a
+//! `<g data-span="..">`; it is left out where there is none. So a via
+//! stands over its facing layer's copper and under that layer's pads and
+//! their values, and a blind or buried via under every nearer layer it
+//! does not reach. After the copper layers, a last group
+//! `data-layer="through"` holds every pad on more than one copper layer
+//! (with `data-span` on its group). Every item that spans layers is drawn
+//! once, outside any copper layer's group, so that one layer switched off
+//! leaves it in view while another layer of its span is shown. The Fab
+//! group holds each footprint's graphics (footprints in file order), then
+//! the board's own; the outline and reference groups hold theirs in file
 //! order. Attributes are in a
 //! fixed order, with no date, path or tool string, and only `Vec` and
 //! `BTreeMap` iteration.
@@ -2069,16 +2076,19 @@ pub fn render_layout(l: &Layout, side: Side, annot: &PcbAnnot<'_>) -> String {
         l.vias.iter().map(|v| via_span(v, &l.copper)).collect();
     let n = l.copper.len();
     // Top: from the back (B.Cu) to the front; bottom: from the front to
-    // the back, so the layer facing the viewer is drawn last.
+    // the back, so the layer facing the viewer is drawn last. Each layer:
+    // its items, the vias that face the viewer on it, its pads.
     let order: Vec<usize> = if bottom {
         (0..n).collect()
     } else {
         (0..n).rev().collect()
     };
     for li in order {
-        copper_layer(&mut s, l, li, side, annot, &info);
+        copper_layer(&mut s, l, li, annot);
+        via_slot(&mut s, l, li, side, annot, &spans);
+        pad_layer(&mut s, l, li, side, annot, &info);
     }
-    through_layer(&mut s, l, side, annot, &info, &spans);
+    through_layer(&mut s, l, side, annot, &info);
     fab_layer(&mut s, l, bottom);
     outline_layer(&mut s, l);
     refs_layer(&mut s, l, bottom);
@@ -2095,24 +2105,31 @@ fn span_attr(l: &Layout, layers: impl Iterator<Item = usize>) -> String {
     names.join(" ")
 }
 
-/// One copper layer's group: its zone fills, copper graphics, tracks and
-/// the pads whose copper is on this layer alone. A via or a pad on more
-/// than one copper layer is drawn once, in [`through_layer`].
-fn copper_layer(
-    s: &mut String,
-    l: &Layout,
-    li: usize,
-    side: Side,
-    annot: &PcbAnnot<'_>,
-    info: &[Vec<PadInfo>],
-) {
-    let name = &l.copper[li];
+/// The layer of a span that faces the viewer: its front layer from the
+/// front, its back layer from the back (indices into the stack, the front
+/// first).
+fn facing((front, back): (usize, usize), side: Side) -> usize {
+    match side {
+        Side::Top => front,
+        Side::Bottom => back,
+    }
+}
+
+/// The opening tag of a copper layer's group (its items' or its pads').
+fn layer_open(s: &mut String, l: &Layout, li: usize) {
     let c = copper_colour(li, l.copper.len());
     let _ = writeln!(
         s,
         "<g class=\"layer\" data-layer=\"{}\" fill=\"{c}\" stroke=\"{c}\" stroke-width=\"0\">",
-        esc(name)
+        esc(&l.copper[li])
     );
+}
+
+/// The first group of a copper layer: its zone fills, copper graphics and
+/// tracks, each kind in file order.
+fn copper_layer(s: &mut String, l: &Layout, li: usize, annot: &PcbAnnot<'_>) {
+    let name = &l.copper[li];
+    layer_open(s, l, li);
     for z in l.zones.iter().filter(|z| z.layer == *name) {
         let _ = writeln!(
             s,
@@ -2144,46 +2161,45 @@ fn copper_layer(
             fmt_nm(t.width)
         );
     }
-    for (fp, fi) in l.footprints.iter().zip(info) {
-        for (p, pi) in fp.pads.iter().zip(fi) {
-            if pi.cu == [li] {
-                pad_el(s, fp, p, &pi.id, side, annot, None);
-            }
-        }
-    }
     s.push_str("</g>\n");
 }
 
-/// The items that span copper layers, after the copper layers' groups (so
-/// over all of them, as KiCad draws them): every via, then every pad whose
-/// copper is on more than one layer (through-hole pads, unplated holes),
-/// each in file order and drawn once, so its id stays unique. Each carries
-/// `data-span`, its copper layers in stack order (a via's from its front
-/// layer to its back one, a pad's as its layer list names them): the page
-/// shows it while any layer of its span is shown, and its value on the
-/// nearest of them. The group's presentation colour is the facing layer's.
-fn through_layer(
+/// The vias that face the viewer on copper layer `li` (the front layer of
+/// their span from the front, its back layer from the back), each in file
+/// order with its hole in a `<g data-span="..">` (its copper layers from
+/// its front layer to its back one), in a group `data-layer="through"` of
+/// their own, written when there is one, between the layer's items and its
+/// pads: a via stands over the copper of its facing layer and under that
+/// layer's pads and their values, and under every layer nearer the viewer
+/// that it does not reach (a blind or buried via). Being outside the
+/// layer's group, a switched-off layer does not hide it: the page shows it
+/// while any layer of its span is shown, in the tone of the nearest of them.
+fn via_slot(
     s: &mut String,
     l: &Layout,
+    li: usize,
     side: Side,
     annot: &PcbAnnot<'_>,
-    info: &[Vec<PadInfo>],
     via_spans: &[Option<(usize, usize)>],
 ) {
-    let n = l.copper.len();
-    let c = match side {
-        Side::Top => copper_colour(0, n),
-        Side::Bottom => copper_colour(n - 1, n),
-    };
-    let _ = writeln!(
-        s,
-        "<g class=\"layer\" data-layer=\"through\" fill=\"{c}\" stroke=\"{c}\" stroke-width=\"0\">"
-    );
+    let mut open = false;
     for (v, span) in l.vias.iter().zip(via_spans) {
-        let Some((front, back)) = *span else {
+        let Some(span) = *span else {
             continue;
         };
-        let _ = writeln!(s, "<g data-span=\"{}\">", span_attr(l, front..=back));
+        if facing(span, side) != li {
+            continue;
+        }
+        if !open {
+            let c = copper_colour(li, l.copper.len());
+            let _ = writeln!(
+                s,
+                "<g class=\"layer\" data-layer=\"through\" fill=\"{c}\" stroke=\"{c}\" \
+                 stroke-width=\"0\">"
+            );
+            open = true;
+        }
+        let _ = writeln!(s, "<g data-span=\"{}\">", span_attr(l, span.0..=span.1));
         let (cx, cy) = (fmt_nm(v.at.x), fmt_nm(v.at.y));
         let _ = writeln!(
             s,
@@ -2200,6 +2216,56 @@ fn through_layer(
         }
         s.push_str("</g>\n");
     }
+    if open {
+        s.push_str("</g>\n");
+    }
+}
+
+/// The second group of a copper layer: the pads whose copper is on this
+/// layer alone, in file order (a pad on more than one copper layer is
+/// drawn once, in [`through_layer`]).
+fn pad_layer(
+    s: &mut String,
+    l: &Layout,
+    li: usize,
+    side: Side,
+    annot: &PcbAnnot<'_>,
+    info: &[Vec<PadInfo>],
+) {
+    layer_open(s, l, li);
+    for (fp, fi) in l.footprints.iter().zip(info) {
+        for (p, pi) in fp.pads.iter().zip(fi) {
+            if pi.cu == [li] {
+                pad_el(s, fp, p, &pi.id, side, annot, None);
+            }
+        }
+    }
+    s.push_str("</g>\n");
+}
+
+/// The pads whose copper is on more than one layer (through-hole pads,
+/// unplated holes), after the copper layers' groups (so over all of them),
+/// in file order and each drawn once, so its id stays unique, in the group
+/// `data-layer="through"`. Each carries `data-span`, its copper layers as
+/// its layer list names them, in stack order: the page shows it while any
+/// layer of its span is shown, and its value on the nearest of them. The
+/// group's presentation colour is the facing layer's.
+fn through_layer(
+    s: &mut String,
+    l: &Layout,
+    side: Side,
+    annot: &PcbAnnot<'_>,
+    info: &[Vec<PadInfo>],
+) {
+    let n = l.copper.len();
+    let c = match side {
+        Side::Top => copper_colour(0, n),
+        Side::Bottom => copper_colour(n - 1, n),
+    };
+    let _ = writeln!(
+        s,
+        "<g class=\"layer\" data-layer=\"through\" fill=\"{c}\" stroke=\"{c}\" stroke-width=\"0\">"
+    );
     for (fp, fi) in l.footprints.iter().zip(info) {
         for (p, pi) in fp.pads.iter().zip(fi) {
             if pi.cu.len() > 1 {

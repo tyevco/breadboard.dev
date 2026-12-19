@@ -995,14 +995,18 @@ def page_ok(a, r, tag):
         return bad(f"{r.name}: {tag}: the page check wrote no result")
     p = json.loads(f.read_text())
     c = p["counts"]
-    # Both sides' layer switches and the hatch ran (each fails the page itself when it finds a fault).
-    check(p["ok"] and c.get("switches", 0) >= 2 and c.get("hatched", 0) > 0,
+    # Both sides' layer switches, the hatch and the mode chosen while the layout loads ran (each
+    # fails the page itself when it finds a fault).
+    check(p["ok"] and c.get("switches", 0) >= 2 and c.get("hatched", 0) > 0 and c.get("raced", 0) > 0
+          and c.get("hit", 0) > 0,
           f"{r.name}: {tag}: the page in Chromium: {c['slots']} labels equal the snapshot "
           f"({c['filled']} values, {c['why']} reasons), {c['pages']} sheets, no overlap, the legend's "
           f"colours; the layout in {c.get('views', 0)} views ({c.get('pads', 0)} pads equal to their pins' "
           f"labels, {c.get('copper', 0)} copper items in their colours, the back mirrored, every text upright, "
-          f"{c.get('fitted', 0)} values each within its pad and none overlapping, the layer switches in "
-          f"{c.get('switches', 0)} views, {c.get('hatched', 0)} items in the digital-only hatch); "
+          f"{c.get('fitted', 0)} values each within its pad and none overlapping, {c.get('hit', 0)} values "
+          f"hit-tested on their own pads ({c.get('samePin', 0)} under a pad of the same pin), the layer switches in "
+          f"{c.get('switches', 0)} views, {c.get('hatched', 0)} items in the digital-only hatch, "
+          f"a mode chosen while the layout loads {c.get('raced', 0)} time(s)); "
           f"no console error, no other origin; {len(c['screens'])} screenshots",
           "; ".join(p["problems"][:8]))
     return p

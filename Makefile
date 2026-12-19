@@ -1729,10 +1729,11 @@ gdb gdb-test: firmware bb
 # board.json's pcb entry, both views served (and refused without the token), every pin's pad and, at
 # B's stops, the pads' nets and values against the reference; inspect-test the layout from the front
 # and the back in both modes (pads equal to their pins' labels, every copper item's colour, the ramp,
-# values only when zoomed in, on the nearest copper layer, within their pads and not overlapping,
-# the back mirrored, every text upright, the layer switches with every via and through-hole pad
-# kept while a layer of its span is shown, and the digital-only hatch on a page fed two analog nets
-# as digital-only) with screenshots of the whole board and of U2 and D101.
+# values only when zoomed in, on the nearest copper layer, within their pads, not overlapping and
+# under no other item, the back mirrored, every text upright, the layer switches with every via and
+# through-hole pad kept while a layer of its span is shown (an inner layer the nearest one too), the
+# digital-only hatch on a page fed two analog nets as digital-only, and a mode chosen while the
+# layout loads) with screenshots of the whole board and of U2 and D101.
 # make stop-view-test (G7, local): the CPU engine's stop view with Renode and GDB and no CLI.
 # make schematic-golden-update: rewrite tests/golden/schematic/dms-main.sha256 (review the SVGs).
 # make pcb-golden-update (ADR-017 Amendment 3): rewrite tests/golden/pcb/dms-{main,base}.sha256, the

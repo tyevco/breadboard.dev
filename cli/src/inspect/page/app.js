@@ -705,7 +705,8 @@ function buildLayers(board, pcb, svg) {
   box.replaceChildren();
   let names = pcb.layers || [];
   if (!names.length) {
-    names = [...svg.querySelectorAll('g.layer')].map((g) => g.getAttribute('data-layer') || '').filter((n) => n.endsWith('.Cu'));
+    // A copper layer is drawn in two groups (its items, then its pads).
+    names = [...new Set([...svg.querySelectorAll('g.layer')].map((g) => g.getAttribute('data-layer') || '').filter((n) => n.endsWith('.Cu')))];
   }
   if (!S.layerSeen.has(board)) {
     S.layerSeen.add(board);
@@ -731,15 +732,17 @@ function buildLayers(board, pcb, svg) {
   sw('refs', 'refs', 'The references');
 }
 
-// The layer switches hide a layer's group. The values show on one copper
-// layer, the nearest one shown (drawn last: F.Cu from the front, B.Cu from
-// the back, unless it is switched off), so that a value of the far side
-// never stands over a near pad (class pv-layer). A via or a pad on more
-// than one copper layer is drawn once, in the group after the copper
-// layers, with its layers in data-span: it stays while any of them is
-// shown (else class off), takes the tone of the nearest of them shown
-// (data-on), and shows its value when that is the nearest copper layer
-// shown of all (class pv-near).
+// The layer switches hide a layer's groups (a copper layer has two: its
+// items, then its pads). The values show on one copper layer, the nearest
+// one shown (drawn last: F.Cu from the front, B.Cu from the back, unless it
+// is switched off), so that a value of the far side never stands over a
+// near pad (class pv-layer, on that layer's pads group). A via or a pad on
+// more than one copper layer is drawn once, outside the copper layers'
+// groups, in a group "through" (a via between its facing layer's items and
+// pads, a pad after all the copper layers), with its layers in data-span:
+// it stays while any of them is shown (else class off), takes the tone of
+// the nearest of them shown (data-on), and shows its value when that is
+// the nearest copper layer shown of all (class pv-near).
 function applyLayers(board) {
   const svg = $('canvas').querySelector('svg.pcb');
   if (!svg) return;
@@ -989,8 +992,11 @@ function setSide(side) {
 function setMode(mode) {
   if (S.mode === mode) return;
   S.mode = mode;
-  // A layout that is not drawn has no tools to show.
-  if (S.cur && S.cur.layout && $('canvas').querySelector('svg.pcb')) {
+  // A layout that is not drawn has no tools to show. One that is still
+  // loading takes the mode's chrome now (its tools are already shown) and
+  // is painted in the new mode when it arrives (labelLayout finds no
+  // drawing until then).
+  if (S.cur && S.cur.layout && (layoutOf(S.cur.board) || {}).drawn) {
     layoutChrome(true);
     labelLayout();
   }

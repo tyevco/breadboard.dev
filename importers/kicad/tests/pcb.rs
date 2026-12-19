@@ -146,6 +146,21 @@ fn layer_of<'a>(svg: &'a str, needle: &str) -> &'a str {
     &svg[j..j + svg[j..].find('"').unwrap()]
 }
 
+/// Each layer group's `data-layer` and its text, from its opening tag to
+/// the next group's (the groups are not nested).
+fn groups_of(svg: &str) -> Vec<(&str, &str)> {
+    let open = "<g class=\"layer\" data-layer=\"";
+    let at: Vec<usize> = svg.match_indices(open).map(|(i, _)| i).collect();
+    at.iter()
+        .enumerate()
+        .map(|(k, &i)| {
+            let r = &svg[i + open.len()..];
+            let end = at.get(k + 1).copied().unwrap_or(svg.len());
+            (&r[..r.find('"').unwrap()], &svg[i..end])
+        })
+        .collect()
+}
+
 /// Each pad group's `id` and `data-pin`, in order.
 fn pads_of(svg: &str) -> Vec<(&str, &str)> {
     let open = "<g class=\"pad\" id=\"";
@@ -818,12 +833,21 @@ fn fixture_svg() {
     assert!(bottom.contains("<g transform=\"matrix(-1 0 0 1 60 0)\">\n"));
     assert!(top.ends_with("</g>\n</svg>\n"));
     assert!(bottom.ends_with("</g>\n</g>\n</svg>\n"));
+    // Each copper layer in two groups (its items, its pads), the vias that
+    // face the viewer on it between them (the fixture's one via goes
+    // through: F.Cu from the front, B.Cu from the back), then the pads on
+    // more than one layer.
     assert_eq!(
         layers_of(&top),
         [
             "B.Cu",
+            "B.Cu",
+            "In2.Cu",
             "In2.Cu",
             "In1.Cu",
+            "In1.Cu",
+            "F.Cu",
+            "through",
             "F.Cu",
             "through",
             "F.Fab",
@@ -835,8 +859,13 @@ fn fixture_svg() {
         layers_of(&bottom),
         [
             "F.Cu",
+            "F.Cu",
+            "In1.Cu",
             "In1.Cu",
             "In2.Cu",
+            "In2.Cu",
+            "B.Cu",
+            "through",
             "B.Cu",
             "through",
             "B.Fab",
@@ -849,14 +878,23 @@ fn fixture_svg() {
          stroke-width=\"0\">\n"
     ));
     // The items that span layers take the facing layer's colour.
-    assert!(top.contains(
-        "<g class=\"layer\" data-layer=\"through\" fill=\"#c83434\" stroke=\"#c83434\" \
-         stroke-width=\"0\">\n"
-    ));
-    assert!(bottom.contains(
-        "<g class=\"layer\" data-layer=\"through\" fill=\"#4d7fc4\" stroke=\"#4d7fc4\" \
-         stroke-width=\"0\">\n"
-    ));
+    assert_eq!(
+        top.matches(
+            "<g class=\"layer\" data-layer=\"through\" fill=\"#c83434\" stroke=\"#c83434\" \
+             stroke-width=\"0\">\n"
+        )
+        .count(),
+        2
+    );
+    assert_eq!(
+        bottom
+            .matches(
+                "<g class=\"layer\" data-layer=\"through\" fill=\"#4d7fc4\" \
+                 stroke=\"#4d7fc4\" stroke-width=\"0\">\n"
+            )
+            .count(),
+        2
+    );
     for svg in [&top, &bottom] {
         assert!(!svg.contains(" style=") && !svg.contains("<style"));
     }
@@ -1070,8 +1108,9 @@ fn fixture_svg() {
         assert_eq!(layer_of(&top, frag), layer, "{frag}");
         assert_eq!(layer_of(&bottom, frag), layer, "{frag}");
     }
-    // The via: drawn once, with its hole, in the group of the items that
-    // span layers, its span from its front layer to its back one.
+    // The via: drawn once, with its hole, in a group of the items that span
+    // layers (its facing layer's, between that layer's items and its pads),
+    // its span from its front layer to its back one.
     let via = "<g data-span=\"F.Cu In1.Cu In2.Cu B.Cu\">\n<circle class=\"via\" data-net=\"/A\" \
                cx=\"5\" cy=\"10.5\" r=\"0.3\"/>\n<circle class=\"hole\" cx=\"5\" cy=\"10.5\" \
                r=\"0.15\" fill=\"#ffffff\"/>\n</g>\n";
@@ -1138,18 +1177,20 @@ fn fixture_svg() {
         assert_eq!(layer_of(&top, frag), layer, "{frag}");
         assert_eq!(layer_of(&bottom, frag), layer, "{frag}");
     }
-    // Within a copper layer group: zone fills, copper graphics, tracks and
-    // the pads on that layer alone, each kind in file order; then the group
-    // of the items that span layers: the vias, then those pads.
+    // A copper layer: its group of zone fills, copper graphics and tracks,
+    // the vias that face the viewer on it, then its group of the pads on
+    // that layer alone, each kind in file order; after the copper layers,
+    // the pads on more than one layer.
+    // Each fragment found after the previous one (a repeated group opening
+    // is its next occurrence).
     let order = |svg: &str, frags: &[&str]| {
-        let at: Vec<usize> = frags
-            .iter()
-            .map(|f| {
-                svg.find(f)
-                    .unwrap_or_else(|| panic!("{f} is not in the SVG"))
-            })
-            .collect();
-        assert!(at.windows(2).all(|w| w[0] < w[1]), "{frags:?} at {at:?}");
+        let mut at = 0;
+        for f in frags {
+            let i = svg[at..]
+                .find(f)
+                .unwrap_or_else(|| panic!("{f} is not in the SVG after byte {at} ({frags:?})"));
+            at += i + f.len();
+        }
     };
     order(
         &top,
@@ -1159,10 +1200,12 @@ fn fixture_svg() {
             cug_fp,
             "<path class=\"trk\" data-net=\"/A\" d=\"M9 10.5L5 10.5\"",
             "<path class=\"trk\" data-net=\"GND\" d=\"M11 10.5A1.5 1.5 0 0 0 14 10.5\"",
+            "<g class=\"layer\" data-layer=\"through\"",
+            via,
+            "<g class=\"layer\" data-layer=\"F.Cu\"",
             "id=\"d-t-U1-1\"",
             "id=\"d-t-U11-2\"",
             "<g class=\"layer\" data-layer=\"through\"",
-            via,
             "id=\"d-t-U3-1\"",
             "id=\"d-t-U11-\"",
             "<g class=\"layer\" data-layer=\"F.Fab\"",
@@ -1175,9 +1218,27 @@ fn fixture_svg() {
             zone_arc,
             cug_board,
             "<path class=\"trk\" data-net=\"/A\" d=\"M5 10.5L5 20\"",
+            "<g class=\"layer\" data-layer=\"B.Cu\"",
             "id=\"d-t-U6-1\"",
             "id=\"d-t-U10-2\"",
             "<g class=\"layer\" data-layer=\"In2.Cu\"",
+        ],
+    );
+    // From the back the through via faces on B.Cu: after B.Cu's items,
+    // before its pads, and after every other layer.
+    order(
+        &bottom,
+        &[
+            "<g class=\"layer\" data-layer=\"F.Cu\"",
+            "id=\"d-t-U1-1\"",
+            "<g class=\"layer\" data-layer=\"B.Cu\"",
+            "<path class=\"trk\" data-net=\"/A\" d=\"M5 10.5L5 20\"",
+            "<g class=\"layer\" data-layer=\"through\"",
+            via,
+            "<g class=\"layer\" data-layer=\"B.Cu\"",
+            "id=\"d-t-U6-1\"",
+            "<g class=\"layer\" data-layer=\"through\"",
+            "id=\"d-t-U3-1\"",
         ],
     );
 
@@ -1230,6 +1291,182 @@ fn fixture_svg() {
         "refs"
     );
     assert!(!bottom.contains(">U1</text>"));
+}
+
+/// A via in a pad and blind vias under pads of other nets (ADR-017
+/// Amendment 3, the review's drawing order): each via is drawn between its
+/// facing layer's items and that layer's pads, so a pad and its value stand
+/// over a via in it, and a via that does not reach a nearer layer stays
+/// under that layer's copper. U1's pad 17 holds a through via at its centre;
+/// R1's front pad stands over a blind In1.Cu-B.Cu via of another net; U2's
+/// back pad over a blind F.Cu-In2.Cu one.
+#[test]
+fn via_order() {
+    let text = r#"(kicad_pcb
+	(version 20260206)
+	(generator "pcbnew")
+	(generator_version "10.0")
+	(layers
+		(0 "F.Cu" signal)
+		(4 "In1.Cu" signal)
+		(6 "In2.Cu" signal)
+		(2 "B.Cu" signal)
+		(25 "Edge.Cuts" user)
+		(35 "F.Fab" user)
+		(33 "B.Fab" user)
+	)
+	(footprint "Fixture:EP"
+		(layer "F.Cu")
+		(at 10 10)
+		(property "Reference" "U1" (at 0 -2 0) (layer "F.SilkS"))
+		(pad "17" smd rect (at 0 0) (size 2.6 2.6) (layers "F.Cu" "F.Mask") (net "GND"))
+	)
+	(footprint "Fixture:R"
+		(layer "F.Cu")
+		(at 20 10)
+		(property "Reference" "R1" (at 0 -2 0) (layer "F.SilkS"))
+		(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (net "/B"))
+	)
+	(footprint "Fixture:R"
+		(layer "B.Cu")
+		(at 30 10)
+		(property "Reference" "U2" (at 0 2 0) (layer "B.SilkS"))
+		(pad "1" smd rect (at 0 0) (size 1 1) (layers "B.Cu" "B.Mask") (net "/B"))
+	)
+	(segment (start 8 12) (end 12 12) (width 0.25) (layer "F.Cu") (net "GND"))
+	(segment (start 8 14) (end 12 14) (width 0.25) (layer "B.Cu") (net "GND"))
+	(via (at 10 10) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "GND"))
+	(via blind (at 20 10) (size 0.4) (drill 0.2) (layers "In1.Cu" "B.Cu") (net "/A"))
+	(via blind (at 30 10) (size 0.4) (drill 0.2) (layers "F.Cu" "In2.Cu") (net "/A"))
+)
+"#;
+    let l = parse_layout(text, "vias.kicad_pcb").unwrap();
+    assert_eq!(l.vias.len(), 3);
+    let parts = Parts::new();
+    let nets = fixture_nets();
+    let annot = PcbAnnot {
+        board: "t",
+        parts: &parts,
+        qualify: &ident,
+        nets: &nets,
+    };
+    let top = render_layout(&l, Side::Top, &annot);
+    let bottom = render_layout(&l, Side::Bottom, &annot);
+    let via = |net: &str, span: &str, x: u32| {
+        format!("<g data-span=\"{span}\">\n<circle class=\"via\" data-net=\"{net}\" cx=\"{x}\" cy=\"10\"")
+    };
+    let thru = via("GND", "F.Cu In1.Cu In2.Cu B.Cu", 10);
+    let blind_back = via("/A", "In1.Cu In2.Cu B.Cu", 20);
+    let blind_front = via("/A", "F.Cu In1.Cu In2.Cu", 30);
+    let g = |n: &str| format!("<g class=\"layer\" data-layer=\"{n}\"");
+    let (f, i1, i2, b, t) = (g("F.Cu"), g("In1.Cu"), g("In2.Cu"), g("B.Cu"), g("through"));
+    let f_trk = "<path class=\"trk\" data-net=\"GND\" d=\"M8 12L12 12\"";
+    let b_trk = "<path class=\"trk\" data-net=\"GND\" d=\"M8 14L12 14\"";
+    // Each fragment found after the previous one.
+    let order = |svg: &str, frags: &[&str]| {
+        let mut at = 0;
+        for fr in frags {
+            let i = svg[at..]
+                .find(fr)
+                .unwrap_or_else(|| panic!("{fr} is not in the SVG after byte {at} ({frags:?})"));
+            at += i + fr.len();
+        }
+    };
+    for svg in [&top, &bottom] {
+        for v in [&thru, &blind_back, &blind_front] {
+            assert_eq!(svg.matches(v.as_str()).count(), 1, "{v}");
+            assert_eq!(layer_of(svg, v), "through", "{v}");
+        }
+    }
+    // From the front: the blind In1.Cu-B.Cu via faces on In1.Cu, between
+    // its items and its pads, and so under F.Cu and R1's pad; the through
+    // via and the F.Cu-In2.Cu one face on F.Cu, after its track and before
+    // its pads (U1's pad 17 over the via in it).
+    assert_eq!(
+        layers_of(&top),
+        [
+            "B.Cu",
+            "B.Cu",
+            "In2.Cu",
+            "In2.Cu",
+            "In1.Cu",
+            "through",
+            "In1.Cu",
+            "F.Cu",
+            "through",
+            "F.Cu",
+            "through",
+            "F.Fab",
+            "Edge.Cuts",
+            "refs"
+        ]
+    );
+    order(
+        &top,
+        &[
+            &b,
+            b_trk,
+            &b,
+            "id=\"d-t-U2-1\"",
+            &i1,
+            &t,
+            &blind_back,
+            &i1,
+            &f,
+            f_trk,
+            &t,
+            &thru,
+            &blind_front,
+            &f,
+            "id=\"d-t-U1-17\"",
+            "<text class=\"pv\"",
+            "id=\"d-t-R1-1\"",
+        ],
+    );
+    // From the back: the F.Cu-In2.Cu via faces on In2.Cu, under B.Cu and
+    // U2's pad; the other two face on B.Cu, after its track and before its
+    // pads.
+    assert_eq!(
+        layers_of(&bottom),
+        [
+            "F.Cu",
+            "F.Cu",
+            "In1.Cu",
+            "In1.Cu",
+            "In2.Cu",
+            "through",
+            "In2.Cu",
+            "B.Cu",
+            "through",
+            "B.Cu",
+            "through",
+            "B.Fab",
+            "Edge.Cuts",
+            "refs"
+        ]
+    );
+    order(
+        &bottom,
+        &[
+            &f,
+            f_trk,
+            &f,
+            "id=\"d-t-U1-17\"",
+            "id=\"d-t-R1-1\"",
+            &i2,
+            &t,
+            &blind_front,
+            &i2,
+            &b,
+            b_trk,
+            &t,
+            &thru,
+            &blind_back,
+            &b,
+            "id=\"d-t-U2-1\"",
+            "<text class=\"pv\"",
+        ],
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1608,35 +1845,99 @@ fn svg_invariants(board: &str, side: Side, svg: &str, parts: &Parts) {
     assert_eq!(ids.len(), pads.len(), "{board} {key}: a repeated pad id");
     let want = if board == "main" { 699 - 4 } else { 102 - 8 };
     assert_eq!(pads.len(), want, "{board} {key}");
-    // Every via and every pad on more than one copper layer once, with its
-    // span, in the group after the copper layers; no other item there.
-    let open = "<g class=\"layer\" data-layer=\"through\"";
-    let t0 = svg.find(open).expect("the through group");
-    let t1 = t0 + 1 + svg[t0 + 1..].find("<g class=\"layer\"").unwrap();
+    // Every via once, with its span, in a group `through` of its own facing
+    // layer, between that layer's items and its pads; every pad on more
+    // than one copper layer once, with its span, in the last group
+    // `through`, after the copper layers; no other item in either, and no
+    // span anywhere else.
+    let groups = groups_of(svg);
+    let names: Vec<&str> = groups.iter().map(|(n, _)| *n).collect();
+    let last = names.iter().rposition(|n| *n == "through").unwrap();
     assert!(
-        !svg[t1..].contains("data-layer=\"through\"") && !svg[..t0].contains(" data-span="),
-        "{board} {key}"
+        names[last + 1].ends_with(".Fab"),
+        "{board} {key}: {names:?}"
     );
-    let through = &svg[t0..t1];
     let vias = if board == "main" { 366 } else { 123 };
+    // Main: 27 plated and 5 unplated through-hole pads; base: 4 and 3.
+    let spanning = if board == "main" { 32 } else { 7 };
+    let mut slot_vias = 0;
+    for (k, (name, body)) in groups.iter().enumerate() {
+        let inner: Vec<&str> = body.lines().collect();
+        let inner = &inner[1..inner.len() - 1];
+        if *name != "through" {
+            assert!(
+                !body.contains(" data-span="),
+                "{board} {key}: a span in {name}"
+            );
+            continue;
+        }
+        if k == last {
+            assert_eq!(
+                inner.len(),
+                spanning,
+                "{board} {key}: the pads on more than one layer"
+            );
+            for line in inner {
+                assert!(
+                    line.starts_with("<g class=\"pad\" ")
+                        && line.contains(" data-span=\"")
+                        && line.ends_with("</g>"),
+                    "{board} {key}: {line} in the last through group"
+                );
+            }
+            continue;
+        }
+        // A via slot: after its layer's items, before its pads.
+        let layer = names[k - 1];
+        assert!(
+            layer.ends_with(".Cu") && names[k + 1] == layer,
+            "{board} {key}: a through group between {layer} and {}",
+            names[k + 1]
+        );
+        let mut i = 0;
+        while i < inner.len() {
+            let span = inner[i]
+                .strip_prefix("<g data-span=\"")
+                .and_then(|r| r.strip_suffix("\">"))
+                .unwrap_or_else(|| panic!("{board} {key}: {} in a via slot", inner[i]));
+            let span: Vec<&str> = span.split(' ').collect();
+            let facing = if side == Side::Top {
+                span[0]
+            } else {
+                span[span.len() - 1]
+            };
+            assert_eq!(facing, layer, "{board} {key}: a via of {span:?}");
+            assert!(
+                inner[i + 1].starts_with("<circle class=\"via\" "),
+                "{}",
+                inner[i + 1]
+            );
+            i += 2;
+            if inner[i].starts_with("<circle class=\"hole\" ") {
+                i += 1;
+            }
+            assert_eq!(inner[i], "</g>", "{board} {key}: a via slot");
+            i += 1;
+            slot_vias += 1;
+        }
+    }
     assert_eq!(
         svg.matches("<circle class=\"via\"").count(),
         vias,
         "{board} {key}"
     );
+    assert_eq!(slot_vias, vias, "{board} {key}: every via in a via slot");
+    // Both boards' vias all go through: from the front they face on F.Cu,
+    // from the back on B.Cu.
+    let facing = if side == Side::Top { "F.Cu" } else { "B.Cu" };
     assert_eq!(
-        through
-            .matches("<g data-span=\"F.Cu In1.Cu In2.Cu B.Cu\">\n<circle class=\"via\"")
-            .count(),
-        vias,
-        "{board} {key}: every via through, in the through group"
+        names.iter().filter(|n| **n == "through").count(),
+        2,
+        "{board} {key}: {names:?}"
     );
-    // Main: 27 plated and 5 unplated through-hole pads; base: 4 and 3.
-    let spanning = if board == "main" { 32 } else { 7 };
     assert_eq!(
-        through.matches("<g class=\"pad\"").count(),
-        spanning,
-        "{board} {key}: the pads on more than one layer"
+        names[names.iter().position(|n| *n == "through").unwrap() - 1],
+        facing
     );
     assert_eq!(
         svg.matches(" data-span=").count(),
@@ -1651,6 +1952,70 @@ fn svg_invariants(board: &str, side: Side, svg: &str, parts: &Parts) {
                 "{board} {key}: no pad for {r} pin {n}"
             );
         }
+    }
+}
+
+/// The negative controls of [`svg_invariants`]' groups: main's front view
+/// with a track or a zone fill moved into a group `through`, or with the
+/// vias drawn after the facing layer's pads (in the last group, as the
+/// first review fix did), each fails it.
+#[test]
+fn svg_invariants_negative() {
+    let l = layout("main");
+    let (parts, nets) = parts_nets("main");
+    let annot = PcbAnnot {
+        board: "main",
+        parts,
+        qualify: &ident,
+        nets,
+    };
+    let svg = render_layout(l, Side::Top, &annot);
+    svg_invariants("main", Side::Top, &svg, parts);
+    let through = "<g class=\"layer\" data-layer=\"through\"";
+    let slot = svg.find(through).unwrap();
+    let last = svg.rfind(through).unwrap();
+    assert!(slot < last);
+    let line_at = |s: &str, i: usize| i + s[i..].find('\n').unwrap() + 1;
+    // Move the line that starts at `from` to just after the opening line
+    // of the group at `to`.
+    let moved = |from: usize, to: usize| {
+        let line = &svg[from..line_at(&svg, from)];
+        let at = line_at(&svg, to);
+        let mut out = String::new();
+        if from < at {
+            out.push_str(&svg[..from]);
+            out.push_str(&svg[from + line.len()..at]);
+            out.push_str(line);
+            out.push_str(&svg[at..]);
+        } else {
+            out.push_str(&svg[..at]);
+            out.push_str(line);
+            out.push_str(&svg[at..from]);
+            out.push_str(&svg[from + line.len()..]);
+        }
+        out
+    };
+    let trk = svg.find("<path class=\"trk\"").unwrap();
+    let zone = svg.find("<path class=\"zone\"").unwrap();
+    // The via slot's vias, drawn in the last group instead.
+    let slot_end = slot + svg[slot..].find("\n</g>\n<g class=\"layer\"").unwrap() + 1;
+    let body = &svg[line_at(&svg, slot)..slot_end];
+    let mut late = String::new();
+    late.push_str(&svg[..slot]);
+    let rest = &svg[slot_end + "</g>\n".len()..];
+    let k = rest.rfind(through).unwrap();
+    let k = k + rest[k..].find('\n').unwrap() + 1;
+    late.push_str(&rest[..k]);
+    late.push_str(body);
+    late.push_str(&rest[k..]);
+    for (what, bad) in [
+        ("a track in the last through group", moved(trk, last)),
+        ("a zone fill in the via slot", moved(zone, slot)),
+        ("the vias after the pads", late),
+    ] {
+        assert_ne!(bad, svg, "{what}");
+        let r = std::panic::catch_unwind(|| svg_invariants("main", Side::Top, &bad, parts));
+        assert!(r.is_err(), "svg_invariants passes {what}");
     }
 }
 
