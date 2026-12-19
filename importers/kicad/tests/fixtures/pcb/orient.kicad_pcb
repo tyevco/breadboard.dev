@@ -650,6 +650,7 @@
 	(gr_rect
 		(start 0 0)
 		(end 60 40)
+		(radius 1)
 		(stroke
 			(width 0.1)
 			(type default)
@@ -698,6 +699,32 @@
 		(net "GND")
 		(uuid "0f000000-0000-4000-8000-000000002004")
 	)
+	(gr_poly
+		(pts
+			(xy 20 35) (xy 24 35) (xy 24 37) (xy 20 37)
+		)
+		(stroke
+			(width 0)
+			(type solid)
+		)
+		(fill yes)
+		(layers "B.Cu" "B.Mask")
+		(net "GND")
+		(uuid "0f000000-0000-4000-8000-000000002005")
+	)
+	(gr_rect
+		(start 26 35)
+		(end 30 37)
+		(radius 0.5)
+		(stroke
+			(width 0.1)
+			(type solid)
+		)
+		(fill hatch)
+		(layer "F.Cu")
+		(net "GND")
+		(uuid "0f000000-0000-4000-8000-000000002006")
+	)
 	(segment
 		(start 9 10.5)
 		(end 5 10.5)
@@ -730,6 +757,14 @@
 		(layer "In1.Cu")
 		(net "/B")
 		(uuid "0f000000-0000-4000-8000-000000003004")
+	)
+	(segment
+		(start 12 36)
+		(end 18 36)
+		(width 0.25)
+		(layers "F.Cu" "F.Mask")
+		(net "/A")
+		(uuid "0f000000-0000-4000-8000-000000003006")
 	)
 	(via
 		(at 5 10.5)

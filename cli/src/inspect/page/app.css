@@ -411,6 +411,16 @@ g.layer[data-layer="B.Cu"] .st-none {
   --paint: var(--cu-back);
 }
 
+/* A via or a pad on more than one copper layer (data-span): the tone of
+   the nearest of its layers shown (data-on, set by the page). */
+svg.pcb [data-on="F.Cu"] .st-none {
+  --paint: var(--cu-front);
+}
+
+svg.pcb [data-on="B.Cu"] .st-none {
+  --paint: var(--cu-back);
+}
+
 .cu-f {
   --paint: var(--cu-front);
 }
@@ -539,13 +549,15 @@ svg.pcb text.ref {
   stroke: none;
 }
 
-svg.pcb g.layer.off {
+svg.pcb g.layer.off,
+svg.pcb [data-span].off {
   display: none;
 }
 
 /* Values: in the normal ink with a halo, never in a series colour; shown
    when the view is at most 20 mm across or with the values switch, on the
-   nearest copper layer shown (pv-layer, set by the page). */
+   nearest copper layer shown (pv-layer, set by the page), and on the pads
+   on more than one layer whose span holds it (pv-near). */
 svg.pcb text.pv {
   display: none;
   fill: var(--c-text);
@@ -553,7 +565,8 @@ svg.pcb text.pv {
   stroke-width: 0.22em;
 }
 
-svg.pcb.pv-on g.layer.pv-layer text.pv {
+svg.pcb.pv-on g.layer.pv-layer text.pv,
+svg.pcb.pv-on g.pad.pv-near text.pv {
   display: inline;
 }
 

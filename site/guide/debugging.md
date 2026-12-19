@@ -169,7 +169,9 @@ mirrored as you would see it turned over, with its text still reading left
 to right. A board without a layout has no layout tab. A layout that does
 not read, or that does not match `board.bbm` (a pad on another net than
 its pin's, a part pin with no pad, a reference on two footprints), is not
-drawn: its tab lists the reasons. A footprint that is no part (a mounting
+drawn: its tab lists the reasons, without the layout's tools. (KiCad
+names the second pad of a no-connect pin `<net>_1`; such a pad counts as
+its pin's net.) A footprint that is no part (a mounting
 hole, a fiducial) is drawn. The page names the file as `bb.toml` writes
 it when it lies inside the project, else by its file name alone: never
 by an absolute path.
@@ -203,7 +205,12 @@ by an absolute path.
   pad of a part pin, its pin's). A click keeps the selection; a click on
   the bare board clears it.
 - **Layers.** A switch for each copper layer of the board's stack, the Fab
-  layers (part outlines) and the references. Inner layers start hidden.
+  layers (part outlines) and the references. Inner layers start hidden. A
+  via or a through-hole pad belongs to every copper layer it passes
+  through: it stays while any of them is shown, in the tone of the
+  nearest one shown, with its label on that layer. Switch the front
+  copper off and the back's tracks still end at their vias and pads, with
+  the through-hole pads' labels.
 
 The layout's SVGs are drawn once, from the file and `board.bbm`'s parts
 only, so they do not change while the run lasts; the page colours them

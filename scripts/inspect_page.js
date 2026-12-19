@@ -25,30 +25,43 @@
 //   copper item (track, via, zone, copper graphic) carries the paint class
 //   the snapshot gives it (status: its net's, or its pin's merged with its
 //   net's; voltage: the bin of its value on the 13-step ramp whose top is
-//   the board's highest value rounded up to 0.5 V, the hatch of a
-//   digital-only level, grey without a value) and the legend's colour for
-//   it (copper with no status a neutral tone: the front's, the back's or
-//   the inner layers', never the status colours, and the status legend
-//   shows the three tones in place of the sheets' grey); the legend's
-//   ticks; no value text when the canvas shows more than 20 mm across
-//   (measured here from the SVG's box and screen matrix, and the page's own
-//   width hook equal to it), values at 20 mm or less and with the values
-//   switch; the back view mirrored (every pad's screen matrix reflects),
-//   the front not, and every value text and reference upright and
-//   unmirrored on both; values only on the nearest copper layer shown,
-//   every value as drawn within its pad's width along its line, and no two
-//   values overlapping; a hover highlights
-//   exactly the pad's net and fills the side panel, and a click holds it;
-//   the detail screenshots of U2 and D101 taken on the board that has them;
+//   the board's highest value rounded up to 0.5 V, grey without a value)
+//   and the legend's colour for it (copper with no status a neutral tone:
+//   the front's, the back's or the inner layers', by its layer, or for a
+//   via or a pad on more than one copper layer by the nearest of them
+//   shown, never the status colours, and the status legend shows the three
+//   tones in place of the sheets' grey); the legend's ticks; no value text
+//   when the canvas shows more than 20 mm across (measured here from the
+//   SVG's box and screen matrix, and the page's own width hook equal to
+//   it), values at 20 mm or less and with the values switch; the back view
+//   mirrored (every pad's screen matrix reflects), the front not, and every
+//   value text and reference upright and unmirrored on both; values only on
+//   the nearest copper layer shown (F.Cu from the front, B.Cu from the
+//   back, by the drawing order and the page's own mark), every value as
+//   drawn within its pad's width along its line, and no two values
+//   overlapping; the layer switches (the inner layers start off; the
+//   facing layer switched off hides its group alone while every via and
+//   every pad on more than one layer stays, in the tone of the nearest of
+//   its layers shown and with its value on the nearest layer; an inner
+//   layer switched on shows its group alone); a hover highlights exactly
+//   the pad's net and fills the side panel, and a click holds it; the
+//   detail screenshots of U2 and D101 taken on the board that has them;
+// - the digital-only hatch, on a second page fed board.json and
+//   snapshot.json with two analog nets made digital-only (one at 0, one at
+//   1; E1's runs have no digital-only net): their pads and copper in
+//   voltage mode take the hatch of their level, painted with the page's
+//   pattern, and the legend shows both hatches;
 // - no console error, no page error, no request to another origin.
 //
-// It writes <dir>/<tag>.page.json ({ok, problems: [...], counts, pcb}) and,
+// It writes <dir>/<tag>.page.json ({ok, problems: [...], counts, pcb, hatch}) and,
 // with --screens, PNGs at deviceScaleFactor --dsf (default 2): the page as
 // it opens, then every sheet with a pin on a net that an expectation reads
 // (`<tag>-<board>-<page>.png`), then each layout whole from the front and
 // the back in both modes (`<tag>-pcb-<board>-<side>-<mode>.png`) and a
 // detail of the LED rail's load switch U2 and of D101 from the front in
-// both modes (`<tag>-pcb-<board>-top-<mode>-<ref>.png`). `pcb` is, per
+// both modes (`<tag>-pcb-<board>-top-<mode>-<ref>.png`), and each side in
+// status mode with its facing copper layer switched off
+// (`<tag>-pcb-<board>-<side>-status-FCu-off.png`, `-BCu-off`). `pcb` is, per
 // board, side and mode, every net's pads and copper with their paint
 // classes, and the scale's top, for the gate's own checks. It exits 0 even
 // when a check fails (GDB's `shell` cannot stop a batch session); the gate
@@ -147,24 +160,155 @@ async function viewWidth(page) {
   });
 }
 
-// The layout's width on the canvas in mm (measured, and the page's hook),
-// whether a filled value slot of the nearest copper layer shown (the last
-// drawn) is displayed, and how many filled slots of the other layers are
-// (none may be: a far value never stands over a near pad).
+// The layout's width on the canvas in mm (measured, and the page's hook);
+// the nearest copper layer shown (the last drawn whose group is displayed:
+// the renderer's drawing order) and the group the page marks for values
+// (pv-layer); whether the filled value slots on that layer are displayed
+// (true: all, false: none, else how many; null: there are none), a slot
+// being on it when its pad is in its group or its pad's span (data-span)
+// holds it; and how many filled slots of any other layer are displayed
+// (none may be: a far value never stands over a near pad). Displayed is
+// measured up the tree (a hidden group hides its children).
 async function valuesShown(page) {
   const { w, hook } = await viewWidth(page);
-  const { shown, far } = await page.evaluate(() => {
-    const layers = [...document.querySelectorAll('#canvas svg.pcb g.layer')].filter(
-      (g) => (g.getAttribute('data-layer') || '').endsWith('.Cu') && getComputedStyle(g).display !== 'none',
-    );
-    const near = layers[layers.length - 1];
-    const filled = (g) => [...g.querySelectorAll('g.pad text.pv')].filter((x) => x.textContent);
-    const t = near ? filled(near)[0] : null;
-    let n = 0;
-    for (const g of layers.slice(0, -1)) n += filled(g).filter((x) => getComputedStyle(x).display !== 'none').length;
-    return { shown: t ? getComputedStyle(t).display !== 'none' : null, far: n };
+  const r = await page.evaluate(() => {
+    const svg = document.querySelector('#canvas svg.pcb');
+    const vis = (x) => {
+      for (let e = x; e && e !== svg.parentNode; e = e.parentNode) if (getComputedStyle(e).display === 'none') return false;
+      return true;
+    };
+    const cu = [...svg.querySelectorAll('g.layer')].filter((g) => (g.getAttribute('data-layer') || '').endsWith('.Cu') && vis(g));
+    const near = cu.length ? cu[cu.length - 1].getAttribute('data-layer') : null;
+    const pvl = svg.querySelector('g.layer.pv-layer');
+    const out = { near, pvLayer: pvl ? pvl.getAttribute('data-layer') : null, n: 0, shown: 0, far: 0, spanShown: 0 };
+    for (const t of svg.querySelectorAll('g.pad text.pv')) {
+      if (!t.textContent) continue;
+      const g = t.closest('g.pad');
+      const sp = g.getAttribute('data-span');
+      const onNear = sp ? sp.split(' ').includes(near) : t.closest('g.layer').getAttribute('data-layer') === near;
+      const v = vis(t);
+      if (onNear) {
+        out.n += 1;
+        if (v) {
+          out.shown += 1;
+          if (sp) out.spanShown += 1;
+        }
+      } else if (v) out.far += 1;
+    }
+    return out;
   });
-  return { w, hook, shown, far };
+  const shown = r.n === 0 ? null : r.shown === r.n ? true : r.shown === 0 ? false : `${r.shown} of ${r.n}`;
+  return { w, hook, shown, far: r.far, near: r.near, pvLayer: r.pvLayer, spanShown: r.spanShown };
+}
+
+// The display of the layout's groups and of the items that span layers:
+// {groups: {layer: displayed}, span: [{id, span, shown, tone}], cu: [...]}.
+// `tone` is the computed paint of a spanning item's copper (a via's fill,
+// a pad's copper's) and `cls` its classes.
+async function layerState(page) {
+  return page.evaluate(() => {
+    const svg = document.querySelector('#canvas svg.pcb');
+    const vis = (x) => {
+      for (let e = x; e && e !== svg.parentNode; e = e.parentNode) if (getComputedStyle(e).display === 'none') return false;
+      return true;
+    };
+    const groups = {};
+    for (const g of svg.querySelectorAll('g.layer')) groups[g.getAttribute('data-layer')] = vis(g);
+    const span = [];
+    for (const e of svg.querySelectorAll('[data-span]')) {
+      const cu = e.matches('g.pad') ? e.querySelector('.cu') : e.querySelector('.via');
+      span.push({
+        id: e.id || `via ${span.length}`,
+        via: !e.matches('g.pad'),
+        span: e.getAttribute('data-span').split(' '),
+        shown: vis(e),
+        cls: cu ? (cu.getAttribute('class') || '').split(' ') : [],
+        tone: cu ? getComputedStyle(cu).fill : null,
+      });
+    }
+    const switches = {};
+    for (const i of document.querySelectorAll('#layers input[data-layer]')) switches[i.dataset.layer] = i.checked;
+    return { groups, span, switches };
+  });
+}
+
+// G5, the layer switches (Amendment 3), in status mode with the values on:
+// the inner layers start off and the other switches on; switching the
+// facing copper layer off (F.Cu from the front, B.Cu from the back) hides
+// that layer's group alone, and every via and every pad on more than one
+// copper layer stays drawn while a layer of its span is shown, in the tone
+// of the nearest of them, with its value when that is the nearest copper
+// layer shown; switching an inner layer on shows that layer's group alone.
+// Every switch is put back. `shot`, with --screens, takes a screenshot
+// with the facing layer off.
+async function layerSwitches(page, b, side, where, legend, shot) {
+  const cuNames = b.pcb.layers;
+  const facing = side === 'top' ? 'F.Cu' : 'B.Cu';
+  const other = side === 'top' ? 'B.Cu' : 'F.Cu';
+  const s0 = await layerState(page);
+  for (const n of [...cuNames, 'Fab', 'refs']) {
+    const want = !(n.endsWith('.Cu') && n !== 'F.Cu' && n !== 'B.Cu');
+    if (s0.switches[n] !== want) bad(`${where}: the ${n} switch starts ${s0.switches[n] ? 'on' : 'off'}`);
+  }
+  if (!s0.span.length || !s0.span.some((x) => x.via)) bad(`${where}: no via or pad spans copper layers`);
+  // The nearest of an item's layers shown, by the drawing order of the groups.
+  const order = Object.keys(s0.groups).filter((n) => n.endsWith('.Cu'));
+  const tone = (n) => (n === 'F.Cu' ? legend.front : n === 'B.Cu' ? legend.back : legend.inner);
+  const spanCheck = (st, label) => {
+    const shownCu = order.filter((n) => st.groups[n]);
+    let wrong = 0;
+    for (const x of st.span) {
+      let on = '';
+      for (const n of shownCu) if (x.span.includes(n)) on = n;
+      const tag = `${label}: ${x.id} on ${x.span.join(' ')}`;
+      if (x.shown !== (on !== '')) {
+        if (wrong++ < 5) bad(`${where}: ${tag}: ${x.shown ? 'shown' : 'hidden'} with ${shownCu.join(', ')} shown`);
+      } else if (on && x.cls.includes('st-none') && x.tone !== tone(on)) {
+        if (wrong++ < 5) bad(`${where}: ${tag}: drawn in ${x.tone}, not ${on}'s copper tone ${tone(on)}`);
+      }
+    }
+    if (wrong > 5) bad(`${where}: ${label}: and ${wrong - 5} more`);
+  };
+  spanCheck(s0, 'default switches');
+  const sw = (n) => page.click(`#layers input[data-layer="${n}"]`);
+  // The facing layer off (a screenshot of the whole board so, then the
+  // values on).
+  await sw(facing);
+  if (shot) await shot(`${facing.replace('.', '')}-off`);
+  await page.click('#values');
+  const s1 = await layerState(page);
+  for (const [n, d] of Object.entries(s0.groups)) {
+    const want = n === facing ? false : d;
+    if (s1.groups[n] !== want) bad(`${where}: ${facing} off: the group ${n} is ${s1.groups[n] ? 'shown' : 'hidden'}`);
+  }
+  spanCheck(s1, `${facing} off`);
+  const vias = s1.span.filter((x) => x.via);
+  const pads = s1.span.filter((x) => !x.via);
+  if (vias.some((x) => !x.shown) || pads.some((x) => x.span.includes(other) && !x.shown)) {
+    bad(`${where}: ${facing} off: ${vias.filter((x) => x.shown).length} of ${vias.length} vias and ${pads.filter((x) => x.shown).length} of ${pads.length} pads on more than one layer shown`);
+  }
+  const v = await valuesShown(page);
+  if (v.near !== other || v.pvLayer !== other) bad(`${where}: ${facing} off: the nearest copper layer shown is ${v.near}, the values' ${v.pvLayer} (want ${other})`);
+  if (v.shown !== true || v.far) bad(`${where}: ${facing} off: the values of ${v.near} shown: ${v.shown}, ${v.far} of a farther layer`);
+  if (pads.some((x) => x.span.includes(other)) && !v.spanShown) bad(`${where}: ${facing} off: no value of a pad on more than one layer shown`);
+  await sw(facing);
+  // An inner layer on: its group alone appears.
+  const inner = cuNames.find((n) => n !== 'F.Cu' && n !== 'B.Cu');
+  if (inner) {
+    await sw(inner);
+    const s2 = await layerState(page);
+    for (const [n, d] of Object.entries(s0.groups)) {
+      const want = n === inner ? true : d;
+      if (s2.groups[n] !== want) bad(`${where}: ${inner} on: the group ${n} is ${s2.groups[n] ? 'shown' : 'hidden'}`);
+    }
+    spanCheck(s2, `${inner} on`);
+    const v2 = await valuesShown(page);
+    if (v2.near !== facing || v2.pvLayer !== facing || v2.far) bad(`${where}: ${inner} on: the values' layer ${v2.pvLayer}, nearest ${v2.near}, ${v2.far} of a farther layer`);
+    await sw(inner);
+  }
+  await page.click('#values');
+  const s3 = await layerState(page);
+  if (JSON.stringify(s3) !== JSON.stringify(s0)) bad(`${where}: the layer switches are not as they were`);
 }
 
 // Pan the pads of `ref` to the canvas's centre with a drag, then zoom there
@@ -208,6 +352,135 @@ async function zoomTo(page, ref, mm) {
   return true;
 }
 
+// G5, the digital-only hatch (Amendment 3, voltage mode). E1's bench puts
+// every bound net in its analog scope, so no net of these runs is
+// digital-only (ADR-014 D4). A second page is fed board.json and
+// snapshot.json with two of the board's analog nets made digital-only,
+// the first two by name that have pads and tracks on the layout, the first
+// at level 0 and the second at 1 (Playwright's routes; the run and its
+// outputs are untouched). From the front in voltage mode, every pad and
+// copper item of those nets must take the hatch of its level (a CPU pin's
+// pad the kernel's level, as on its sheet), paint with the pattern
+// bb-hatch-<level> that the page adds to the SVG, at least one item of
+// each level must be drawn, and the legend must show both hatches.
+async function hatchCheck(ctx, url, b, board, snap, gen) {
+  const where = `${b.board} layout top voltage, digital-only nets`;
+  const view = b.pcb.views.find((v) => v.side === 'top');
+  const text = await (await fetch(url + view.svg)).text();
+  const unesc = (x) => x.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+  const count = (re) => {
+    const m = new Map();
+    for (const x of text.matchAll(re)) m.set(unesc(x[1]), (m.get(unesc(x[1])) || 0) + 1);
+    return m;
+  };
+  const padNets = count(/<g class="pad" [^>]*data-net="([^"]+)"/g);
+  const trkNets = count(/<path class="trk" data-net="([^"]+)"/g);
+  const chosen = board.nets
+    .filter((n) => n.board === b.board && n.scope === 'analog' && padNets.get(n.net) && trkNets.get(n.net))
+    .map((n) => n.net)
+    .sort()
+    .slice(0, 2);
+  if (chosen.length < 2) return bad(`${where}: fewer than two analog nets with pads and tracks: ${chosen.join(', ')}`);
+  const level = new Map(chosen.map((n, i) => [n, i]));
+  const board2 = JSON.parse(JSON.stringify(board));
+  for (const n of board2.nets) if (level.has(n.net)) n.scope = 'digital_only';
+  const snap2 = JSON.parse(JSON.stringify(snap));
+  for (const [n, l] of level) {
+    let e = snap2.nets.find((x) => x.net === n);
+    if (!e) {
+      e = { net: n };
+      snap2.nets.push(e);
+    }
+    e.uv = null;
+    e.level = l;
+  }
+  const page = await ctx.newPage();
+  page.on('console', (m) => {
+    if (m.type() === 'error') bad(`${where}: console error: ${m.text()}`);
+  });
+  page.on('pageerror', (e) => bad(`${where}: page error: ${e}`));
+  // The server's answer with its body edited (its own status and headers,
+  // the length aside).
+  const feed = (edit) => async (route) => {
+    try {
+      const r = await route.fetch();
+      const headers = r.headers();
+      delete headers['content-length'];
+      const body = r.status() === 200 ? JSON.stringify(edit(JSON.parse(await r.text()))) : await r.body();
+      await route.fulfill({ status: r.status(), headers, body });
+    } catch (e) {
+      // The page closed while a long-poll was held.
+    }
+  };
+  await page.route((u) => u.pathname.endsWith('/board.json'), feed(() => board2));
+  // Every snapshot the page polls, with the two nets' values replaced.
+  await page.route(
+    (u) => u.pathname.endsWith('/snapshot.json'),
+    feed((j) => {
+      for (const [n, l] of level) {
+        let e = j.nets.find((x) => x.net === n);
+        if (!e) {
+          e = { net: n };
+          j.nets.push(e);
+        }
+        e.uv = null;
+        e.level = l;
+      }
+      return j;
+    }),
+  );
+  try {
+    await page.goto(url);
+    await page.waitForSelector('body[data-settled="1"]', { timeout: 15000 });
+    await showLayout(page, b.board, 'top', 'voltage', gen);
+    const got = await page.evaluate((names) => {
+      const svg = document.querySelector('#canvas svg.pcb');
+      const out = { patterns: [0, 1].map((k) => !!svg.querySelector(`pattern#bb-hatch-${k}`)), pads: [], copper: [] };
+      for (const g of svg.querySelectorAll('g.pad')) {
+        if (!names.includes(g.getAttribute('data-net'))) continue;
+        const cu = g.querySelector('.cu');
+        if (!cu) continue;
+        out.pads.push({ id: g.id, pin: g.getAttribute('data-pin') || '', net: g.getAttribute('data-net'), cls: (cu.getAttribute('class') || '').split(' '), paint: getComputedStyle(cu).fill });
+      }
+      for (const e of svg.querySelectorAll('.zone, .trk, .via, .cug')) {
+        if (!names.includes(e.getAttribute('data-net'))) continue;
+        const cug = e.classList.contains('cug');
+        const filled = cug ? e.getAttribute('fill') !== 'none' && e.tagName.toLowerCase() !== 'line' : !e.classList.contains('trk');
+        out.copper.push({ net: e.getAttribute('data-net'), cls: (e.getAttribute('class') || '').split(' '), paint: getComputedStyle(e)[filled ? 'fill' : 'stroke'] });
+      }
+      const sw = (k) => {
+        const e = document.querySelector(`#legend-v .sw.vd-${k}`);
+        return !!e && !document.getElementById('legend-v').hidden && getComputedStyle(e.closest('.item')).display !== 'none' && getComputedStyle(e).backgroundImage.includes('gradient');
+      };
+      out.legend = [sw(0), sw(1)];
+      return out;
+    }, chosen);
+    if (!got.patterns.every(Boolean)) bad(`${where}: the hatch patterns in the SVG: ${got.patterns}`);
+    if (!got.legend.every(Boolean)) bad(`${where}: the legend's hatches shown: ${got.legend}`);
+    const nets2 = new Map(board2.nets.map((n) => [n.net, n]));
+    const pins2 = new Map(board2.pins.map((p) => [p.id, p]));
+    const top = scaleTop(b.board, nets2, snap2);
+    const seen = [0, 0];
+    let wrong = 0;
+    const one = (what, cls, paint, e) => {
+      const want = paintOf(e, 'voltage', top);
+      const ok = want.startsWith('vd-') && cls.includes(want) && paint.includes(`bb-hatch-${want.slice(3)}`);
+      if (ok) seen[Number(want.slice(3))] += 1;
+      else if (wrong++ < 5) bad(`${where}: ${what}: ${cls.join(' ')} in ${paint}, want ${want} with its hatch`);
+    };
+    for (const pd of got.pads) {
+      const p = pd.pin ? pins2.get(pd.pin) : null;
+      one(`pad ${pd.id}`, pd.cls, pd.paint, p ? expected(p, nets2, snap2) : netExpected(pd.net, nets2, snap2));
+    }
+    for (const c of got.copper) one(`a ${c.cls[0]} of ${c.net}`, c.cls, c.paint, netExpected(c.net, nets2, snap2));
+    if (wrong > 5) bad(`${where}: and ${wrong - 5} more`);
+    if (!seen[0] || !seen[1]) bad(`${where}: ${seen[0]} items in the hatch of 0 and ${seen[1]} in the hatch of 1 (${chosen.join(', ')})`);
+    return { nets: chosen, hatched: seen[0] + seen[1], pads: got.pads.length, copper: got.copper.length };
+  } finally {
+    await page.close();
+  }
+}
+
 // What the snapshot gives one pin: {uv, level, status}, by D8 and D11.
 function expected(p, nets, snap) {
   const by = (arr, key) => new Map((arr || []).map((x) => [x[key], x]));
@@ -242,8 +515,9 @@ function expected(p, nets, snap) {
   if (screens) fs.mkdirSync(screens, { recursive: true });
   const origin = new URL(url).origin;
   const browser = await chromium.launch();
-  const counts = { pins: 0, slots: 0, filled: 0, why: 0, pages: 0, overlaps: 0, screens: [], pads: 0, copper: 0, views: 0, fitted: 0 };
+  const counts = { pins: 0, slots: 0, filled: 0, why: 0, pages: 0, overlaps: 0, screens: [], pads: 0, copper: 0, views: 0, fitted: 0, switches: 0, hatched: 0 };
   const pcbOut = {}; // board -> side -> mode -> {nets: {net: summary}, scale_top_uv}
+  let hatchOut = null; // the digital-only hatch check: {nets, hatched, pads, copper}
   try {
     const ctx = await browser.newContext({ viewport: { width: 1600, height: 1000 }, deviceScaleFactor: dsf });
     const page = await ctx.newPage();
@@ -458,7 +732,21 @@ function expected(p, nets, snap) {
           const where = `${b.board} layout ${side} ${mode}`;
           const got = await page.evaluate(() => {
             const svg = document.querySelector('#canvas svg.pcb');
+            // The copper layer whose tone an item takes: its group's, or,
+            // for a via or a pad on more than one copper layer, the nearest
+            // of its span's layers shown (by the groups' drawing order),
+            // worked out here and not read from the page's own marks.
+            const shownCu = [...svg.querySelectorAll('g.layer')]
+              .filter((g) => (g.getAttribute('data-layer') || '').endsWith('.Cu') && getComputedStyle(g).display !== 'none')
+              .map((g) => g.getAttribute('data-layer'));
             const layerOf = (e) => {
+              const sp = e.closest('[data-span]');
+              if (sp) {
+                const span = sp.getAttribute('data-span').split(' ');
+                let on = '';
+                for (const n of shownCu) if (span.includes(n)) on = n;
+                return on;
+              }
               const g = e.closest('g.layer');
               return g ? g.getAttribute('data-layer') : '';
             };
@@ -590,8 +878,9 @@ function expected(p, nets, snap) {
               await page.waitForTimeout(20);
             }
             const v1 = await valuesShown(page);
-            if (!(v1.w <= 20 && v1.shown === true)) bad(`${where}: no values shown at a view ${v1.w} mm across`);
+            if (!(v1.w <= 20 && v1.shown === true)) bad(`${where}: values shown ${v1.shown} at a view ${v1.w} mm across`);
             if (v1.far) bad(`${where}: ${v1.far} values of a farther copper layer shown`);
+            if (v1.near !== 'F.Cu' || v1.pvLayer !== 'F.Cu') bad(`${where}: zoomed in, the nearest copper layer shown is ${v1.near} and the values' ${v1.pvLayer} (want F.Cu)`);
             if (!(Math.abs(v1.hook - v1.w) <= 0.002 * v1.w + 0.002)) bad(`${where}: the page's view width ${v1.hook} mm, the canvas shows ${v1.w} mm`);
             await page.mouse.move(5, 5);
             await page.click('#fit');
@@ -599,6 +888,18 @@ function expected(p, nets, snap) {
             const v2 = await valuesShown(page);
             if (v2.shown !== true) bad(`${where}: the values switch shows no values at a view ${v2.w} mm across`);
             if (v2.far) bad(`${where}: ${v2.far} values of a farther copper layer shown`);
+            await page.click('#values');
+          }
+          if (mode === 'status') {
+            // With the values switch, from either side: the values of the
+            // nearest copper layer shown and only those, F.Cu from the
+            // front and B.Cu from the back with the default switches.
+            await page.click('#values');
+            const vs = await valuesShown(page);
+            const want = side === 'top' ? 'F.Cu' : 'B.Cu';
+            if (vs.near !== want || vs.pvLayer !== want) bad(`${where}: the nearest copper layer shown is ${vs.near} and the values' ${vs.pvLayer} (want ${want})`);
+            if (vs.shown !== true) bad(`${where}: the values switch shows ${vs.shown} of the values of ${vs.near}`);
+            if (vs.far) bad(`${where}: ${vs.far} values of a farther copper layer shown`);
             await page.click('#values');
           }
           // The geometry: with the values on, every value text and
@@ -672,6 +973,14 @@ function expected(p, nets, snap) {
             if (side === 'bottom' ? geo.pos !== 0 || geo.neg === 0 : geo.neg !== 0 || geo.pos === 0) {
               bad(`${where}: ${geo.neg} pads mirrored and ${geo.pos} not (the back is mirrored, the front not)`);
             }
+            await layerSwitches(page, b, side, where, statusLegend, screens
+              ? async (what) => {
+                  const f = path.join(screens, `${tag}-pcb-${b.board}-${side}-${mode}-${what}.png`);
+                  await page.screenshot({ path: f });
+                  counts.screens.push(f);
+                }
+              : null);
+            counts.switches += 1;
           }
           if (screens) {
             const f = path.join(screens, `${tag}-pcb-${b.board}-${side}-${mode}.png`);
@@ -733,6 +1042,12 @@ function expected(p, nets, snap) {
         if (!(h2.n === h1.n && h2.nets.join() === t.net)) bad(`${b.board} layout: a click on ${t.id} does not hold its net (${h2.n} items of ${h2.nets.join(', ')})`);
       }
     }
+    // The digital-only hatch, on the first board whose layout is drawn.
+    const hb = board.boards.find((x) => x.pcb && x.pcb.drawn);
+    if (hb) {
+      hatchOut = (await hatchCheck(ctx, url, hb, board, snap, snap.kernel.gen)) || null;
+      if (hatchOut) counts.hatched = hatchOut.hatched;
+    }
     // Back to the first sheet (it clears the selection).
     const first = board.boards.find((x) => x.drawn && x.pages.length);
     if (first) await page.click(`button.tab[data-board="${first.board}"][data-sheet="${first.pages[0].sheet}"]`);
@@ -742,7 +1057,7 @@ function expected(p, nets, snap) {
   } finally {
     await browser.close();
   }
-  const res = { ok: problems.length === 0, problems, counts, pcb: pcbOut };
+  const res = { ok: problems.length === 0, problems, counts, pcb: pcbOut, hatch: hatchOut };
   fs.writeFileSync(path.join(outDir, `${tag}.page.json`), JSON.stringify(res, null, 1) + '\n');
   console.log(`inspect_page: ${tag}: ${res.ok ? 'ok' : 'FAIL'} (${counts.slots} slots, ${counts.filled} values, ${counts.why} reasons, ${counts.pages} pages, ${counts.views} layout views with ${counts.pads} pads and ${counts.copper} copper items, ${counts.screens.length} screenshots)`);
   for (const p of problems.slice(0, 10)) console.log(`inspect_page:   ${p}`);

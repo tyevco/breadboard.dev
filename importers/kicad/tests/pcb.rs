@@ -226,7 +226,7 @@ fn fixture_reads() {
             l.fab.len(),
             l.copper_graphics.len()
         ),
-        (4, 1, 2, 2, 1, 2)
+        (5, 1, 2, 2, 1, 4)
     );
     // Each angle on each side, as written.
     let side_angle: Vec<(bool, i64)> = l.footprints[..10]
@@ -316,7 +316,7 @@ fn fixture_reads() {
     let u5 = &l.footprints[4];
     assert!(u5.pads[1].anchor_circle);
     assert_eq!(u5.pads[0].angle, 195_000);
-    assert_eq!(l.footprints[3].pads[1].rratio_e15, 150_000_000_000_000);
+    assert_eq!(l.footprints[3].pads[1].rratio_e16, 1_500_000_000_000_000);
     // Nets in KiCad 10's form; pads without one.
     assert_eq!(l.footprints[0].pads[0].net.as_deref(), Some("/A"));
     assert_eq!(l.footprints[0].pads[2].net, None);
@@ -370,6 +370,57 @@ fn fixture_reads() {
         "{:?}",
         g[1].graphic.shape
     );
+    // KiCad 9 and 10's solder-mask openings, `(layers "F.Cu" "F.Mask")`
+    // in place of `(layer ..)`: the track and the copper polygon are on
+    // their copper layer, with their nets. KiCad 10's rounded rectangle
+    // keeps its radius, and its hatched fill is filled (and counted).
+    let t = &l.tracks[4];
+    assert_eq!(
+        (t.layer.as_str(), t.net.as_deref(), t.start, t.end),
+        (
+            "F.Cu",
+            Some("/A"),
+            Xy::new(12_000_000, 36_000_000),
+            Xy::new(18_000_000, 36_000_000)
+        )
+    );
+    assert_eq!(
+        (
+            g[2].layer.as_str(),
+            g[2].net.as_deref(),
+            g[2].graphic.filled
+        ),
+        ("B.Cu", Some("GND"), true)
+    );
+    assert_eq!(
+        (
+            g[3].layer.as_str(),
+            g[3].net.as_deref(),
+            g[3].graphic.filled,
+            &g[3].graphic.shape
+        ),
+        (
+            "F.Cu",
+            Some("GND"),
+            true,
+            &Shape::Rect {
+                a: Xy::new(26_000_000, 35_000_000),
+                b: Xy::new(30_000_000, 37_000_000),
+                r: 500_000
+            }
+        )
+    );
+    assert!(matches!(
+        l.outline[1].graphic.shape,
+        Shape::Rect { r: 1_000_000, .. }
+    ));
+    // A radius above half the shorter side is KiCad's clamp, half of it.
+    let big = fixture("orient.kicad_pcb").replacen("(radius 0.5)", "(radius 5)", 1);
+    let lb = parse_layout(&big, "orient.kicad_pcb").unwrap();
+    assert!(matches!(
+        lb.copper_graphics[3].graphic.shape,
+        Shape::Rect { r: 1_000_000, .. }
+    ));
     // The footprint's Edge.Cuts circle keeps its frame; the board's has
     // none.
     assert_eq!(
@@ -391,6 +442,7 @@ fn fixture_reads() {
             "not drawn: 1 chamfered pads (drawn without their chamfers)",
             "not drawn: 1 custom pads (their anchor shape is drawn)",
             "not drawn: 1 footprint texts",
+            "not drawn: 1 hatched fills (drawn solid)",
             "not drawn: 2 pad stacks (pads and vias drawn with their front shape)",
             "not drawn: 1 silkscreen items",
             "not drawn: 1 trapezoid pads (drawn as rectangles)",
@@ -451,6 +503,126 @@ fn kicad9_net_forms() {
     );
     assert!(top.contains("<path class=\"zone\" data-net=\"GND\" d=\"M1 17L29 17L29 19L1 19Z\"/>\n"));
     assert!(top.contains("id=\"d-k9-R2-1\" data-pin=\"p-k9-R2-1\" data-net=\"/A\""));
+}
+
+/// A no-connect pin's second and later pads (KiCad 9 and 10): KiCad's
+/// netlist updater names their nets `<net>_1`, `<net>_2`, ..., which no
+/// netlist has. On a pad whose `pintype` says `no_connect`, such a net is
+/// its pin's net: J1's two mounting pads "MP" of one pin, J2's stacked pin
+/// on pads 1-3. A no-connect pad on a net that is itself a board net
+/// (J3's "/B_1") keeps it. Without the pin type the suffix is a problem.
+#[test]
+fn no_connect_pads_keep_their_pins_net() {
+    let text = fixture("noconnect.kicad_pcb");
+    let l = parse_layout(&text, "noconnect.kicad_pcb").unwrap();
+    let mp = "unconnected-(J1-MountPin-PadMP)";
+    let nc = "unconnected-(J2-NC-Pad1)";
+    let p = &l.footprints[0].pads;
+    assert_eq!(
+        p.iter().map(|x| x.no_connect).collect::<Vec<_>>(),
+        [false, true, true]
+    );
+    let mut parts = Parts::new();
+    let mut part = |r: &str, pins: &[(&str, &str)]| {
+        parts.insert(
+            r.to_string(),
+            PartPins {
+                sheet: "/".to_string(),
+                pins: pins
+                    .iter()
+                    .map(|(k, n)| (k.to_string(), Some(n.to_string())))
+                    .collect(),
+            },
+        );
+    };
+    part("J1", &[("1", "/A"), ("MP", mp)]);
+    part("J2", &[("1", nc), ("2", nc), ("3", nc)]);
+    part("J3", &[("1", "/B_1")]);
+    let nets: BTreeSet<String> = ["/A", "/B", "/B_1", mp, nc]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let annot = PcbAnnot {
+        board: "nc",
+        parts: &parts,
+        qualify: &ident,
+        nets: &nets,
+    };
+    let c = cross_check_pcb(&l, &annot);
+    assert!(
+        c.problems.is_empty() && c.warnings.is_empty(),
+        "{:?} {:?}",
+        c.problems,
+        c.warnings
+    );
+    // The second pad's data-net is its pin's board net.
+    let top = render_layout(&l, Side::Top, &annot);
+    let ids: Vec<(&str, &str)> = pads_of(&top);
+    assert_eq!(ids.len(), 7);
+    for (id, net) in [
+        ("d-nc-J1-MP-0", mp),
+        ("d-nc-J1-MP-1", mp),
+        ("d-nc-J2-1", nc),
+        ("d-nc-J2-2", nc),
+        ("d-nc-J2-3", nc),
+        ("d-nc-J3-1", "/B_1"),
+    ] {
+        let want = format!("id=\"{id}\" data-pin=\"{}\" data-net=\"{net}\"", {
+            let (r, k) = id[5..].split_once('-').unwrap();
+            pin_id("nc", r, k.split('-').next().unwrap())
+        });
+        assert!(top.contains(&want), "{want}\n{top}");
+    }
+    // In a project of several boards the rule works on board names.
+    let q = |n: &str| format!("a:{n}");
+    let qnets: BTreeSet<String> = nets.iter().map(|n| q(n)).collect();
+    let mut qparts = parts.clone();
+    for pp in qparts.values_mut() {
+        for n in pp.pins.values_mut() {
+            *n = n.as_deref().map(q);
+        }
+    }
+    let qa = PcbAnnot {
+        board: "a",
+        parts: &qparts,
+        qualify: &q,
+        nets: &qnets,
+    };
+    let c = cross_check_pcb(&l, &qa);
+    assert!(c.problems.is_empty() && c.warnings.is_empty(), "{c:?}");
+    // The negative control: the same `_1` without a no-connect pin type.
+    let plain = text.replacen(
+        "(net \"unconnected-(J1-MountPin-PadMP)_1\")\n\t\t\t(pinfunction \"MountPin\")\n\t\t\t(pintype \"passive+no_connect\")",
+        "(net \"unconnected-(J1-MountPin-PadMP)_1\")\n\t\t\t(pinfunction \"MountPin\")\n\t\t\t(pintype \"passive\")",
+        1,
+    );
+    assert_ne!(plain, text);
+    let l2 = parse_layout(&plain, "noconnect.kicad_pcb").unwrap();
+    let c = cross_check_pcb(&l2, &annot);
+    assert_eq!(
+        c.problems,
+        [format!(
+            "J1 pad MP: its net \"{mp}_1\" is not its pin's net \"{mp}\""
+        )]
+    );
+    assert_eq!(
+        c.warnings,
+        [format!(
+            "copper net \"{mp}_1\" is not a board net (1 items)"
+        )]
+    );
+    // A suffix of a name that is no board net is not one either.
+    let other = text.replacen(&format!("{nc}_2"), "unconnected-(J9-X-Pad1)_2", 1);
+    let c = cross_check_pcb(
+        &parse_layout(&other, "noconnect.kicad_pcb").unwrap(),
+        &annot,
+    );
+    assert_eq!(
+        c.problems,
+        [format!(
+            "J2 pad 3: its net \"unconnected-(J9-X-Pad1)_2\" is not its pin's net \"{nc}\""
+        )]
+    );
 }
 
 /// Without an Edge.Cuts item the view box is the copper items' box plus
@@ -653,6 +825,7 @@ fn fixture_svg() {
             "In2.Cu",
             "In1.Cu",
             "F.Cu",
+            "through",
             "F.Fab",
             "Edge.Cuts",
             "refs"
@@ -665,6 +838,7 @@ fn fixture_svg() {
             "In1.Cu",
             "In2.Cu",
             "B.Cu",
+            "through",
             "B.Fab",
             "Edge.Cuts",
             "refs"
@@ -672,6 +846,15 @@ fn fixture_svg() {
     );
     assert!(top.contains(
         "<g class=\"layer\" data-layer=\"F.Cu\" fill=\"#c83434\" stroke=\"#c83434\" \
+         stroke-width=\"0\">\n"
+    ));
+    // The items that span layers take the facing layer's colour.
+    assert!(top.contains(
+        "<g class=\"layer\" data-layer=\"through\" fill=\"#c83434\" stroke=\"#c83434\" \
+         stroke-width=\"0\">\n"
+    ));
+    assert!(bottom.contains(
+        "<g class=\"layer\" data-layer=\"through\" fill=\"#4d7fc4\" stroke=\"#4d7fc4\" \
          stroke-width=\"0\">\n"
     ));
     for svg in [&top, &bottom] {
@@ -726,11 +909,11 @@ fn fixture_svg() {
             "oval at 90",
         ),
         (
-            r##"<g class="pad" id="d-t-U3-2" data-pin="p-t-U3-2" data-net="GND" data-ref="U3" data-pad="2" transform="translate(30 10) rotate(-180) translate(1.27 0) rotate(-90)"><rect class="cu" x="-0.85" y="-1" width="1.7" height="2" rx="0.85" ry="0.85"/><rect class="hole" x="-0.5" y="-0.65" width="1" height="1.3" rx="0.5" ry="0.5" fill="#ffffff"/>"##,
+            r##"<g class="pad" id="d-t-U3-2" data-pin="p-t-U3-2" data-net="GND" data-ref="U3" data-pad="2" data-span="F.Cu In1.Cu In2.Cu B.Cu" transform="translate(30 10) rotate(-180) translate(1.27 0) rotate(-90)"><rect class="cu" x="-0.85" y="-1" width="1.7" height="2" rx="0.85" ry="0.85"/><rect class="hole" x="-0.5" y="-0.65" width="1" height="1.3" rx="0.5" ry="0.5" fill="#ffffff"/>"##,
             "0.5",
             "rotate(270)",
-            "F.Cu",
-            "B.Cu",
+            "through",
+            "through",
             "through-hole oval with an oval drill",
         ),
         (
@@ -766,11 +949,11 @@ fn fixture_svg() {
             "back oval at 90",
         ),
         (
-            r##"<g class="pad" id="d-t-U8-2" data-pin="p-t-U8-2" data-net="GND" data-ref="U8" data-pad="2" transform="translate(30 30) rotate(-180) translate(1.27 0)"><circle class="cu" cx="0.1" cy="0" r="0.85"/><circle class="hole" r="0.5" fill="#ffffff"/>"##,
+            r##"<g class="pad" id="d-t-U8-2" data-pin="p-t-U8-2" data-net="GND" data-ref="U8" data-pad="2" data-span="F.Cu In1.Cu In2.Cu B.Cu" transform="translate(30 30) rotate(-180) translate(1.27 0)"><circle class="cu" cx="0.1" cy="0" r="0.85"/><circle class="hole" r="0.5" fill="#ffffff"/>"##,
             "0.5",
             "translate(0.1 0) rotate(180)",
-            "F.Cu",
-            "B.Cu",
+            "through",
+            "through",
             "back through-hole with a shape offset: the copper and the slot at the offset, \
              the hole at the pad",
         ),
@@ -783,11 +966,11 @@ fn fixture_svg() {
             "back rect at -165",
         ),
         (
-            r##"<g class="pad" id="d-t-H1-" data-pin="" data-net="" data-ref="H1" data-pad="" transform="translate(55 20) translate(0 0)"><circle class="hole" r="1.1" fill="#ffffff"/>"##,
+            r##"<g class="pad" id="d-t-H1-" data-pin="" data-net="" data-ref="H1" data-pad="" data-span="F.Cu In1.Cu In2.Cu B.Cu" transform="translate(55 20) translate(0 0)"><circle class="hole" r="1.1" fill="#ffffff"/>"##,
             "0.5",
             "",
-            "F.Cu",
-            "B.Cu",
+            "through",
+            "through",
             "unplated hole, not a part",
         ),
         (
@@ -807,20 +990,20 @@ fn fixture_svg() {
             "SMD pad with (drill (offset 0.2 0)): no hole, the copper at the offset",
         ),
         (
-            r##"<g class="pad" id="d-t-U11-3" data-pin="p-t-U11-3" data-net="/A" data-ref="U11" data-pad="3" transform="translate(40 20) rotate(-40) translate(0 1.5)"><circle class="cu" r="0.6"/><circle class="hole" r="0.35" fill="#ffffff"/>"##,
+            r##"<g class="pad" id="d-t-U11-3" data-pin="p-t-U11-3" data-net="/A" data-ref="U11" data-pad="3" data-span="F.Cu In1.Cu In2.Cu B.Cu" transform="translate(40 20) rotate(-40) translate(0 1.5)"><circle class="cu" r="0.6"/><circle class="hole" r="0.35" fill="#ffffff"/>"##,
             "0.5",
             "rotate(40)",
-            "F.Cu",
-            "B.Cu",
+            "through",
+            "through",
             "through-hole pad with a pad stack, drawn with its front shape",
         ),
         (
-            r##"<g class="pad" id="d-t-U11-" data-pin="" data-net="" data-ref="U11" data-pad="" transform="translate(40 20) rotate(-40) translate(0 -1.5)"><circle class="hole" r="0.5" fill="#ffffff"/>"##,
+            r##"<g class="pad" id="d-t-U11-" data-pin="" data-net="" data-ref="U11" data-pad="" data-span="F.Cu B.Cu" transform="translate(40 20) rotate(-40) translate(0 -1.5)"><circle class="hole" r="0.5" fill="#ffffff"/>"##,
             "0.5",
             "rotate(40)",
-            "F.Cu",
-            "B.Cu",
-            "unplated pad on F&B.Cu: drawn in F.Cu on top and B.Cu below",
+            "through",
+            "through",
+            "unplated pad on F&B.Cu: spans F.Cu and B.Cu only",
         ),
     ];
     for (head, size, rot, on_top, on_bottom, what) in pads {
@@ -887,10 +1070,60 @@ fn fixture_svg() {
         assert_eq!(layer_of(&top, frag), layer, "{frag}");
         assert_eq!(layer_of(&bottom, frag), layer, "{frag}");
     }
-    let via = "<circle class=\"via\" data-net=\"/A\" cx=\"5\" cy=\"10.5\" r=\"0.3\"/>\n\
-               <circle class=\"hole\" cx=\"5\" cy=\"10.5\" r=\"0.15\" fill=\"#ffffff\"/>\n";
-    assert_eq!(layer_of(&top, via), "F.Cu");
-    assert_eq!(layer_of(&bottom, via), "B.Cu");
+    // The via: drawn once, with its hole, in the group of the items that
+    // span layers, its span from its front layer to its back one.
+    let via = "<g data-span=\"F.Cu In1.Cu In2.Cu B.Cu\">\n<circle class=\"via\" data-net=\"/A\" \
+               cx=\"5\" cy=\"10.5\" r=\"0.3\"/>\n<circle class=\"hole\" cx=\"5\" cy=\"10.5\" \
+               r=\"0.15\" fill=\"#ffffff\"/>\n</g>\n";
+    assert_eq!(layer_of(&top, via), "through");
+    assert_eq!(layer_of(&bottom, via), "through");
+    for svg in [&top, &bottom] {
+        assert_eq!(svg.matches("<circle class=\"via\"").count(), 1);
+        // Every pad on more than one copper layer once, with its span;
+        // none on one layer has a span.
+        let spans: Vec<&str> = pads_of(svg)
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| {
+                let i = svg.find(&format!("id=\"{id}\"")).unwrap();
+                let end = i + svg[i..].find('>').unwrap();
+                svg[i..end].contains(" data-span=")
+            })
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                "d-t-U3-1",
+                "d-t-U3-2",
+                "d-t-U8-1",
+                "d-t-U8-2",
+                "d-t-H1-",
+                "d-t-U11-3",
+                "d-t-U11-"
+            ]
+        );
+        for id in &spans {
+            assert_eq!(layer_of(svg, &format!("id=\"{id}\"")), "through", "{id}");
+        }
+    }
+    // KiCad 9 and 10's items with a solder-mask opening, `(layers "F.Cu"
+    // "F.Mask")`: a track and a copper polygon with its net, each on its
+    // copper layer. KiCad 10's rounded rectangle (the outline's 1 mm, a
+    // copper rectangle's 0.5 mm) and its hatched fill, drawn solid.
+    let masked_trk = "<path class=\"trk\" data-net=\"/A\" d=\"M12 36L18 36\" fill=\"none\" \
+                      stroke-width=\"0.25\"/>\n";
+    let masked_cug = "<path class=\"cug\" data-net=\"GND\" d=\"M20 35L24 35L24 37L20 37Z\" \
+                      stroke-width=\"0\"/>\n";
+    let hatched = "<rect class=\"cug\" data-net=\"GND\" x=\"26\" y=\"35\" width=\"4\" \
+                   height=\"2\" rx=\"0.5\" ry=\"0.5\" stroke-width=\"0.1\"/>\n";
+    for (frag, layer) in [
+        (masked_trk, "F.Cu"),
+        (masked_cug, "B.Cu"),
+        (hatched, "F.Cu"),
+    ] {
+        assert_eq!(layer_of(&top, frag), layer, "{frag}");
+        assert_eq!(layer_of(&bottom, frag), layer, "{frag}");
+    }
     // A zone fill with an arc in its points, and the copper graphics: the
     // board's filled polygon on B.Cu with its net, U11's line on F.Cu in
     // its footprint's frame, without one.
@@ -905,8 +1138,9 @@ fn fixture_svg() {
         assert_eq!(layer_of(&top, frag), layer, "{frag}");
         assert_eq!(layer_of(&bottom, frag), layer, "{frag}");
     }
-    // Within a copper layer group: zone fills, copper graphics, tracks,
-    // vias, pads, each kind in file order.
+    // Within a copper layer group: zone fills, copper graphics, tracks and
+    // the pads on that layer alone, each kind in file order; then the group
+    // of the items that span layers: the vias, then those pads.
     let order = |svg: &str, frags: &[&str]| {
         let at: Vec<usize> = frags
             .iter()
@@ -925,8 +1159,11 @@ fn fixture_svg() {
             cug_fp,
             "<path class=\"trk\" data-net=\"/A\" d=\"M9 10.5L5 10.5\"",
             "<path class=\"trk\" data-net=\"GND\" d=\"M11 10.5A1.5 1.5 0 0 0 14 10.5\"",
-            via,
             "id=\"d-t-U1-1\"",
+            "id=\"d-t-U11-2\"",
+            "<g class=\"layer\" data-layer=\"through\"",
+            via,
+            "id=\"d-t-U3-1\"",
             "id=\"d-t-U11-\"",
             "<g class=\"layer\" data-layer=\"F.Fab\"",
         ],
@@ -973,7 +1210,7 @@ fn fixture_svg() {
     let outline =
         "<g transform=\"translate(55 20)\">\n<circle class=\"outline\" cx=\"0\" cy=\"0\" \
                    r=\"1.5\" stroke-width=\"0.1\"/>\n</g>\n<rect class=\"outline\" x=\"0\" y=\"0\" \
-                   width=\"60\" height=\"40\" stroke-width=\"0.1\"/>\n";
+                   width=\"60\" height=\"40\" rx=\"1\" ry=\"1\" stroke-width=\"0.1\"/>\n";
     assert_eq!(layer_of(&top, outline), "Edge.Cuts");
     assert_eq!(layer_of(&bottom, outline), "Edge.Cuts");
 
@@ -1371,6 +1608,41 @@ fn svg_invariants(board: &str, side: Side, svg: &str, parts: &Parts) {
     assert_eq!(ids.len(), pads.len(), "{board} {key}: a repeated pad id");
     let want = if board == "main" { 699 - 4 } else { 102 - 8 };
     assert_eq!(pads.len(), want, "{board} {key}");
+    // Every via and every pad on more than one copper layer once, with its
+    // span, in the group after the copper layers; no other item there.
+    let open = "<g class=\"layer\" data-layer=\"through\"";
+    let t0 = svg.find(open).expect("the through group");
+    let t1 = t0 + 1 + svg[t0 + 1..].find("<g class=\"layer\"").unwrap();
+    assert!(
+        !svg[t1..].contains("data-layer=\"through\"") && !svg[..t0].contains(" data-span="),
+        "{board} {key}"
+    );
+    let through = &svg[t0..t1];
+    let vias = if board == "main" { 366 } else { 123 };
+    assert_eq!(
+        svg.matches("<circle class=\"via\"").count(),
+        vias,
+        "{board} {key}"
+    );
+    assert_eq!(
+        through
+            .matches("<g data-span=\"F.Cu In1.Cu In2.Cu B.Cu\">\n<circle class=\"via\"")
+            .count(),
+        vias,
+        "{board} {key}: every via through, in the through group"
+    );
+    // Main: 27 plated and 5 unplated through-hole pads; base: 4 and 3.
+    let spanning = if board == "main" { 32 } else { 7 };
+    assert_eq!(
+        through.matches("<g class=\"pad\"").count(),
+        spanning,
+        "{board} {key}: the pads on more than one layer"
+    );
+    assert_eq!(
+        svg.matches(" data-span=").count(),
+        vias + spanning,
+        "{board} {key}"
+    );
     let pins: BTreeSet<&str> = pads.iter().map(|(_, p)| *p).collect();
     for (r, pp) in parts {
         for n in pp.pins.keys() {

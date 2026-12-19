@@ -731,27 +731,51 @@ function buildLayers(board, pcb, svg) {
   sw('refs', 'refs', 'The references');
 }
 
-// The values show on one copper layer, the nearest one shown (drawn last:
-// F.Cu from the front, B.Cu from the back, unless it is switched off), so
-// that a value of the far side never stands over a near pad (class
-// pv-layer).
+// The layer switches hide a layer's group. The values show on one copper
+// layer, the nearest one shown (drawn last: F.Cu from the front, B.Cu from
+// the back, unless it is switched off), so that a value of the far side
+// never stands over a near pad (class pv-layer). A via or a pad on more
+// than one copper layer is drawn once, in the group after the copper
+// layers, with its layers in data-span: it stays while any of them is
+// shown (else class off), takes the tone of the nearest of them shown
+// (data-on), and shows its value when that is the nearest copper layer
+// shown of all (class pv-near).
 function applyLayers(board) {
   const svg = $('canvas').querySelector('svg.pcb');
   if (!svg) return;
   let near = null;
+  const shown = []; // the copper layers shown, in drawing order
   for (const g of svg.querySelectorAll('g.layer')) {
     const n = g.getAttribute('data-layer') || '';
     const key = n.endsWith('.Fab') ? 'Fab' : n;
     const off = S.layerOff.has(`${board}/${key}`);
     g.classList.toggle('off', off);
     g.classList.remove('pv-layer');
-    if (n.endsWith('.Cu') && !off) near = g;
+    if (n.endsWith('.Cu') && !off) {
+      near = g;
+      shown.push(n);
+    }
   }
   if (near) near.classList.add('pv-layer');
+  const nearName = near ? near.getAttribute('data-layer') : '';
+  for (const e of svg.querySelectorAll('[data-span]')) {
+    const span = e.getAttribute('data-span').split(' ');
+    let on = '';
+    for (const n of shown) if (span.includes(n)) on = n;
+    e.classList.toggle('off', !on);
+    if (on) e.setAttribute('data-on', on);
+    else e.removeAttribute('data-on');
+    e.classList.toggle('pv-near', on !== '' && on === nearName);
+  }
 }
 
-// A layout that is not drawn: its reasons in place of the drawing.
+// A layout that is not drawn: its reasons in place of the drawing, and
+// none of the layout's tools (there is nothing to switch). The tab stays
+// marked (S.cur keeps the layout).
 function layoutProblem(board, pcb) {
+  layoutChrome(false);
+  document.body.dataset.view = 'problem';
+  $('layers').replaceChildren();
   S.view = null;
   S.full = null;
   const wrap = el('div', 'table-wrap pcb-problem');
@@ -787,11 +811,11 @@ async function showLayout(board, side) {
   }
   if (side) S.side = side;
   S.cur = { board, layout: true, side: S.side };
-  layoutChrome(true);
   if (!pcb.drawn) {
     layoutProblem(board, pcb);
     return;
   }
+  layoutChrome(true);
   const want = S.side;
   const view = pcb.views.find((v) => v.side === want);
   const what = `layout, ${want === 'top' ? 'front' : 'back (mirrored)'} (${pcb.file})`;
@@ -909,8 +933,16 @@ function selOf(target) {
   if (!c) return null;
   const is = (k) => c.classList.contains(k);
   const kind = is('trk') ? 'track' : is('via') ? 'via' : is('cug') ? 'copper shape' : 'zone';
+  // A via names its span (its own group's data-span), other copper its
+  // layer's group.
+  const sp = c.closest('[data-span]');
   const layer = c.closest('g.layer');
-  return { net: c.getAttribute('data-net') || '', pin: '', what: `${kind}${layer ? ' on ' + layer.getAttribute('data-layer') : ''}` };
+  let where = layer ? ` on ${layer.getAttribute('data-layer')}` : '';
+  if (sp) {
+    const span = sp.getAttribute('data-span').split(' ');
+    where = span.length > 1 ? ` from ${span[0]} to ${span[span.length - 1]}` : ` on ${span[0]}`;
+  }
+  return { net: c.getAttribute('data-net') || '', pin: '', what: `${kind}${where}` };
 }
 
 function selKey(s) {
@@ -957,7 +989,8 @@ function setSide(side) {
 function setMode(mode) {
   if (S.mode === mode) return;
   S.mode = mode;
-  if (S.cur && S.cur.layout) {
+  // A layout that is not drawn has no tools to show.
+  if (S.cur && S.cur.layout && $('canvas').querySelector('svg.pcb')) {
     layoutChrome(true);
     labelLayout();
   }

@@ -227,11 +227,13 @@ pub fn read_schematic(root: &Path) -> Result<Schematic, String> {
     let name = root
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("{}: not a file name", root.display()))?
+        .ok_or_else(|| "the root schematic's path has no file name".to_string())?
         .to_string();
+    // A file is named as the parent's Sheetfile names it, relative to the
+    // root's directory, never by its full path (the inspector serves these
+    // messages, ADR-017 D11 and Amendment 3).
     let mut load = |rel: &str| -> Result<String, String> {
-        let p = dir.join(rel);
-        std::fs::read_to_string(&p).map_err(|e| format!("read {}: {e}", p.display()))
+        std::fs::read_to_string(dir.join(rel)).map_err(|e| format!("read {rel}: {e}"))
     };
     Reader::new(&mut load).read(&name)
 }

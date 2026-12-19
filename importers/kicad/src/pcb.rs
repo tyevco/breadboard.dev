@@ -7,9 +7,11 @@
 //! [`check_pcb_version`]. Lengths become integer nanometres ([`Nm`]) from
 //! the exact decimals of the file; a length with more than six decimals is
 //! an error. Angles become integer thousandths of a degree ([`Mdeg`]):
-//! KiCad writes a drifted or computed angle with up to ten significant
-//! digits ("39.99999553"), so an angle may have up to 20 decimals and is
-//! rounded, halves away from zero, from its exact decimal in integers. A
+//! KiCad 7 to 10 write an angle with C's `%.10g` (`FormatAngle`), so a
+//! drifted or computed angle has up to ten significant digits
+//! ("39.99999553"), and a non-zero angle below 0.0001 degree comes in
+//! exponent form ("1e-05", "-1.421085472e-14"); either is rounded, halves
+//! away from zero, from its exact decimal in integers. A
 //! net is the last string of an item's `(net ...)`: KiCad 10 writes
 //! `(net "GND")`, KiCad 9 writes `(net 3 "GND")` on pads and `(net 3)` on
 //! tracks, vias, zones and shapes, which the file's net table names. The
@@ -24,11 +26,15 @@
 //! **Geometry without trigonometry.** In the file a pad's position is in
 //! its footprint's frame and its angle is the board angle; a back-side
 //! footprint is stored already flipped, so no mirror is applied to it.
-//! The SVG keeps the file's numbers and lets the browser rotate: a
-//! footprint is `translate(x y) rotate(-a)`, a pad inside it adds
-//! `translate(px py) rotate(-(pa - a))` (the difference taken to
-//! (-180, 180] degrees), and a pad's value slot is `rotate(pa)`, so its
-//! text stands upright. SVG turns clockwise where KiCad turns
+//! The SVG keeps the file's numbers and lets the browser rotate: a pad is
+//! a `<g class="pad">` directly in its layer's group, with the transform
+//! `translate(x y) rotate(-a) translate(px py) rotate(-(pa - a))` (its
+//! footprint's frame, then its own; the difference taken to (-180, 180]
+//! degrees, a zero rotation left out), and its value slot is
+//! `rotate(pa)`, so its text stands upright. Footprints are grouped
+//! (`<g data-ref=.. transform="translate(x y) rotate(-a)">`) only in the
+//! Fab layer; a copper graphic or an Edge.Cuts item held by a footprint is
+//! wrapped in its own `<g transform="translate(x y) rotate(-a)">`. SVG turns clockwise where KiCad turns
 //! counter-clockwise, hence the minus: SVG's `rotate(-a)` maps (x, y) to
 //! (x cos a + y sin a, -x sin a + y cos a), which is KiCad's `RotatePoint`.
 //! A pad's `(drill ... (offset x y))` is its copper shape's offset in the
@@ -53,10 +59,16 @@
 //! IEEE 754 `+ - * / sqrt` only (which round the same on every platform),
 //! and its flags from exact integer cross and dot products. No `sin`,
 //! `cos` or `atan2` reaches an output byte. Within each copper layer group
-//! come its zone fills, then its copper graphics, its tracks, its vias and
-//! its pads, each kind in file order; the Fab group holds each footprint's
-//! graphics (footprints in file order), then the board's own; the outline
-//! and reference groups hold theirs in file order. Attributes are in a
+//! come its zone fills, then its copper graphics, its tracks and the pads
+//! whose copper is on that layer alone, each kind in file order. After the
+//! copper layers, the group `data-layer="through"` holds the items that
+//! span layers, each once: every via (with its hole, in a `<g
+//! data-span="..">`), then every pad on more than one copper layer (with
+//! `data-span` on its group), so that one layer switched off leaves them
+//! in view while another layer of their span is shown. The Fab group
+//! holds each footprint's graphics (footprints in file order), then the
+//! board's own; the outline and reference groups hold theirs in file
+//! order. Attributes are in a
 //! fixed order, with no date, path or tool string, and only `Vec` and
 //! `BTreeMap` iteration.
 //! Styling is by class and presentation attribute, never a `style`
@@ -88,15 +100,20 @@ const NM_PER_MM: Nm = 1_000_000;
 const MAX_NM: Nm = 10_000 * NM_PER_MM;
 /// The largest angle `parse_mdeg` accepts, in either direction.
 const MAX_MDEG: Mdeg = 1_000_000_000;
-/// The most decimals `parse_mdeg` reads. KiCad writes an angle with at
-/// most ten significant digits, or with up to 16 decimals below 0.0001
-/// degree; 12 integer digits and 20 decimals stay far inside `i128`.
+/// The most decimals `parse_mdeg` reads in an angle's mantissa. KiCad 7
+/// to 10 write an angle with `%.10g` (at most ten significant digits, in
+/// exponent form below 0.0001 degree); 12 integer digits and 20 decimals
+/// stay far inside `i128`.
 const MDEG_DECIMALS: usize = 20;
+/// The largest exponent's magnitude `parse_mdeg` reads ("1e-999" is
+/// refused; KiCad's `%.10g` writes at most three digits).
+const MDEG_EXP_DIGITS: usize = 3;
 /// A corner ratio's scale: `roundrect_rratio` is kept as an exact decimal
-/// times 10^15 (KiCad writes up to ten significant digits, such as
-/// 0.1923076923 on the base board).
-const RRATIO_DIGITS: u32 = 15;
-const RRATIO_ONE: i64 = 1_000_000_000_000_000;
+/// times 10^16. KiCad writes it with `FormatDouble2Str`: up to ten
+/// significant digits (0.1923076923 on the base board), and with up to 16
+/// decimals at or below 0.0001 (0.0000333333333333).
+const RRATIO_DIGITS: u32 = 16;
+const RRATIO_ONE: i64 = 10_000_000_000_000_000;
 /// KiCad's default `roundrect_rratio`, 0.25.
 const DEFAULT_RRATIO: i64 = RRATIO_ONE / 4;
 /// The view box's margin around the outline, 1 mm.
@@ -131,6 +148,7 @@ const K_CHAMFER: &str = "chamfered pads (drawn without their chamfers)";
 const K_PADSTACK: &str = "pad stacks (pads and vias drawn with their front shape)";
 const K_ZONE_NONCU: &str = "zones on no copper layer";
 const K_CU_OFF_STACK: &str = "copper graphics on a layer the layer table lacks";
+const K_HATCH: &str = "hatched fills (drawn solid)";
 
 // ---------------------------------------------------------------------------
 // The model.
@@ -236,8 +254,8 @@ pub struct Pad {
     pub size: (Nm, Nm),
     /// The layer names as written ("F.Cu", "*.Cu", "F&B.Cu", "F.Mask", ...).
     pub layers: Vec<String>,
-    /// `roundrect_rratio` exactly, times 10^15 (0.25 is 250 000 000 000 000).
-    pub rratio_e15: i64,
+    /// `roundrect_rratio` exactly, times 10^16 (0.25 is 2 500 000 000 000 000).
+    pub rratio_e16: i64,
     /// The hole of a `thru_hole` or `np_thru_hole` pad. KiCad keeps none on
     /// an SMD or connect pad, which writes `(drill (offset ..))` for its
     /// shape offset alone.
@@ -248,6 +266,9 @@ pub struct Pad {
     pub offset: Xy,
     /// A custom pad's anchor is a circle (otherwise a rectangle).
     pub anchor_circle: bool,
+    /// Its `(pintype ...)` contains `no_connect` (KiCad's
+    /// `PAD::IsNoConnectPad`): the pad of a no-connect pin.
+    pub no_connect: bool,
 }
 
 /// A segment (`mid` is `None`) or an arc through `mid`.
@@ -302,9 +323,12 @@ pub enum Shape {
         c: Xy,
         r: Nm,
     },
+    /// A rectangle; `r` is KiCad 10's corner radius (`(radius r)`), 0
+    /// for square corners, at most half the shorter side.
     Rect {
         a: Xy,
         b: Xy,
+        r: Nm,
     },
     Poly {
         pts: Vec<PolyPt>,
@@ -414,26 +438,61 @@ pub fn parse_nm(s: &str) -> Result<Nm, String> {
     parse_dec(s, 6, MAX_NM, "length in millimetres")
 }
 
-/// Degrees ("90", "-165", "37.5", "39.99999553") as thousandths, rounded
-/// halves away from zero from the exact decimal, in integers; at most
-/// [`MDEG_DECIMALS`] decimals.
+/// Degrees ("90", "-165", "37.5", "39.99999553", "1e-05",
+/// "-1.421085472e-14", "3.5e+02") as thousandths, rounded halves away from
+/// zero from the exact decimal, in integers: the exponent shifts the
+/// decimal point of the mantissa's digits. At most [`MDEG_DECIMALS`]
+/// decimals in the mantissa and [`MDEG_EXP_DIGITS`] digits in the
+/// exponent; `nan` and `inf` are refused.
 pub fn parse_mdeg(s: &str) -> Result<Mdeg, String> {
     const WHAT: &str = "angle in degrees";
-    let (neg, int, frac) = dec_parts(s, WHAT)?;
+    let bad = || format!("{s:?} is not a decimal {WHAT}");
+    let (mant, exp) = match s.find(['e', 'E']) {
+        Some(i) => {
+            let e = &s[i + 1..];
+            let digits = e.strip_prefix(['+', '-']).unwrap_or(e);
+            if digits.is_empty()
+                || digits.len() > MDEG_EXP_DIGITS
+                || !digits.bytes().all(|c| c.is_ascii_digit())
+            {
+                return Err(bad());
+            }
+            let x: i32 = e.parse().map_err(|_| bad())?;
+            (&s[..i], x)
+        }
+        None => (s, 0),
+    };
+    let (neg, int, frac) =
+        dec_parts(mant, WHAT).map_err(|e| if mant.len() == s.len() { e } else { bad() })?;
     if frac.len() > MDEG_DECIMALS {
         return Err(format!(
             "{s:?} has more than {MDEG_DECIMALS} decimals ({WHAT})"
         ));
     }
-    // The magnitude times 10^n, n = max(3, decimals): at most 12 + 20
-    // digits, far inside i128.
-    let n = frac.len().max(3);
+    // The mantissa's digits (at most 12 + 20, far inside i128), and the
+    // power of ten that takes them to thousandths of a degree.
     let mut v: i128 = 0;
     for d in int.bytes().chain(frac.bytes()) {
         v = v * 10 + i128::from(d - b'0');
     }
-    v *= 10i128.pow((n - frac.len()) as u32);
-    let m = div_round(v, 10i128.pow((n - 3) as u32));
+    let shift = exp - frac.len() as i32 + 3;
+    let m = if shift >= 0 {
+        // At most 10^31 times the bound below; anything larger is out of
+        // range unless the mantissa is 0.
+        match 10i128
+            .checked_pow(shift as u32)
+            .and_then(|p| v.checked_mul(p))
+        {
+            Some(m) => m,
+            None if v == 0 => 0,
+            None => return Err(format!("{s:?} is out of range ({WHAT})")),
+        }
+    } else if shift < -37 {
+        // v < 10^32, so v / 10^38 rounds to 0.
+        0
+    } else {
+        div_round(v, 10i128.pow((-shift) as u32))
+    };
     if m > i128::from(MAX_MDEG) {
         return Err(format!("{s:?} is out of range ({WHAT})"));
     }
@@ -496,10 +555,10 @@ fn norm180(a: Mdeg) -> Mdeg {
 }
 
 /// The roundrect corner radius: `rratio x min(w, h)` in integers (the
-/// ratio, times 10^15, clamped to KiCad's 0..0.5), rounded half away from
+/// ratio, times 10^16, clamped to KiCad's 0..0.5), rounded half away from
 /// zero to 1 nm.
-fn round_radius(rratio_e15: i64, w: Nm, h: Nm) -> Nm {
-    let r = rratio_e15.clamp(0, RRATIO_ONE / 2);
+fn round_radius(rratio_e16: i64, w: Nm, h: Nm) -> Nm {
+    let r = rratio_e16.clamp(0, RRATIO_ONE / 2);
     div_round(i128::from(r) * i128::from(w.min(h)), i128::from(RRATIO_ONE)) as Nm
 }
 
@@ -845,7 +904,7 @@ fn graphic_of(
     rd: &mut Rd,
     copper: &[String],
 ) -> Result<Option<(Dest, Graphic)>, String> {
-    let d = match item.value_of("layer") {
+    let d = match item_layer(item) {
         Some("Edge.Cuts") => Dest::Outline,
         Some("F.Fab") => Dest::Fab(false),
         Some("B.Fab") => Dest::Fab(true),
@@ -867,7 +926,44 @@ fn graphic_of(
         rd.skip(K_CURVE);
         return Ok(None);
     }
-    Ok(Some((d, graphic(kind, item)?)))
+    let g = graphic(kind, item)?;
+    // KiCad 10's hatched fills are drawn as a solid area (the outline is
+    // never filled).
+    if g.filled && !matches!(d, Dest::Outline) && is_hatch(item) {
+        rd.skip(K_HATCH);
+    }
+    Ok(Some((d, g)))
+}
+
+/// The layer of a track or a graphic: its `(layer L)`, or else, where
+/// KiCad 9 and 10 write `(layers ...)` for one with a solder-mask opening
+/// (`(layers "F.Cu" "F.Mask")`: tracks from file version 20241007, shapes
+/// from 20241010), the layer it names that is not a mask layer. A mask
+/// layer there only opens the mask over the copper (KiCad's
+/// `SetLayerSet`), and the mask is not drawn.
+fn item_layer(item: &Sexp) -> Option<&str> {
+    if let Some(l) = item.value_of("layer") {
+        return Some(l);
+    }
+    let names: Vec<&str> = item
+        .child("layers")?
+        .args()
+        .iter()
+        .filter_map(Sexp::text)
+        .collect();
+    names
+        .iter()
+        .copied()
+        .find(|n| !matches!(*n, "F.Mask" | "B.Mask"))
+        .or_else(|| names.first().copied())
+}
+
+/// KiCad 10's hatched fills: `hatch`, `reverse_hatch` and `cross_hatch`.
+fn is_hatch(item: &Sexp) -> bool {
+    matches!(
+        item.value_of("fill"),
+        Some("hatch" | "reverse_hatch" | "cross_hatch")
+    )
 }
 
 /// `line`, `arc`, `circle`, `rect` or `poly` (the head without its prefix).
@@ -880,7 +976,8 @@ fn graphic(kind: &str, item: &Sexp) -> Result<Graphic, String> {
         Some(w) => parse_nm(w)?,
         None => 0,
     };
-    let filled = matches!(item.value_of("fill"), Some("yes" | "solid"));
+    // A hatched fill (KiCad 10) is drawn as a solid area, and counted.
+    let filled = matches!(item.value_of("fill"), Some("yes" | "solid")) || is_hatch(item);
     let shape = match kind {
         "line" => Shape::Line {
             a: pt(item, "start")?,
@@ -896,10 +993,18 @@ fn graphic(kind: &str, item: &Sexp) -> Result<Graphic, String> {
             let e = pt(item, "end")?;
             Shape::Circle { c, r: dist(c, e) }
         }
-        "rect" => Shape::Rect {
-            a: pt(item, "start")?,
-            b: pt(item, "end")?,
-        },
+        "rect" => {
+            let a = pt(item, "start")?;
+            let b = pt(item, "end")?;
+            // KiCad 10's rounded rectangle (file version 20250829): its
+            // radius exactly, at most half the shorter side, as KiCad
+            // clamps it.
+            let r = match item.value_of("radius") {
+                Some(t) => parse_nm(t)?.clamp(0, (a.x - b.x).abs().min((a.y - b.y).abs()) / 2),
+                None => 0,
+            };
+            Shape::Rect { a, b, r }
+        }
         "poly" => Shape::Poly {
             pts: poly_pts(item)?,
         },
@@ -1040,7 +1145,7 @@ fn pad(item: &Sexp, rd: &mut Rd) -> Result<Pad, String> {
                 .collect()
         })
         .unwrap_or_default();
-    let rratio_e15 = match item.value_of("roundrect_rratio") {
+    let rratio_e16 = match item.value_of("roundrect_rratio") {
         Some(t) => parse_dec(t, RRATIO_DIGITS, RRATIO_ONE, "corner ratio").map_err(ctx)?,
         None => DEFAULT_RRATIO,
     };
@@ -1056,6 +1161,9 @@ fn pad(item: &Sexp, rd: &mut Rd) -> Result<Pad, String> {
     };
     let net = net_of(item, &rd.nets).map_err(ctx)?;
     let anchor_circle = item.child("options").and_then(|o| o.value_of("anchor")) == Some("circle");
+    let no_connect = item
+        .value_of("pintype")
+        .is_some_and(|t| t.contains("no_connect"));
     match shape {
         PadShape::Trapezoid => rd.skip(K_TRAPEZOID),
         PadShape::Custom => rd.skip(K_CUSTOM),
@@ -1076,10 +1184,11 @@ fn pad(item: &Sexp, rd: &mut Rd) -> Result<Pad, String> {
         angle,
         size: (s.x, s.y),
         layers,
-        rratio_e15,
+        rratio_e16,
         drill,
         offset,
         anchor_circle,
+        no_connect,
     })
 }
 
@@ -1124,7 +1233,7 @@ fn track(h: &str, item: &Sexp, nets: &BTreeMap<String, String>) -> Result<Track,
         None
     };
     let width = parse_nm(item.value_of("width").ok_or("no (width ...)")?)?;
-    let layer = item.value_of("layer").ok_or("no (layer ...)")?.to_string();
+    let layer = item_layer(item).ok_or("no (layer ...)")?.to_string();
     Ok(Track {
         start,
         mid,
@@ -1279,6 +1388,29 @@ fn board_net(annot: &PcbAnnot<'_>, n: &str) -> String {
     (annot.qualify)(n)
 }
 
+/// A pad's board net. KiCad's netlist updater gives the second and later
+/// pads of one footprint's no-connect pin the nets `<net>_1`, `<net>_2`,
+/// ... (`BOARD_NETLIST_UPDATER::updateComponentPadConnections`, KiCad 9 and
+/// 10, which may skip a suffix that names a schematic net, so any digits),
+/// and no netlist has them. On a pad whose pin type says `no_connect`,
+/// a net that is not a board net but is a board net's name followed by
+/// `_` and digits is that board net.
+fn pad_net(p: &Pad, annot: &PcbAnnot<'_>) -> Option<String> {
+    let n = p.net.as_deref()?;
+    let q = board_net(annot, n);
+    if p.no_connect && !annot.nets.contains(&q) {
+        if let Some((base, k)) = n.rsplit_once('_') {
+            if !k.is_empty() && k.bytes().all(|c| c.is_ascii_digit()) {
+                let qb = board_net(annot, base);
+                if annot.nets.contains(&qb) {
+                    return Some(qb);
+                }
+            }
+        }
+    }
+    Some(q)
+}
+
 /// A net name for a message: quoted, or "(none)".
 fn show(n: Option<&str>) -> String {
     match n {
@@ -1287,7 +1419,9 @@ fn show(n: Option<&str>) -> String {
     }
 }
 
-/// The layout against the board's parts (ADR-017 Amendment 3). Problems:
+/// The layout against the board's parts (ADR-017 Amendment 3). A pad's
+/// board net is [`pad_net`]'s (a no-connect pin's second pad, `<net>_1`,
+/// is its pin's net). Problems:
 /// a part's pad whose board net is not its pin's net; a part's pad with a
 /// net whose number is not one of the part's pins; a part pin with no pad
 /// on its footprint; a part on more than one footprint. Warnings: a part
@@ -1317,8 +1451,9 @@ pub fn cross_check_pcb(l: &Layout, annot: &PcbAnnot<'_>) -> PcbCheck {
             if copper_of(&p.layers, &l.copper).is_empty() {
                 continue;
             }
-            if let Some(n) = p.net.as_deref() {
-                if !annot.nets.contains(&board_net(annot, n)) {
+            let pad_net = pad_net(p, annot);
+            if let (Some(n), Some(q)) = (p.net.as_deref(), pad_net.as_ref()) {
+                if !annot.nets.contains(q) {
                     *foreign.entry(n).or_default() += 1;
                 }
             }
@@ -1329,7 +1464,6 @@ pub fn cross_check_pcb(l: &Layout, annot: &PcbAnnot<'_>) -> PcbCheck {
             match part.pins.get(num) {
                 Some(pin_net) => {
                     padded.insert((r, num));
-                    let pad_net = p.net.as_deref().map(|n| board_net(annot, n));
                     if pad_net.as_deref() != pin_net.as_deref() {
                         problems.push(format!(
                             "{r} pad {num}: its net {} is not its pin's net {}",
@@ -1339,10 +1473,10 @@ pub fn cross_check_pcb(l: &Layout, annot: &PcbAnnot<'_>) -> PcbCheck {
                     }
                 }
                 None => {
-                    if let Some(n) = p.net.as_deref() {
+                    if pad_net.is_some() {
                         problems.push(format!(
                             "{r} pad {num} has net {} but is not a pin of {r}",
-                            show(Some(board_net(annot, n).as_str()))
+                            show(pad_net.as_deref())
                         ));
                     }
                 }
@@ -1445,7 +1579,7 @@ fn arc_bbox(a: Xy, m: Xy, b: Xy, bb: &mut BBox) {
 
 fn shape_bbox(s: &Shape, bb: &mut BBox) {
     match s {
-        Shape::Line { a, b } | Shape::Rect { a, b } => {
+        Shape::Line { a, b } | Shape::Rect { a, b, .. } => {
             bb.add(*a);
             bb.add(*b);
         }
@@ -1636,16 +1770,15 @@ fn esc(t: &str) -> String {
 /// The `data-net` of a copper item: its board net when that is one of the
 /// board's nets, else empty.
 fn net_attr(net: Option<&str>, annot: &PcbAnnot<'_>) -> String {
-    match net {
-        Some(n) => {
-            let q = board_net(annot, n);
-            if annot.nets.contains(&q) {
-                esc(&q)
-            } else {
-                String::new()
-            }
-        }
-        None => String::new(),
+    board_attr(net.map(|n| board_net(annot, n)), annot)
+}
+
+/// A board net as `data-net`: escaped when it is one of the board's nets,
+/// else empty.
+fn board_attr(q: Option<String>, annot: &PcbAnnot<'_>) -> String {
+    match q {
+        Some(q) if annot.nets.contains(&q) => esc(&q),
+        _ => String::new(),
     }
 }
 
@@ -1725,6 +1858,15 @@ fn poly_d(pts: &[PolyPt], close: bool) -> String {
     d
 }
 
+/// A rounded rectangle's ` rx=".." ry=".."` (nothing for square corners).
+fn rect_r(r: Nm) -> String {
+    if r > 0 {
+        format!(" rx=\"{}\" ry=\"{}\"", fmt_nm(r), fmt_nm(r))
+    } else {
+        String::new()
+    }
+}
+
 /// One graphic element of class `class`; `fill` is the colour of a filled
 /// shape (`None`: never filled).
 fn shape_el(s: &mut String, class: &str, g: &Graphic, fill: Option<&str>) {
@@ -1762,17 +1904,18 @@ fn shape_el(s: &mut String, class: &str, g: &Graphic, fill: Option<&str>) {
                 fmt_nm(*r)
             );
         }
-        Shape::Rect { a, b } => {
+        Shape::Rect { a, b, r } => {
             let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
             let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
             let _ = writeln!(
                 s,
-                "<rect class=\"{class}\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" \
+                "<rect class=\"{class}\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"{} \
                  stroke-width=\"{sw}\"{fill_attr}/>",
                 fmt_nm(x0),
                 fmt_nm(y0),
                 fmt_nm(x1 - x0),
-                fmt_nm(y1 - y0)
+                fmt_nm(y1 - y0),
+                rect_r(*r)
             );
         }
         Shape::Poly { pts } => {
@@ -1821,17 +1964,18 @@ fn copper_graphic_el(s: &mut String, g: &Graphic, net: &str) {
                 fmt_nm(*r)
             );
         }
-        Shape::Rect { a, b } => {
+        Shape::Rect { a, b, r } => {
             let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
             let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
             let _ = writeln!(
                 s,
                 "<rect class=\"cug\" data-net=\"{net}\" x=\"{}\" y=\"{}\" width=\"{}\" \
-                 height=\"{}\"{fill} stroke-width=\"{sw}\"/>",
+                 height=\"{}\"{}{fill} stroke-width=\"{sw}\"/>",
                 fmt_nm(x0),
                 fmt_nm(y0),
                 fmt_nm(x1 - x0),
-                fmt_nm(y1 - y0)
+                fmt_nm(y1 - y0),
+                rect_r(*r)
             );
         }
         Shape::Poly { pts } => {
@@ -1847,8 +1991,9 @@ fn copper_graphic_el(s: &mut String, g: &Graphic, net: &str) {
 /// Everything per pad the layer groups need, computed once per view.
 struct PadInfo {
     id: String,
-    /// The pad's front-most and back-most copper layers.
-    span: Option<(usize, usize)>,
+    /// The pad's copper layers, as indices into the stack (empty: no
+    /// copper, a paste-only aperture, not drawn).
+    cu: Vec<usize>,
 }
 
 /// The ids and copper spans of every pad, by footprint, in file order.
@@ -1875,10 +2020,9 @@ fn pad_info(l: &Layout, board: &str) -> Vec<Vec<PadInfo>> {
             } else {
                 None
             };
-            let cu = copper_of(&p.layers, &l.copper);
             v.push(PadInfo {
                 id: pad_id(board, &fp.reference, &p.number, occurrence),
-                span: cu.first().zip(cu.last()).map(|(a, b)| (*a, *b)),
+                cu: copper_of(&p.layers, &l.copper),
             });
         }
         out.push(v);
@@ -1932,8 +2076,9 @@ pub fn render_layout(l: &Layout, side: Side, annot: &PcbAnnot<'_>) -> String {
         (0..n).rev().collect()
     };
     for li in order {
-        copper_layer(&mut s, l, li, side, annot, &info, &spans);
+        copper_layer(&mut s, l, li, side, annot, &info);
     }
+    through_layer(&mut s, l, side, annot, &info, &spans);
     fab_layer(&mut s, l, bottom);
     outline_layer(&mut s, l);
     refs_layer(&mut s, l, bottom);
@@ -1944,14 +2089,15 @@ pub fn render_layout(l: &Layout, side: Side, annot: &PcbAnnot<'_>) -> String {
     s
 }
 
-/// The layer a span is drawn in: its layer facing the viewer.
-fn facing(span: Option<(usize, usize)>, side: Side) -> Option<usize> {
-    span.map(|(front, back)| match side {
-        Side::Top => front,
-        Side::Bottom => back,
-    })
+/// A span's `data-span`: its copper layers' names in stack order.
+fn span_attr(l: &Layout, layers: impl Iterator<Item = usize>) -> String {
+    let names: Vec<String> = layers.map(|i| esc(&l.copper[i])).collect();
+    names.join(" ")
 }
 
+/// One copper layer's group: its zone fills, copper graphics, tracks and
+/// the pads whose copper is on this layer alone. A via or a pad on more
+/// than one copper layer is drawn once, in [`through_layer`].
 fn copper_layer(
     s: &mut String,
     l: &Layout,
@@ -1959,7 +2105,6 @@ fn copper_layer(
     side: Side,
     annot: &PcbAnnot<'_>,
     info: &[Vec<PadInfo>],
-    via_spans: &[Option<(usize, usize)>],
 ) {
     let name = &l.copper[li];
     let c = copper_colour(li, l.copper.len());
@@ -1999,10 +2144,46 @@ fn copper_layer(
             fmt_nm(t.width)
         );
     }
-    for (v, span) in l.vias.iter().zip(via_spans) {
-        if facing(*span, side) != Some(li) {
-            continue;
+    for (fp, fi) in l.footprints.iter().zip(info) {
+        for (p, pi) in fp.pads.iter().zip(fi) {
+            if pi.cu == [li] {
+                pad_el(s, fp, p, &pi.id, side, annot, None);
+            }
         }
+    }
+    s.push_str("</g>\n");
+}
+
+/// The items that span copper layers, after the copper layers' groups (so
+/// over all of them, as KiCad draws them): every via, then every pad whose
+/// copper is on more than one layer (through-hole pads, unplated holes),
+/// each in file order and drawn once, so its id stays unique. Each carries
+/// `data-span`, its copper layers in stack order (a via's from its front
+/// layer to its back one, a pad's as its layer list names them): the page
+/// shows it while any layer of its span is shown, and its value on the
+/// nearest of them. The group's presentation colour is the facing layer's.
+fn through_layer(
+    s: &mut String,
+    l: &Layout,
+    side: Side,
+    annot: &PcbAnnot<'_>,
+    info: &[Vec<PadInfo>],
+    via_spans: &[Option<(usize, usize)>],
+) {
+    let n = l.copper.len();
+    let c = match side {
+        Side::Top => copper_colour(0, n),
+        Side::Bottom => copper_colour(n - 1, n),
+    };
+    let _ = writeln!(
+        s,
+        "<g class=\"layer\" data-layer=\"through\" fill=\"{c}\" stroke=\"{c}\" stroke-width=\"0\">"
+    );
+    for (v, span) in l.vias.iter().zip(via_spans) {
+        let Some((front, back)) = *span else {
+            continue;
+        };
+        let _ = writeln!(s, "<g data-span=\"{}\">", span_attr(l, front..=back));
         let (cx, cy) = (fmt_nm(v.at.x), fmt_nm(v.at.y));
         let _ = writeln!(
             s,
@@ -2017,11 +2198,13 @@ fn copper_layer(
                 fmt_half(v.drill)
             );
         }
+        s.push_str("</g>\n");
     }
     for (fp, fi) in l.footprints.iter().zip(info) {
         for (p, pi) in fp.pads.iter().zip(fi) {
-            if facing(pi.span, side) == Some(li) {
-                pad_el(s, fp, p, &pi.id, side, annot);
+            if pi.cu.len() > 1 {
+                let span = span_attr(l, pi.cu.iter().copied());
+                pad_el(s, fp, p, &pi.id, side, annot, Some(&span));
             }
         }
     }
@@ -2047,8 +2230,17 @@ fn centred_rect(s: &mut String, class: &str, c: Xy, w: Nm, h: Nm, r: Option<Stri
 
 /// One pad: its group (footprint and pad transforms), its copper shape
 /// at the shape offset, its hole at the pad's position and its empty value
-/// slot at the copper's centre.
-fn pad_el(s: &mut String, fp: &Footprint, p: &Pad, id: &str, side: Side, annot: &PcbAnnot<'_>) {
+/// slot at the copper's centre. `span` is the `data-span` of a pad whose
+/// copper is on more than one layer.
+fn pad_el(
+    s: &mut String,
+    fp: &Footprint,
+    p: &Pad,
+    id: &str,
+    side: Side,
+    annot: &PcbAnnot<'_>,
+    span: Option<&str>,
+) {
     let data_pin = match annot.parts.get(&fp.reference) {
         Some(pp) if pp.pins.contains_key(&p.number) => {
             pin_id(annot.board, &fp.reference, &p.number)
@@ -2061,11 +2253,15 @@ fn pad_el(s: &mut String, fp: &Footprint, p: &Pad, id: &str, side: Side, annot: 
     if rel != 0 {
         let _ = write!(xf, " rotate({})", fmt_mdeg(-rel));
     }
+    let span = match span {
+        Some(sp) => format!(" data-span=\"{sp}\""),
+        None => String::new(),
+    };
     let _ = write!(
         s,
         "<g class=\"pad\" id=\"{id}\" data-pin=\"{data_pin}\" data-net=\"{}\" data-ref=\"{}\" \
-         data-pad=\"{}\" transform=\"{xf}\">",
-        net_attr(p.net.as_deref(), annot),
+         data-pad=\"{}\"{span} transform=\"{xf}\">",
+        board_attr(pad_net(p, annot), annot),
         esc(&fp.reference),
         esc(&p.number)
     );
@@ -2094,7 +2290,7 @@ fn pad_el(s: &mut String, fp: &Footprint, p: &Pad, id: &str, side: Side, annot: 
             }
             PadShape::Oval => centred_rect(s, "cu", o, w, h, Some(fmt_half(w.min(h))), ""),
             PadShape::RoundRect => {
-                let r = round_radius(p.rratio_e15, w, h);
+                let r = round_radius(p.rratio_e16, w, h);
                 centred_rect(s, "cu", o, w, h, (r > 0).then(|| fmt_nm(r)), "");
             }
             PadShape::Rect | PadShape::Trapezoid | PadShape::Custom => {
@@ -2292,7 +2488,25 @@ mod tests {
         assert!(parse_mdeg("0.000000000000000000001")
             .unwrap_err()
             .contains("more than 20 decimals"));
-        for bad in ["", "-", ".", "1.", "1e3", "4O", "+-1", "nan"] {
+        // KiCad 7-10's `%.10g`: a tiny angle, or a drift, in exponent form.
+        assert_eq!(parse_mdeg("1e-05"), Ok(0));
+        assert_eq!(parse_mdeg("-1.421085472e-14"), Ok(0));
+        assert_eq!(parse_mdeg("3.5e+02"), Ok(350_000));
+        assert_eq!(parse_mdeg("1e3"), Ok(1_000_000));
+        assert_eq!(parse_mdeg("1E3"), Ok(1_000_000));
+        assert_eq!(parse_mdeg("5e-4"), Ok(1));
+        assert_eq!(parse_mdeg("-5e-4"), Ok(-1));
+        assert_eq!(parse_mdeg("4.999e-4"), Ok(0));
+        assert_eq!(parse_mdeg("1.2345e1"), Ok(12_345));
+        assert_eq!(parse_mdeg("9e-999"), Ok(0));
+        assert_eq!(parse_mdeg("0e999"), Ok(0));
+        assert_eq!(parse_mdeg("1e6"), Ok(MAX_MDEG));
+        assert!(parse_mdeg("1e7").unwrap_err().contains("out of range"));
+        assert!(parse_mdeg("1e999").unwrap_err().contains("out of range"));
+        for bad in [
+            "", "-", ".", "1.", "4O", "+-1", "nan", "inf", "1e", "1e+", "e5", "1e-0x", "1e1.5",
+            "1e--1", "1e-1000", "1.e5", "1e5e5",
+        ] {
             assert!(parse_mdeg(bad).is_err(), "{bad:?}");
         }
         assert_eq!(fmt_mdeg(-165_000), "-165");
@@ -2310,8 +2524,10 @@ mod tests {
     fn roundrect_radius_in_integers() {
         let ratio = |s: &str| parse_dec(s, RRATIO_DIGITS, RRATIO_ONE, "ratio").unwrap();
         assert_eq!(ratio("0.25"), DEFAULT_RRATIO);
-        assert_eq!(ratio("0.1923076923"), 192_307_692_300_000);
-        assert!(parse_dec("0.1234567890123456", RRATIO_DIGITS, RRATIO_ONE, "r").is_err());
+        assert_eq!(ratio("0.1923076923"), 1_923_076_923_000_000);
+        // FormatDouble2Str's 16 decimals at or below 0.0001.
+        assert_eq!(ratio("0.0000333333333333"), 333_333_333_333);
+        assert!(parse_dec("0.12345678901234567", RRATIO_DIGITS, RRATIO_ONE, "r").is_err());
         // 0.25 x 0.54 mm.
         assert_eq!(round_radius(ratio("0.25"), 540_000, 640_000), 135_000);
         // The base board's ten-digit ratio on a 0.26 mm side:
@@ -2546,6 +2762,36 @@ mod tests {
             e.contains("pad \"3\": a drill with more than two sizes"),
             "{e}"
         );
+    }
+
+    /// ADR-017 Amendment 3, the view box: an Edge.Cuts item held by a
+    /// footprint at an angle that is not a multiple of 90 degrees counts as
+    /// the circle about the footprint's origin through the item's farthest
+    /// local corner (no trigonometry), so the box can be larger than the
+    /// exact one; at 90 degrees it is exact.
+    #[test]
+    fn view_box_of_a_turned_footprint_edge() {
+        let at = |a: &str| {
+            format!(
+                r#"(kicad_pcb (version 20260206) (generator "pcbnew")
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+  (footprint "x:slot" (layer "F.Cu") (at 10 10 {a})
+    (property "Reference" "H1" (at 0 0 0) (layer "F.SilkS"))
+    (fp_line (start 0 0) (end 3 4) (stroke (width 0.1) (type solid)) (layer "Edge.Cuts")))
+)"#
+            )
+        };
+        // At 45 degrees: the circle of radius |(3, 4)| = 5 mm about (10, 10),
+        // plus the 1 mm margin.
+        let l = parse_layout(&at("45"), "t.kicad_pcb").unwrap();
+        assert_eq!(
+            l.outline[0].frame,
+            Some((Xy::new(10_000_000, 10_000_000), 45_000))
+        );
+        assert_eq!(view_box(&l), (4_000_000, 4_000_000, 12_000_000, 12_000_000));
+        // At 90 degrees, exactly: (0, 0)..(3, 4) turned is (0, -3)..(4, 0).
+        let l = parse_layout(&at("90"), "t.kicad_pcb").unwrap();
+        assert_eq!(view_box(&l), (9_000_000, 6_000_000, 6_000_000, 5_000_000));
     }
 
     #[test]

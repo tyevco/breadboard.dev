@@ -260,6 +260,47 @@ mod tests {
         assert!(d.pin_pages.values().all(|(i, _)| *i < d.pages.len()));
     }
 
+    /// ADR-017 D11 and Amendment 3: a child sheet that is missing is named
+    /// by its path relative to the root, as its parent's Sheetfile writes
+    /// it, never by the project's absolute path (the problems reach
+    /// board.json). E1's main sheets copied to a temporary directory at an
+    /// absolute path, `sensors.kicad_sch` removed.
+    #[test]
+    fn a_missing_child_sheet_is_named_relative() {
+        let from = repo().join("examples/dial-me-spinner/kicad/main");
+        let tmp = std::env::temp_dir().join(format!("bb-inspect-child-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dir = tmp.join("proj/kicad/main");
+        std::fs::create_dir_all(&dir).unwrap();
+        for e in std::fs::read_dir(&from).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_some_and(|x| x == "kicad_sch") {
+                std::fs::copy(&p, dir.join(p.file_name().unwrap())).unwrap();
+            }
+        }
+        std::fs::remove_file(dir.join("sensors.kicad_sch")).unwrap();
+        let proj = tmp.join("proj");
+        assert!(proj.is_absolute());
+        let src = Source::Netlist("kicad/main/dial-me-spinner-main.net".into());
+        let (label, root) = root_of(&proj, &src);
+        let d = draw("main", Some((&label, &root)), &Parts::new());
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(!d.drawn && d.svgs.is_empty());
+        assert_eq!(d.problems.len(), 1, "{:?}", d.problems);
+        assert!(
+            d.problems[0]
+                .starts_with("kicad/main/dial-me-spinner-main.kicad_sch: read sensors.kicad_sch: "),
+            "{:?}",
+            d.problems
+        );
+        let abs = tmp.to_string_lossy();
+        assert!(
+            !d.problems.iter().any(|p| p.contains(&*abs)),
+            "{:?}",
+            d.problems
+        );
+    }
+
     /// A board without its schematic, or with a stale one, is a table with
     /// the reason; nothing fails.
     #[test]
