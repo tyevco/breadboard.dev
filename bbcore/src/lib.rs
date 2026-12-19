@@ -16,6 +16,7 @@ pub mod engine;
 pub mod event;
 pub mod pin;
 pub mod probe;
+pub mod profile;
 pub mod scheduler;
 pub mod signal;
 pub mod time;

@@ -755,3 +755,20 @@ fn quiet_grants_respect_other_bounds() {
     assert!(o.plans.iter().all(|p| p.queried.is_empty()));
     assert_eq!(o.grants.len(), 5);
 }
+
+/// `BB_PROFILE` is passive: the kernel's profile on changes no record, no
+/// plan and no engine call, with lookahead on (quiet grants, early stops)
+/// and off (one-cell lockstep).
+#[test]
+fn the_profile_is_passive() {
+    for lookahead in [false, true] {
+        let (s, j) = board(lookahead, |_| {});
+        let plain = run(s, &j, Time::from_ms(50)).unwrap();
+        let (mut s, j) = board(lookahead, |_| {});
+        s.enable_profile();
+        let profiled = run(s, &j, Time::from_ms(50)).unwrap();
+        assert_eq!(plain.events, profiled.events, "lookahead {lookahead}");
+        assert_eq!(plain.plans, profiled.plans, "lookahead {lookahead}");
+        assert_eq!(plain.journal, profiled.journal, "lookahead {lookahead}");
+    }
+}

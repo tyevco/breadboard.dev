@@ -57,6 +57,7 @@
 //! Known bad idea: never step ngspice per CPU instruction.
 
 mod ffi;
+mod prof;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
@@ -64,10 +65,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use bbcore::profile::{self, Out};
 use bbcore::{
     AdcIn, DigitalIn, DigitalOut, Engine, EngineError, Level, PinSignal, PinSignals, Time,
     Transition,
 };
+use prof::{NgKernelProfile, NgSolverProfile, Pos};
 
 /// Name this engine reports through [`bbcore::Engine::name`] by default.
 pub const ENGINE_NAME: &str = "ngspice";
@@ -308,6 +311,19 @@ pub struct NgspiceConfig {
     /// from a table handed over once, so no analog value crosses the kernel
     /// boundary per solver point.
     pub tables: Vec<TableSource>,
+    /// MEASUREMENT ONLY (`BB_NGSPICE_TMAX_CELLS`, Phase A item 3; default
+    /// 1): ngspice's TMAX and the clamp's lattice become `solver_cells`
+    /// lattice cells, so a solver point is forced only at multiples of
+    /// `solver_cells * L`, at grant ends and at corners. The lattice `L`
+    /// keeps every other role (the watchdog's cells, the fs of a point, the
+    /// ADC push instants, interpolated where no solver point is). Results
+    /// change and depend on the grant partition; never a reference. 1 is
+    /// the engine as it is.
+    pub solver_cells: u64,
+    /// MEASUREMENT ONLY (`BB_NGSPICE_RELEASE_CELLS`; default 1): the cell
+    /// size, in lattice cells, of the ramp breakpoints' release rule; a
+    /// multiple of `solver_cells`. 1 is the engine as it is.
+    pub release_cells: u64,
 }
 
 /// The engine's deterministic progress watchdog (ADR-015 D1,
@@ -357,6 +373,8 @@ impl NgspiceConfig {
             watchdog: Watchdog::default(),
             lattice_snap: true,
             tables: Vec::new(),
+            solver_cells: 1,
+            release_cells: 1,
         }
     }
 }
@@ -604,6 +622,9 @@ struct State {
     new_bkpts: Vec<(f64, f64)>,
     /// Grant lattice in fs (0: none).
     lattice_fs: u64,
+    /// The clamp's lattice: `lattice_fs * NgspiceConfig::solver_cells`
+    /// (equal to `lattice_fs` unless measuring).
+    solver_lattice_fs: u64,
     /// [`NgspiceConfig::lattice_snap`] (ADR-015 Amendment 4).
     lattice_snap: bool,
     /// The early-stop watch of the current `advance_until` grant (ADR-003
@@ -617,6 +638,8 @@ struct State {
     wd: WatchCount,
     /// The watchdog tripped: the accepted point's time (fs) and the detail.
     stall: Option<(u64, String)>,
+    /// `BB_PROFILE`: the solver thread's counters (off: `None`).
+    prof: Option<Box<NgSolverProfile>>,
 }
 
 /// The progress watchdog's limits and counters (ADR-015 D1). Updated at
@@ -893,6 +916,7 @@ impl State {
             corners: Vec::new(),
             new_bkpts: Vec::new(),
             lattice_fs: 0,
+            solver_lattice_fs: 0,
             lattice_snap: true,
             until: None,
             error: None,
@@ -902,6 +926,7 @@ impl State {
                 max_points_without_progress: 10_000,
             }),
             stall: None,
+            prof: None,
         }
     }
 
@@ -917,7 +942,7 @@ impl State {
     /// point onto it (ADR-015 Amendment 4).
     fn clamp(&self, time: f64, delta: &mut f64) {
         let mut boundary = self.target_s;
-        if let Some(l) = next_lattice_s(time, self.lattice_fs) {
+        if let Some(l) = next_lattice_s(time, self.solver_lattice_fs) {
             boundary = boundary.min(l);
         }
         let mut limit = boundary;
@@ -1178,6 +1203,9 @@ unsafe extern "C" fn cb_get_vsrc(
     let name = source_key(name, &mut buf);
     let name: &str = name.as_ref();
     let mut st = state();
+    if let Some(p) = st.prof.as_deref_mut() {
+        p.vsrc_calls += 1;
+    }
     let v = match (st.sources.get(name), st.tables.get(name)) {
         (Some(w), _) => w.value_at(time),
         (None, Some(t)) => t.value_at(time),
@@ -1208,6 +1236,9 @@ unsafe extern "C" fn cb_get_isrc(
     let name = source_key(name, &mut buf);
     let name: &str = name.as_ref();
     let mut st = state();
+    if let Some(p) = st.prof.as_deref_mut() {
+        p.isrc_calls += 1;
+    }
     let v = match st.tables.get(name) {
         Some(t) => t.value_at(time),
         None => {
@@ -1225,7 +1256,7 @@ unsafe extern "C" fn cb_get_isrc(
 unsafe extern "C" fn cb_get_sync(
     time: f64,
     delta: *mut f64,
-    _olddelta: f64,
+    olddelta: f64,
     redostep: c_int,
     _id: c_int,
     loc: c_int,
@@ -1240,6 +1271,8 @@ unsafe extern "C" fn cb_get_sync(
     if st.abort {
         return 0;
     }
+    // BB_PROFILE (Full mode): the callback's entry.
+    let cb0 = profile::tick(st.prof.is_some() && profile::per_point());
     if st.parked.is_none() && st.seq == 0 {
         // Before the first park: ngspice 42's transient-op fallback
         // (`optran`, after gmin and source stepping fail) runs a transient of
@@ -1254,6 +1287,9 @@ unsafe extern "C" fn cb_get_sync(
         let empty = time_vector_len().is_none_or(|n| n == 0);
         st = state();
         if empty {
+            if let Some(p) = st.prof.as_deref_mut() {
+                p.optran_cb += 1;
+            }
             return 0;
         }
     }
@@ -1298,9 +1334,13 @@ unsafe extern "C" fn cb_get_sync(
         if st.parked != Some(st.seq) && st.until.as_ref().is_some_and(|u| u.stop_fs.is_none()) {
             let mut u = st.until.take().expect("checked above");
             let (target_fs, target_s) = (st.target_fs, st.target_s);
+            let u0 = profile::tick(st.prof.is_some() && profile::per_point());
             drop(st);
             let r = u.step(time, target_fs, target_s);
             st = state();
+            if let Some(p) = st.prof.as_deref_mut() {
+                p.until_step.tock(u0);
+            }
             match r {
                 Ok(Some(stop)) if stop < st.target_fs => {
                     st.target_fs = stop;
@@ -1312,6 +1352,23 @@ unsafe extern "C" fn cb_get_sync(
             st.until = Some(u);
         }
         let tol = grant_tolerance_s(st.target_s);
+        // BB_PROFILE: classify the accepted point (its position as the park
+        // test below sees it).
+        if st.prof.is_some() {
+            let pos = if st.target_s - time <= tol {
+                Pos::GrantEnd
+            } else if lattice_point_of(time, st.lattice_fs).is_some() {
+                Pos::Lattice
+            } else if st.on_corner(time) {
+                Pos::Corner
+            } else {
+                Pos::Free
+            };
+            if let Some(p) = st.prof.as_deref_mut() {
+                p.on_accept(time, pos, cb0);
+            }
+        }
+        let mut park_ns = 0u64;
         // `target - time` (exact for close values, Sterbenz), not `time >=
         // target - tol` (rounded): the same predicate as the lattice clamp's
         // `|time - kL| <= tol` (`next_lattice_s`), so a point the clamp
@@ -1328,9 +1385,13 @@ unsafe extern "C" fn cb_get_sync(
             }
             let watch = st.watch.clone();
             let from = st.read_from;
+            let r0 = profile::tick(st.prof.is_some());
             drop(st);
             let reading = read_vectors(&watch, from);
             st = state();
+            if let Some(p) = st.prof.as_deref_mut() {
+                p.read_vectors.tock(r0);
+            }
             match reading {
                 Ok(r) => {
                     st.read_from = from + r.times.len();
@@ -1340,6 +1401,15 @@ unsafe extern "C" fn cb_get_sync(
             }
             st.parked_time_s = time;
             st.parked = Some(st.seq);
+            if let Some(p) = st.prof.as_deref_mut() {
+                let now = Instant::now();
+                if let Some(d) = prof::between(now, p.woke_at) {
+                    p.busy.add(d);
+                }
+                p.parked_at = Some(now);
+                p.park_notifies += 1;
+                p.on_park();
+            }
             PARKED_SEQ.store(st.seq, Ordering::Release);
             WAKE.notify_all();
             let spin = st.handoff_spin;
@@ -1350,10 +1420,24 @@ unsafe extern "C" fn cb_get_sync(
                 st = state();
             }
             while st.parked == Some(st.seq) && !st.abort {
+                if let Some(p) = st.prof.as_deref_mut() {
+                    p.bg_waits += 1;
+                }
                 st = WAKE.wait(st).unwrap_or_else(|e| e.into_inner());
             }
             if st.abort {
                 return 0;
+            }
+            if let Some(p) = st.prof.as_deref_mut() {
+                let now = Instant::now();
+                p.woke_at = Some(now);
+                if let Some(d) = prof::between(now, p.posted_at) {
+                    p.release_latency.add(d);
+                }
+                if let Some(d) = prof::between(now, p.parked_at) {
+                    park_ns = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+                    p.park_wait.add(d);
+                }
             }
         }
         // Breakpoint release (ADR-003 D2): a ramp's breakpoints reach
@@ -1374,6 +1458,9 @@ unsafe extern "C" fn cb_get_sync(
                 }
                 !now_due
             });
+            if let Some(p) = st.prof.as_deref_mut() {
+                p.set_bkpt += due.len() as u64;
+            }
             drop(st);
             if let Ok(lib) = ffi::lib(|_| Ok(())) {
                 for b in due {
@@ -1383,10 +1470,45 @@ unsafe extern "C" fn cb_get_sync(
             }
             st = state();
         }
-        st.clamp(time, delta);
+        if st.prof.is_some() {
+            // BB_PROFILE: which term the clamp uses (recomputed, read-only).
+            let terms = st.clamp_terms(time);
+            let d0 = *delta;
+            st.clamp(time, delta);
+            let d1 = *delta;
+            if let Some(p) = st.prof.as_deref_mut() {
+                p.on_clamp(time, &terms, d0, d1, false);
+                if let Some(c0) = cb0 {
+                    let now = Instant::now();
+                    let ns = u64::try_from(now.saturating_duration_since(c0).as_nanos())
+                        .unwrap_or(u64::MAX);
+                    p.callback.add_ns(ns.saturating_sub(park_ns));
+                    p.step_t0 = Some(now);
+                }
+            }
+        } else {
+            st.clamp(time, delta);
+        }
     } else if redostep != 0 {
         // Step rejected; `time` is the last accepted point again.
-        st.clamp(time, delta);
+        if st.prof.is_some() {
+            let terms = st.clamp_terms(time);
+            let d0 = *delta;
+            if let Some(p) = st.prof.as_deref_mut() {
+                p.on_reject(d0, olddelta);
+            }
+            st.clamp(time, delta);
+            let d1 = *delta;
+            if let Some(p) = st.prof.as_deref_mut() {
+                p.on_clamp(time, &terms, d0, d1, true);
+            }
+        } else {
+            st.clamp(time, delta);
+        }
+    } else if let Some(p) = st.prof.as_deref_mut() {
+        // BB_PROFILE: the point at `time` is accepted; `delta` is ngspice's
+        // uncapped proposal for the next step (a read, nothing changes).
+        p.on_proposal(time, *delta);
     }
     0
 }
@@ -1688,6 +1810,12 @@ pub struct NgspiceEngine {
     failed: bool,
     /// [`NgspiceEngine::deck`].
     deck: String,
+    /// [`NgspiceConfig::solver_cells`] and [`NgspiceConfig::release_cells`]
+    /// (1 unless measuring).
+    solver_cells: u64,
+    release_cells: u64,
+    /// `BB_PROFILE`: the kernel thread's counters (off: `None`).
+    prof: Option<Box<NgKernelProfile>>,
 }
 
 /// A configuration checked and turned into its pins and its deck (without
@@ -1749,6 +1877,29 @@ fn prepare(cfg: &NgspiceConfig) -> Result<Prepared, EngineError> {
                 "TMAX {} must divide the grant lattice {l} (ADR-003 D2)",
                 cfg.t_max
             )));
+        }
+    }
+    if cfg.solver_cells == 0
+        || cfg.release_cells == 0
+        || !cfg.release_cells.is_multiple_of(cfg.solver_cells)
+    {
+        return Err(other(format!(
+            "solver_cells {} and release_cells {} must be positive, release_cells a multiple \
+             of solver_cells",
+            cfg.solver_cells, cfg.release_cells
+        )));
+    }
+    if cfg.solver_cells > 1 || cfg.release_cells > 1 {
+        if cfg.lattice.is_none() {
+            return Err(other(
+                "BB_NGSPICE_TMAX_CELLS / BB_NGSPICE_RELEASE_CELLS need a grant lattice",
+            ));
+        }
+        if !cfg.tables.is_empty() {
+            return Err(other(
+                "BB_NGSPICE_TMAX_CELLS / BB_NGSPICE_RELEASE_CELLS do not support bench tables \
+                 (their breakpoint release uses the lattice)",
+            ));
         }
     }
     {
@@ -1990,6 +2141,7 @@ fn claim(
     st.tables = tables;
     st.handoff_spin = cfg.handoff_spin;
     st.lattice_fs = cfg.lattice.map_or(0, Time::as_fs);
+    st.solver_lattice_fs = st.lattice_fs * cfg.solver_cells;
     st.lattice_snap = cfg.lattice_snap;
     st.wd = WatchCount::new(cfg.watchdog);
     Ok(())
@@ -2085,6 +2237,7 @@ impl NgspiceEngine {
     /// Load the circuit, start the transient, and park the solver at t = 0
     /// (after the DC operating point).
     pub fn new(cfg: NgspiceConfig) -> Result<NgspiceEngine, EngineError> {
+        let st0 = profile::tick(profile::enabled());
         let Prepared {
             inputs,
             outputs,
@@ -2099,14 +2252,22 @@ impl NgspiceEngine {
         // The analysis runs one TMAX past t_stop: ngspice finishes (without a
         // sync callback) on the point at its final time, so a grant that ends
         // exactly at t_stop must still be a point where the solver can park.
+        // TMAX: `solver_cells` lattice cells (1 unless measuring, Phase A).
+        let t_max_solver = Time::from_fs(cfg.t_max.as_fs() * cfg.solver_cells);
         lines.push(format!(
             ".tran {} {} 0 {}",
             spice_time(cfg.t_max),
             spice_time(cfg.t_stop.saturating_add(cfg.t_max)),
-            spice_time(cfg.t_max)
+            spice_time(t_max_solver)
         ));
         lines.push(".end".to_string());
         claim(&cfg, &watch, sources, tables)?;
+        if st0.is_some() {
+            state().prof = Some(Box::new(NgSolverProfile::new(
+                t_max_solver.as_secs_f64(),
+                cfg.lattice.map_or(0, Time::as_fs),
+            )));
+        }
         let mut engine = NgspiceEngine {
             name: cfg.name.clone(),
             lib,
@@ -2130,9 +2291,15 @@ impl NgspiceEngine {
             solver_points: 0,
             failed: false,
             deck: lines.join("\n") + "\n",
+            solver_cells: cfg.solver_cells,
+            release_cells: cfg.release_cells,
+            prof: st0.map(|_| Box::<NgKernelProfile>::default()),
         };
         // From here on, Drop releases the singleton.
         engine.start(&lines)?;
+        if let Some(p) = engine.prof.as_deref_mut() {
+            p.startup.tock(st0);
+        }
         Ok(engine)
     }
 
@@ -2173,6 +2340,15 @@ impl NgspiceEngine {
     /// Run the solver to `t` (or, with an early-stop watch, to where it
     /// stops) and take the boundary there. Returns the boundary reached.
     fn grant(&mut self, t: Time, until: Option<Until>) -> Result<Time, EngineError> {
+        let t0 = profile::tick(self.prof.is_some());
+        let r = self.grant_inner(t, until);
+        if let Some(p) = self.prof.as_deref_mut() {
+            p.grant.tock(t0);
+        }
+        r
+    }
+
+    fn grant_inner(&mut self, t: Time, until: Option<Until>) -> Result<Time, EngineError> {
         if self.failed {
             return Err(other("engine failed earlier"));
         }
@@ -2195,6 +2371,11 @@ impl NgspiceEngine {
         st.until = until;
         let seq = st.seq;
         GRANT_SEQ.store(seq, Ordering::Release);
+        let w0 = profile::tick(self.prof.is_some());
+        if let Some(p) = st.prof.as_deref_mut() {
+            p.posted_at = w0;
+            p.grant_notifies += 1;
+        }
         WAKE.notify_all();
         let spin = st.handoff_spin;
         if !spin.is_zero() {
@@ -2203,14 +2384,29 @@ impl NgspiceEngine {
             st = state();
         }
         while st.parked != Some(seq) && st.error.is_none() && st.bg_running {
+            if let Some(p) = st.prof.as_deref_mut() {
+                p.kernel_waits += 1;
+            }
             st = WAKE.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(p) = st.prof.as_deref_mut() {
+            if let Some(d) = prof::between(Instant::now(), p.parked_at) {
+                p.return_latency.add(d);
+            }
+        }
+        if let Some(p) = self.prof.as_deref_mut() {
+            p.wait.tock(w0);
         }
         // The grant end, lowered by an early stop.
         let r = Time::from_fs(st.target_fs);
         st.until = None;
         drop(st);
         self.breakpoints = self.breakpoints.split_off(&Time::from_fs(r.as_fs() + 1));
+        let b0 = profile::tick(self.prof.is_some());
         self.take_boundary(r)?;
+        if let Some(p) = self.prof.as_deref_mut() {
+            p.take_boundary.tock(b0);
+        }
         Ok(r)
     }
 
@@ -2300,8 +2496,17 @@ impl NgspiceEngine {
         if let Some(last) = h.times_fs.last_mut() {
             *last = t.as_fs();
         }
+        let h0 = profile::tick(self.prof.is_some());
         self.threshold_window(t, t.is_zero());
-        if let Err(e) = self.adc_window(t, t.is_zero()) {
+        if let Some(p) = self.prof.as_deref_mut() {
+            p.threshold.tock(h0);
+        }
+        let a0 = profile::tick(self.prof.is_some());
+        let adc = self.adc_window(t, t.is_zero());
+        if let Some(p) = self.prof.as_deref_mut() {
+            p.adc_window.tock(a0);
+        }
+        if let Err(e) = adc {
             self.failed = true;
             return Err(other(e));
         }
@@ -2326,6 +2531,9 @@ impl NgspiceEngine {
         // The solver point of every lattice point in (from, t], in order:
         // the first accepted point recognised as on it.
         let mut points: Vec<(u64, usize)> = Vec::new();
+        // MEASUREMENT ONLY (solver_cells > 1): lattice points without a
+        // solver point, interpolated between the points around them.
+        let mut between: Vec<(u64, usize, f64)> = Vec::new();
         if !initial {
             for k in 1..h.times_s.len() {
                 let Some(lp) = lattice_point_of(h.times_s[k], l) else {
@@ -2336,7 +2544,26 @@ impl NgspiceEngine {
                 }
             }
             let want = (t.as_fs() - from) / l;
-            if points.len() as u64 != want
+            if self.solver_cells > 1 {
+                let mut have = points.iter().map(|&(p, _)| p).peekable();
+                for j in 1..=want {
+                    let lp = from + j * l;
+                    if have.next_if_eq(&lp).is_some() {
+                        continue;
+                    }
+                    let k = h.times_fs.partition_point(|&x| x < lp).max(1);
+                    let (t0, t1) = (h.times_s[k - 1], h.times_s[k]);
+                    let x = if t1 > t0 {
+                        ((Time::from_fs(lp).as_secs_f64() - t0) / (t1 - t0)).clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    between.push((lp, k, x));
+                }
+                if let Some(p) = self.prof.as_deref_mut() {
+                    p.adc_interpolated += between.len() as u64;
+                }
+            } else if points.len() as u64 != want
                 || points.last().is_some_and(|&(p, _)| p != t.as_fs())
                 || !from.is_multiple_of(l)
             {
@@ -2346,6 +2573,14 @@ impl NgspiceEngine {
                     self.now
                 ));
             }
+        }
+        // Every lattice point with its value's source, in time order: a
+        // solver point (x = None) or an interpolation (k - 1, k, x).
+        let mut at: Vec<(u64, usize, Option<f64>)> =
+            points.iter().map(|&(lp, k)| (lp, k, None)).collect();
+        if !between.is_empty() {
+            at.extend(between.iter().map(|&(lp, k, x)| (lp, k, Some(x))));
+            at.sort_by_key(|&(lp, _, _)| lp);
         }
         for (pin, a) in self.adc.iter_mut() {
             let vals = &h.values[a.watch];
@@ -2360,8 +2595,12 @@ impl NgspiceEngine {
                 a.start_uv = a.uv;
                 continue;
             }
-            for &(lp, k) in &points {
-                let uv = a.model.delivered_microvolts(vals[k]);
+            for &(lp, k, x) in &at {
+                let v = match x {
+                    None => vals[k],
+                    Some(x) => vals[k - 1] + (vals[k] - vals[k - 1]) * x,
+                };
+                let uv = a.model.delivered_microvolts(v);
                 let key = a.model.push_key(uv);
                 let delivered = match self.adc_push {
                     AdcPush::EveryLattice => uv,
@@ -2552,6 +2791,9 @@ impl NgspiceEngine {
             return Ok(());
         }
         p.level = level;
+        if let Some(q) = self.prof.as_deref_mut() {
+            q.edges += 1;
+        }
         let dur = if level == Level::High {
             model.rise
         } else {
@@ -2589,12 +2831,18 @@ impl NgspiceEngine {
             return Ok(());
         }
         p.volts = volts;
+        if let Some(q) = self.prof.as_deref_mut() {
+            q.values += 1;
+        }
         let source = p.source.clone();
         self.push_ramp(&source, at, slew, volts);
         Ok(())
     }
 
     fn push_ramp(&mut self, source: &str, at: Time, dur: Time, target: f64) {
+        if let Some(q) = self.prof.as_deref_mut() {
+            q.ramps += 1;
+        }
         let mut st = state();
         if let Some(w) = st.sources.get_mut(source) {
             w.push(at, dur, target);
@@ -2608,9 +2856,12 @@ impl NgspiceEngine {
         }
         // ADR-003 D2: release the breakpoints at the lattice point that
         // opens the cell (kL, (k+1)L] holding `at` (never before now).
+        // (`release_cells` lattice cells per release cell: 1 unless
+        // measuring.)
         let release = match self.lattice {
             Some(l) => {
-                let open = at.as_fs().div_ceil(l.as_fs()).saturating_sub(1) * l.as_fs();
+                let l = l.as_fs() * self.release_cells;
+                let open = at.as_fs().div_ceil(l).saturating_sub(1) * l;
                 Time::from_fs(open).max(self.now)
             }
             None => self.now,
@@ -2669,6 +2920,14 @@ impl Engine for NgspiceEngine {
                 "advance_until needs a grant lattice (NgspiceConfig::lattice)".into(),
             ));
         };
+        if self.solver_cells > 1 {
+            return Err(other(
+                "BB_NGSPICE_TMAX_CELLS > 1 does not support an early-stop grant (advance_until)",
+            ));
+        }
+        if let Some(p) = self.prof.as_deref_mut() {
+            p.until_grants += 1;
+        }
         let mut pins = Vec::new();
         let mut adcs = Vec::new();
         let mut names: Vec<&str> = Vec::new();
@@ -2798,6 +3057,34 @@ impl Engine for NgspiceEngine {
     }
 
     fn apply_inputs(&mut self, inputs: &PinSignals) -> Result<(), EngineError> {
+        let t0 = profile::tick(self.prof.is_some());
+        let r = self.apply_inputs_inner(inputs);
+        if let Some(p) = self.prof.as_deref_mut() {
+            p.apply_inputs.tock(t0);
+        }
+        r
+    }
+
+    /// The default (each entry as a snapshot through `apply_inputs`), except
+    /// for a [`Drive::Timed`] pin (a bench output, ADR-010 D4): its value
+    /// steps at the entry's own time, never before `now`.
+    fn apply_input_trace(
+        &mut self,
+        base: &PinSignals,
+        trace: &[Transition],
+    ) -> Result<(), EngineError> {
+        let t0 = profile::tick(self.prof.is_some());
+        let r = self.apply_trace_inner(base, trace);
+        if let Some(p) = self.prof.as_deref_mut() {
+            p.apply_trace.tock(t0);
+        }
+        r
+    }
+}
+
+impl NgspiceEngine {
+    /// [`Engine::apply_inputs`]'s body (the trait method times it).
+    fn apply_inputs_inner(&mut self, inputs: &PinSignals) -> Result<(), EngineError> {
         let now = self.now;
         for (pin, sig) in inputs {
             if !self.inputs.contains_key(pin) {
@@ -2819,10 +3106,8 @@ impl Engine for NgspiceEngine {
         Ok(())
     }
 
-    /// The default (each entry as a snapshot through `apply_inputs`), except
-    /// for a [`Drive::Timed`] pin (a bench output, ADR-010 D4): its value
-    /// steps at the entry's own time, never before `now`.
-    fn apply_input_trace(
+    /// [`Engine::apply_input_trace`]'s body.
+    fn apply_trace_inner(
         &mut self,
         base: &PinSignals,
         trace: &[Transition],
@@ -2845,10 +3130,54 @@ impl Engine for NgspiceEngine {
                         tr.pin
                     )))
                 }
-                (false, _) => self.apply_inputs(&snapshot)?,
+                (false, _) => self.apply_inputs_inner(&snapshot)?,
             }
         }
         Ok(())
+    }
+
+    /// The `BB_PROFILE` block (stderr), after the solver stopped. With the
+    /// solver thread halted (`!bg_running`), ngspice's own statistics
+    /// (`rusage`) are read through its log and removed from it again.
+    fn print_profile(&mut self, sp: Option<Box<NgSolverProfile>>, bg_running: bool) {
+        let mut o = Out::new(&format!("ngspice.{}", profile::key_part(&self.name)));
+        let l = self.lattice.map_or(0, Time::as_fs);
+        o.u("config.lattice_fs", l);
+        o.u("config.t_max_fs", l * self.solver_cells);
+        o.u("config.solver_cells", self.solver_cells);
+        o.u("config.release_cells", self.release_cells);
+        o.u("solver_points", self.solver_points);
+        if let Some(mut sp) = sp {
+            sp.print(&mut o);
+        }
+        if let Some(k) = &self.prof {
+            k.print(&mut o);
+        }
+        if !bg_running {
+            let n0 = log().len();
+            let ok = command(
+                self.lib,
+                "rusage accept rejected tranpoints traniter trantime tranloadtime tranlutime \
+                 transolvetime",
+            )
+            .is_ok();
+            let mut l = log();
+            if ok && l.len() >= n0 {
+                for line in &l[n0..] {
+                    let line = line.strip_prefix("stdout ").unwrap_or(line);
+                    if let Some((k, v)) = line.split_once(" = ") {
+                        let (k, v) = (k.trim(), v.trim());
+                        if !k.is_empty() && !v.is_empty() && !v.contains(char::is_whitespace) {
+                            o.u(&format!("rusage.{}", profile::key_part(k)), v);
+                        }
+                    }
+                }
+            }
+            if l.len() >= n0 {
+                l.truncate(n0);
+            }
+        }
+        o.emit();
     }
 }
 
@@ -2873,7 +3202,12 @@ impl Drop for NgspiceEngine {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
+        let bg_running = st.bg_running;
+        let sp = st.prof.take();
         drop(st);
+        if self.prof.is_some() || sp.is_some() {
+            self.print_profile(sp, bg_running);
+        }
         let _ = command(self.lib, "remcirc");
         let _ = command(self.lib, "destroy all");
         let mut st = state();

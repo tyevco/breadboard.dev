@@ -79,6 +79,7 @@ use bb_cpu_renode::{
     find_renode, LookaheadCfg, PinCnfAudit, PinCnfExpect, PinDirection, PinSpec, Platform,
     RenodeConfig, RenodeEngine, Verify,
 };
+use bbcore::profile::Phases;
 use bbcore::{
     AdcIn, AdcKey, CsvWriter, Direction, Engine, EventSink, Level, PinSignal, PinSignals, Probe,
     Scheduler, SchedulerConfig, Time, VcdKind, VcdWriter,
@@ -1100,6 +1101,9 @@ fn spice_value(v: &str) -> String {
 }
 
 fn run(a: RunArgs) -> Result<(), String> {
+    // BB_PROFILE: the run's phases, printed to stderr when this returns
+    // (declared first, so it is dropped last; off: `None`, nothing printed).
+    let mut bbp = Phases::new();
     // Parts may come from packages (ADR-006): resolved on the search path,
     // and checked against the board's bb.lock, which bb run never writes.
     // Two front ends, one run plan (ADR-007 D9): a Phase 0 board file, or a
@@ -1659,6 +1663,29 @@ fn run(a: RunArgs) -> Result<(), String> {
     ncfg.adc_push = a.adc_push;
     ncfg.watchdog = a.watchdog;
     ncfg.lattice_snap = a.lattice_snap;
+    // MEASUREMENT ONLY (Phase A item 3): ngspice's TMAX as k lattice cells
+    // and the ramp breakpoints' release cell as j lattice cells. Results
+    // change and depend on the grant partition, so such a run is never a
+    // reference; nothing about it is recorded in the outputs, and the
+    // warning below says so. Unset (or empty): 1, the engine as it is.
+    let solver_cells = env_cells("BB_NGSPICE_TMAX_CELLS")?;
+    let release_cells = env_cells("BB_NGSPICE_RELEASE_CELLS")?;
+    if solver_cells.is_some() || release_cells.is_some() {
+        let k = solver_cells.unwrap_or(1);
+        let j = release_cells.unwrap_or(k);
+        if !j.is_multiple_of(k) {
+            return Err(format!(
+                "BB_NGSPICE_RELEASE_CELLS={j} must be a multiple of BB_NGSPICE_TMAX_CELLS={k}"
+            ));
+        }
+        ncfg.solver_cells = k;
+        ncfg.release_cells = j;
+        eprintln!(
+            "bb run: MEASUREMENT: ngspice TMAX = {k} x L (BB_NGSPICE_TMAX_CELLS), breakpoint \
+             release every {j} x L (BB_NGSPICE_RELEASE_CELLS); the outputs are NOT references \
+             and run.json does not record this"
+        );
+    }
     if !a.lattice_snap {
         eprintln!(
             "bb run: warning: --ngspice-lattice-snap off: ngspice's step clamp before ADR-015 \
@@ -1754,8 +1781,10 @@ fn run(a: RunArgs) -> Result<(), String> {
         fs::write(a.out.join("deck.cir"), &board.spice)
             .map_err(|e| format!("write deck.cir: {e}"))?;
     }
+    Phases::mark(&mut bbp, "prepare");
     let wall = Instant::now();
     let cpu = RenodeEngine::start(&rcfg).map_err(|e| format!("start Renode: {e}"))?;
+    Phases::mark(&mut bbp, "startup_renode");
     let pin_cnf = cpu.pin_cnf_findings();
     let gdb_status = cpu.gdb_status();
     if let Some(port) = cpu.gdb_port() {
@@ -1782,6 +1811,7 @@ fn run(a: RunArgs) -> Result<(), String> {
         ),
         _ => format!("start ngspice: {e}"),
     })?;
+    Phases::mark(&mut bbp, "startup_ngspice");
     let analog_name = analog.name().to_string();
     let startup_s = wall.elapsed().as_secs_f64();
 
@@ -1892,16 +1922,19 @@ fn run(a: RunArgs) -> Result<(), String> {
         .and_then(|v| v.with_references(&vcd_refs))
         .map_err(|e| e.to_string())?;
 
+    Phases::mark(&mut bbp, "setup");
     let t_run = Instant::now();
     let summary = {
         let mut probes: [&mut dyn Probe; 2] = [&mut csv, &mut vcd];
         let r = sched.run(a.duration, &mut sink, &mut probes);
+        Phases::mark(&mut bbp, "run");
         // On an error, the records of every completed grant are written
         // before the error is reported (ADR-003 D4).
         for p in probes.iter_mut() {
             p.finish().map_err(|e| format!("write outputs: {e}"))?;
         }
         sink.flush().map_err(|e| format!("write events: {e}"))?;
+        Phases::mark(&mut bbp, "finish");
         r.map_err(|e| format!("simulation failed: {e}"))?
     };
     // ADR-008 D4: the end-of-run PIN_CNF audit (nRF52840), read after the
@@ -1980,7 +2013,9 @@ fn run(a: RunArgs) -> Result<(), String> {
         .map(|(k, (n, s))| format!("{{{k}}} {n} ({s} with an early stop)"))
         .collect::<Vec<_>>()
         .join(", ");
+    Phases::mark(&mut bbp, "post");
     drop(sched); // stops Renode and releases ngspice
+    Phases::mark(&mut bbp, "teardown");
     let total_s = wall.elapsed().as_secs_f64();
 
     // ADR-008 D10: what the debugger did.
@@ -2174,7 +2209,25 @@ fn run(a: RunArgs) -> Result<(), String> {
     if let Some(kb) = peak_rss_kb() {
         let _ = writeln!(so, "bb run: peak RSS {kb} kB (bb's VmHWM)");
     }
+    drop(so);
+    Phases::mark(&mut bbp, "report");
     Ok(())
+}
+
+/// A measurement knob in lattice cells (`BB_NGSPICE_TMAX_CELLS`,
+/// `BB_NGSPICE_RELEASE_CELLS`): unset or empty is `None`, anything but a
+/// positive integer is refused.
+fn env_cells(key: &str) -> Result<Option<u64>, String> {
+    match std::env::var_os(key) {
+        None => Ok(None),
+        Some(v) if v.is_empty() => Ok(None),
+        Some(v) => v
+            .to_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n >= 1)
+            .map(Some)
+            .ok_or_else(|| format!("{key}: a positive integer (lattice cells), got {v:?}")),
+    }
 }
 
 /// ADR-015 D4: the views on the nodes an operating-point failure names.

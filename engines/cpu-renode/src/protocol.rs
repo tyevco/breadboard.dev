@@ -140,6 +140,91 @@ type Result<T> = std::result::Result<T, ProtocolError>;
 /// (`RenodeConfig::ec_messages_per_connection`, ADR-004 Amendment 8).
 pub const EC_MESSAGE_LIMIT: u64 = 400_000;
 
+/// The External Control requests by command, for `BB_PROFILE`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum EcKind {
+    GetMachine,
+    GpioLookup,
+    GpioGet,
+    GpioSet,
+    GpioRegister,
+    AdcLookup,
+    AdcCount,
+    AdcGet,
+    AdcSet,
+    SysbusLookup,
+    SysbusRead,
+    SysbusWrite,
+    SysbusWriteN,
+    RunFor,
+    GetTime,
+    CheckVersion,
+    Other,
+}
+
+impl EcKind {
+    /// Every kind, in print order.
+    pub const ALL: [EcKind; 17] = [
+        EcKind::GetMachine,
+        EcKind::GpioLookup,
+        EcKind::GpioGet,
+        EcKind::GpioSet,
+        EcKind::GpioRegister,
+        EcKind::AdcLookup,
+        EcKind::AdcCount,
+        EcKind::AdcGet,
+        EcKind::AdcSet,
+        EcKind::SysbusLookup,
+        EcKind::SysbusRead,
+        EcKind::SysbusWrite,
+        EcKind::SysbusWriteN,
+        EcKind::RunFor,
+        EcKind::GetTime,
+        EcKind::CheckVersion,
+        EcKind::Other,
+    ];
+
+    /// The key in the profile.
+    pub fn key(self) -> &'static str {
+        match self {
+            EcKind::GetMachine => "get_machine",
+            EcKind::GpioLookup => "gpio_lookup",
+            EcKind::GpioGet => "gpio_get",
+            EcKind::GpioSet => "gpio_set",
+            EcKind::GpioRegister => "gpio_register",
+            EcKind::AdcLookup => "adc_lookup",
+            EcKind::AdcCount => "adc_count",
+            EcKind::AdcGet => "adc_get",
+            EcKind::AdcSet => "adc_set",
+            EcKind::SysbusLookup => "sysbus_lookup",
+            EcKind::SysbusRead => "sysbus_read",
+            EcKind::SysbusWrite => "sysbus_write",
+            EcKind::SysbusWriteN => "sysbus_write_n",
+            EcKind::RunFor => "run_for",
+            EcKind::GetTime => "get_time",
+            EcKind::CheckVersion => "check_version",
+            EcKind::Other => "other",
+        }
+    }
+}
+
+/// Per-kind request statistics (`BB_PROFILE`): wall time, the GPIO events
+/// answered inside the requests, request payload bytes and 32-bit words
+/// moved over the bus.
+#[derive(Default, Clone, Debug)]
+pub struct EcStats {
+    pub kinds: [EcKindStats; 17],
+}
+
+/// One kind's statistics.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct EcKindStats {
+    pub acc: bbcore::profile::Acc,
+    pub events: u64,
+    pub bytes_out: u64,
+    pub words: u64,
+}
+
 /// Synchronous External Control API connection.
 pub struct Client {
     stream: TcpStream,
@@ -152,6 +237,8 @@ pub struct Client {
     /// Messages sent on this connection (requests and event answers): what
     /// Renode's receive thread has received.
     sent: u64,
+    /// `BB_PROFILE` statistics (off: `None`, nothing is timed).
+    stats: Option<Box<EcStats>>,
 }
 
 impl Client {
@@ -165,7 +252,30 @@ impl Client {
             next_id: 0,
             events: Vec::new(),
             sent: 0,
+            stats: None,
         })
+    }
+
+    /// Start (or restart) the per-command statistics (`BB_PROFILE`).
+    pub fn enable_stats(&mut self) {
+        self.stats = Some(Box::default());
+    }
+
+    /// Take the statistics (they stop).
+    pub fn take_stats(&mut self) -> Option<Box<EcStats>> {
+        self.stats.take()
+    }
+
+    /// Carry statistics over (a reconnect).
+    pub fn put_stats(&mut self, s: Option<Box<EcStats>>) {
+        self.stats = s;
+    }
+
+    /// Add `n` words to the statistics of `kind` (if on).
+    fn add_words(&mut self, kind: EcKind, n: u64) {
+        if let Some(s) = self.stats.as_deref_mut() {
+            s.kinds[kind as usize].words += n;
+        }
     }
 
     /// Wrap a stream connected to Renode's External Control **server**
@@ -173,7 +283,11 @@ impl Client {
     /// `bb` itself no longer uses it (ADR-015 D5); Renode-only tests do.
     pub fn handshake(stream: TcpStream, io_timeout: Duration) -> Result<Client> {
         let mut c = Client::wrap(stream, io_timeout, CLIENT_INITIATED)?;
-        c.request(CMD_CHECK_VERSION, &PROTOCOL_VERSION.to_le_bytes())?;
+        c.request(
+            EcKind::CheckVersion,
+            CMD_CHECK_VERSION,
+            &PROTOCOL_VERSION.to_le_bytes(),
+        )?;
         Ok(c)
     }
 
@@ -219,7 +333,11 @@ impl Client {
     /// protocol version with a request of `bb`'s own.
     pub fn reverse(stream: TcpStream, io_timeout: Duration) -> Result<Client> {
         let mut c = Client::wrap(stream, io_timeout, 0)?;
-        c.request(CMD_CHECK_VERSION, &PROTOCOL_VERSION.to_le_bytes())?;
+        c.request(
+            EcKind::CheckVersion,
+            CMD_CHECK_VERSION,
+            &PROTOCOL_VERSION.to_le_bytes(),
+        )?;
         Ok(c)
     }
 
@@ -241,7 +359,7 @@ impl Client {
         let mut d = Vec::new();
         d.extend_from_slice(&(name.len() as u32).to_le_bytes());
         d.extend_from_slice(name.as_bytes());
-        let r = self.request(CMD_GET_MACHINE, &d)?;
+        let r = self.request(EcKind::GetMachine, CMD_GET_MACHINE, &d)?;
         let md = read_i32(&r, "GET_MACHINE")?;
         if md < 0 {
             return Err(ProtocolError::Server(format!(
@@ -258,13 +376,17 @@ impl Client {
         d.extend_from_slice(&md.to_le_bytes());
         d.extend_from_slice(&(name.len() as u32).to_le_bytes());
         d.extend_from_slice(name.as_bytes());
-        let r = self.request(CMD_GPIO, &d)?;
+        let r = self.request(EcKind::GpioLookup, CMD_GPIO, &d)?;
         read_i32(&r, "GPIO instance")
     }
 
     /// Current state of pin `pin` of GPIO controller `gpio`.
     pub fn gpio_get_state(&mut self, gpio: i32, pin: i32) -> Result<bool> {
-        let r = self.request(CMD_GPIO, &gpio_header(gpio, GPIO_GET_STATE, pin))?;
+        let r = self.request(
+            EcKind::GpioGet,
+            CMD_GPIO,
+            &gpio_header(gpio, GPIO_GET_STATE, pin),
+        )?;
         match r.as_slice() {
             [b] => Ok(*b != 0),
             _ => Err(ProtocolError::Server(format!(
@@ -278,7 +400,7 @@ impl Client {
     pub fn gpio_set_state(&mut self, gpio: i32, pin: i32, state: bool) -> Result<()> {
         let mut d = gpio_header(gpio, GPIO_SET_STATE, pin);
         d.push(u8::from(state));
-        self.request(CMD_GPIO, &d)?;
+        self.request(EcKind::GpioSet, CMD_GPIO, &d)?;
         Ok(())
     }
 
@@ -286,7 +408,7 @@ impl Client {
     pub fn gpio_register_event(&mut self, gpio: i32, pin: i32, descriptor: i32) -> Result<()> {
         let mut d = gpio_header(gpio, GPIO_REGISTER_EVENT, pin);
         d.extend_from_slice(&descriptor.to_le_bytes());
-        self.request(CMD_GPIO, &d)?;
+        self.request(EcKind::GpioRegister, CMD_GPIO, &d)?;
         Ok(())
     }
 
@@ -298,7 +420,7 @@ impl Client {
         d.extend_from_slice(&md.to_le_bytes());
         d.extend_from_slice(&(name.len() as u32).to_le_bytes());
         d.extend_from_slice(name.as_bytes());
-        let r = self.request(CMD_ADC, &d)?;
+        let r = self.request(EcKind::AdcLookup, CMD_ADC, &d)?;
         read_i32(&r, "ADC instance")
     }
 
@@ -306,7 +428,7 @@ impl Client {
     pub fn adc_channel_count(&mut self, adc: i32) -> Result<i32> {
         let mut d = adc.to_le_bytes().to_vec();
         d.push(ADC_GET_CHANNEL_COUNT);
-        let r = self.request(CMD_ADC, &d)?;
+        let r = self.request(EcKind::AdcCount, CMD_ADC, &d)?;
         read_i32(&r, "ADC channel count")
     }
 
@@ -315,7 +437,7 @@ impl Client {
         let mut d = adc.to_le_bytes().to_vec();
         d.push(ADC_GET_CHANNEL_VALUE);
         d.extend_from_slice(&channel.to_le_bytes());
-        let r = self.request(CMD_ADC, &d)?;
+        let r = self.request(EcKind::AdcGet, CMD_ADC, &d)?;
         let b: [u8; 4] = r.as_slice().try_into().map_err(|_| {
             ProtocolError::Server(format!("ADC get value: expected 4 bytes, got {}", r.len()))
         })?;
@@ -329,7 +451,7 @@ impl Client {
         d.push(ADC_SET_CHANNEL_VALUE);
         d.extend_from_slice(&channel.to_le_bytes());
         d.extend_from_slice(&microvolts.to_le_bytes());
-        self.request(CMD_ADC, &d)?;
+        self.request(EcKind::AdcSet, CMD_ADC, &d)?;
         Ok(())
     }
 
@@ -341,7 +463,7 @@ impl Client {
         d.extend_from_slice(&md.to_le_bytes());
         d.extend_from_slice(&(name.len() as u32).to_le_bytes());
         d.extend_from_slice(name.as_bytes());
-        let r = self.request(CMD_SYSTEM_BUS, &d)?;
+        let r = self.request(EcKind::SysbusLookup, CMD_SYSTEM_BUS, &d)?;
         read_i32(&r, "SYSTEM_BUS instance")
     }
 
@@ -349,9 +471,11 @@ impl Client {
     /// context `bus` (double-word accesses, like `sysbus ReadDoubleWord`).
     pub fn sysbus_read_u32s(&mut self, bus: i32, address: u64, count: u32) -> Result<Vec<u32>> {
         let r = self.request(
+            EcKind::SysbusRead,
             CMD_SYSTEM_BUS,
             &sysbus_header(bus, SYSBUS_READ, SYSBUS_WIDTH_DOUBLE_WORD, address, count),
         )?;
+        self.add_words(EcKind::SysbusRead, u64::from(count));
         if r.len() != count as usize * 4 {
             return Err(ProtocolError::Server(format!(
                 "SYSTEM_BUS read: expected {} bytes, got {}",
@@ -370,7 +494,8 @@ impl Client {
     pub fn sysbus_write_u32(&mut self, bus: i32, address: u64, value: u32) -> Result<()> {
         let mut d = sysbus_header(bus, SYSBUS_WRITE, SYSBUS_WIDTH_DOUBLE_WORD, address, 1);
         d.extend_from_slice(&value.to_le_bytes());
-        self.request(CMD_SYSTEM_BUS, &d)?;
+        self.request(EcKind::SysbusWrite, CMD_SYSTEM_BUS, &d)?;
+        self.add_words(EcKind::SysbusWrite, 1);
         Ok(())
     }
 
@@ -383,14 +508,15 @@ impl Client {
         for v in values {
             d.extend_from_slice(&v.to_le_bytes());
         }
-        self.request(CMD_SYSTEM_BUS, &d)?;
+        self.request(EcKind::SysbusWriteN, CMD_SYSTEM_BUS, &d)?;
+        self.add_words(EcKind::SysbusWriteN, u64::from(count));
         Ok(())
     }
 
     /// Run the emulation for exactly `ns` nanoseconds of virtual time and
     /// block until Renode has paused again.
     pub fn run_for(&mut self, ns: u64) -> Result<()> {
-        self.request(CMD_RUN_FOR, &ns.to_le_bytes())?;
+        self.request(EcKind::RunFor, CMD_RUN_FOR, &ns.to_le_bytes())?;
         Ok(())
     }
 
@@ -398,7 +524,7 @@ impl Client {
     pub fn get_time(&mut self) -> Result<u64> {
         // The C client sends 8 bytes here (the output buffer); the server
         // ignores their value.
-        let r = self.request(CMD_GET_TIME, &0u64.to_le_bytes())?;
+        let r = self.request(EcKind::GetTime, CMD_GET_TIME, &0u64.to_le_bytes())?;
         let b: [u8; 8] = r.as_slice().try_into().map_err(|_| {
             ProtocolError::Server(format!("GET_TIME: expected 8 bytes, got {}", r.len()))
         })?;
@@ -422,7 +548,21 @@ impl Client {
         self.sent
     }
 
-    fn request(&mut self, cmd: u16, data: &[u8]) -> Result<Vec<u8>> {
+    /// One request of `kind` (the kind only labels the statistics).
+    fn request(&mut self, kind: EcKind, cmd: u16, data: &[u8]) -> Result<Vec<u8>> {
+        let t0 = bbcore::profile::tick(self.stats.is_some());
+        let ev0 = self.events.len();
+        let r = self.request_inner(cmd, data);
+        if let Some(s) = self.stats.as_deref_mut() {
+            let k = &mut s.kinds[kind as usize];
+            k.acc.tock(t0);
+            k.events += self.events.len().saturating_sub(ev0) as u64;
+            k.bytes_out += data.len() as u64;
+        }
+        r
+    }
+
+    fn request_inner(&mut self, cmd: u16, data: &[u8]) -> Result<Vec<u8>> {
         if self.sent >= EC_MESSAGE_LIMIT {
             return Err(ProtocolError::Server(format!(
                 "{} messages sent on one connection: Renode 1.17.0's External Control \

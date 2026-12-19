@@ -43,6 +43,7 @@ use crate::assert::{Assertions, EdgeRec, LogRec, WindowInput};
 use crate::engine::{Engine, EngineError};
 use crate::event::{Event, EventSink};
 use crate::probe::{NetSampler, Probe};
+use crate::profile::{self, Acc, Hist, Out};
 use crate::signal::{volts_to_microvolts, NetValues, PinSignal, PinSignals, Transition};
 use crate::time::Time;
 
@@ -315,6 +316,111 @@ pub struct Scheduler {
     changes: NetChanges,
     /// The run's assertions (ADR-010 D5-D7), evaluated at every exchange.
     assertions: Option<Assertions>,
+    /// `BB_PROFILE` counters (stderr only, printed on drop; never read by
+    /// the run).
+    prof: Option<Box<SchedProfile>>,
+}
+
+/// Time `$call`, engine `$i`'s method `$f`, into the profile (if on).
+macro_rules! timed {
+    ($self:ident, $i:expr, $f:ident, $call:expr) => {{
+        let t0 = profile::tick($self.prof.is_some());
+        let r = $call;
+        if let Some(p) = $self.prof.as_deref_mut() {
+            p.eng[$i].$f.tock(t0);
+        }
+        r
+    }};
+}
+
+/// One engine's calls, timed by the kernel (`BB_PROFILE`).
+#[derive(Default)]
+struct EngineCalls {
+    name: String,
+    next_safe_time: Acc,
+    quiet_until: Acc,
+    apply_trace_pre: Acc,
+    advance_to: Acc,
+    advance_until: Acc,
+    drain_logs: Acc,
+    drain_resets: Acc,
+    read_output_trace: Acc,
+    read_outputs: Acc,
+    apply_trace_ex: Acc,
+    apply_inputs: Acc,
+    solver_points: Acc,
+    end_of_run: Acc,
+    /// Scratch: this engine's advance time in the current grant.
+    advance_this_grant_ns: u64,
+}
+
+impl EngineCalls {
+    fn all(&self) -> [(&'static str, &Acc); 13] {
+        [
+            ("next_safe_time", &self.next_safe_time),
+            ("quiet_until", &self.quiet_until),
+            ("apply_trace_pre", &self.apply_trace_pre),
+            ("advance_to", &self.advance_to),
+            ("advance_until", &self.advance_until),
+            ("drain_logs", &self.drain_logs),
+            ("drain_resets", &self.drain_resets),
+            ("read_output_trace", &self.read_output_trace),
+            ("read_outputs", &self.read_outputs),
+            ("apply_trace_ex", &self.apply_trace_ex),
+            ("apply_inputs", &self.apply_inputs),
+            ("solver_points", &self.solver_points),
+            ("end_of_run", &self.end_of_run),
+        ]
+    }
+
+    fn total_ns(&self) -> u128 {
+        self.all().iter().map(|(_, a)| a.ns).sum()
+    }
+}
+
+/// Grants of one length class (`BB_PROFILE`).
+#[derive(Default)]
+struct GrantClass {
+    grants: u64,
+    wall: Acc,
+    advance_ns: u128,
+    sim_fs: u128,
+}
+
+/// The kernel's `BB_PROFILE` counters.
+#[derive(Default)]
+struct SchedProfile {
+    run: Acc,
+    iter: Acc,
+    query: Acc,
+    query_quiet: Acc,
+    quiet_skipped: u64,
+    advance: Acc,
+    collect: Acc,
+    exchange: Acc,
+    route: Acc,
+    route_transitions: u64,
+    nets: Acc,
+    assert: Acc,
+    emit: Acc,
+    records: u64,
+    probes: Acc,
+    end_of_run_all: Acc,
+    /// 0: one cell, 1: 2-10 cells, 2: more.
+    class: [GrantClass; 3],
+    /// Grant length in lattice cells (in fs without a lattice).
+    cells: Hist,
+    lim_engine: Vec<u64>,
+    lim_stop: Vec<u64>,
+    lim_sample: u64,
+    lim_loopq: u64,
+    lim_maxq: u64,
+    lim_tend: u64,
+    quiet_grants: u64,
+    quiet_with_stop: u64,
+    quiet_stopped_early: u64,
+    eng: Vec<EngineCalls>,
+    started: bool,
 }
 
 /// What bounded a grant, in tie-break order.
@@ -365,7 +471,25 @@ impl Scheduler {
             plan_log: None,
             changes: NetChanges::new(),
             assertions: None,
+            prof: profile::enabled().then(Box::<SchedProfile>::default),
         })
+    }
+
+    /// Turn the `BB_PROFILE` counters on whatever the environment says
+    /// (tests). Before the first `add_engine`.
+    pub fn enable_profile(&mut self) {
+        if self.prof.is_none() {
+            let mut p = Box::<SchedProfile>::default();
+            for e in &self.engines {
+                p.eng.push(EngineCalls {
+                    name: profile::key_part(e.name()),
+                    ..Default::default()
+                });
+                p.lim_engine.push(0);
+                p.lim_stop.push(0);
+            }
+            self.prof = Some(p);
+        }
     }
 
     /// The run's assertions (ADR-010 D5-D7): the kernel evaluates them at
@@ -409,6 +533,14 @@ impl Scheduler {
         let name = engine.name().to_string();
         if name.is_empty() || self.engines.iter().any(|e| e.name() == name) {
             return Err(SchedError::DuplicateEngine(name));
+        }
+        if let Some(p) = self.prof.as_deref_mut() {
+            p.eng.push(EngineCalls {
+                name: profile::key_part(&name),
+                ..Default::default()
+            });
+            p.lim_engine.push(0);
+            p.lim_stop.push(0);
         }
         self.engines.push(engine);
         Ok(EngineId(self.engines.len() - 1))
@@ -481,7 +613,13 @@ impl Scheduler {
         if self.phase == Phase::Error {
             return Err(SchedError::Halted);
         }
-        match self.run_inner(t_end, sink, probes) {
+        let t0 = profile::tick(self.prof.is_some());
+        let r = self.run_inner(t_end, sink, probes);
+        if let Some(p) = self.prof.as_deref_mut() {
+            p.run.tock(t0);
+            p.started = true;
+        }
+        match r {
             Ok(()) => {
                 self.phase = Phase::Done;
                 Ok(RunSummary {
@@ -538,6 +676,12 @@ impl Scheduler {
             self.exchange(Time::ZERO, records, sink, probes, &static_pos)?;
         }
         while self.now < t_end {
+            let it0 = profile::tick(self.prof.is_some());
+            if let Some(p) = self.prof.as_deref_mut() {
+                for e in &mut p.eng {
+                    e.advance_this_grant_ns = 0;
+                }
+            }
             // Query
             self.phase = Phase::Query;
             let now = self.now;
@@ -548,7 +692,7 @@ impl Scheduler {
             // tie): the only term that can round down to `now`.
             let mut min_safe: Option<(usize, Time)> = None;
             for (i, e) in self.engines.iter_mut().enumerate() {
-                let t_safe = e.next_safe_time(now);
+                let t_safe = timed!(self, i, next_safe_time, e.next_safe_time(now));
                 if t_safe <= now {
                     return Err(SchedError::NoProgress {
                         engine: e.name().to_string(),
@@ -597,11 +741,19 @@ impl Scheduler {
             if let Some(q) = loop_quantum {
                 let capped = now.saturating_add(q);
                 if self.config.lookahead && self.floor_l(g) > capped {
+                    let q0 = profile::tick(self.prof.is_some());
                     quiet = self.query_quiet(now, g, limiter, &mut queried);
+                    if let Some(p) = self.prof.as_deref_mut() {
+                        p.query_quiet.tock(q0);
+                    }
                 }
                 if quiet.is_none() {
                     consider(capped, Limiter::LoopQuantum, &mut g, &mut limiter);
                 }
+            }
+
+            if let Some(p) = self.prof.as_deref_mut() {
+                p.query.tock(it0);
             }
 
             // Grant
@@ -610,6 +762,8 @@ impl Scheduler {
                 g = qg.g;
                 limiter = qg.limiter;
             }
+            // What bounded the grant, for the profile only.
+            let mut prof_lim = limiter;
             // ADR-003 D2: round down to the lattice after the min. Every
             // term except an engine's t_safe is on the lattice, so only an
             // engine promising less than one cell can leave no progress.
@@ -636,6 +790,7 @@ impl Scheduler {
             // Advance, in plan order (ADR-003 D3), or in this grant's
             // order with an early stop (D5).
             self.phase = Phase::Advance;
+            let a0 = profile::tick(self.prof.is_some());
             let grant_order = quiet.as_ref().map_or(&order, |qg| &qg.order).clone();
             let gpos = positions(&grant_order);
             let mut records: Vec<Record> = Vec::new();
@@ -647,15 +802,23 @@ impl Scheduler {
                 let (base, trace) = self.input_trace(i, &changes, |d| gpos[d] < pos);
                 if !trace.is_empty() {
                     let e = &mut self.engines[i];
-                    e.apply_input_trace(&base, &trace)
+                    timed!(self, i, apply_trace_pre, e.apply_input_trace(&base, &trace))
                         .map_err(|source| engine_error(e.name(), Phase::Advance, source))?;
                 }
                 let e = &mut self.engines[i];
                 match &quiet {
                     Some(qg) if qg.stop == Some(i) => {
+                        let t0 = profile::tick(self.prof.is_some());
                         let r = e
                             .advance_until(g, &qg.watch)
                             .map_err(|source| engine_error(e.name(), Phase::Advance, source))?;
+                        if let Some(p) = self.prof.as_deref_mut() {
+                            let ns = p.eng[i].advance_until.tock_ns(t0);
+                            p.eng[i].advance_this_grant_ns += ns;
+                            if r < g {
+                                p.quiet_stopped_early += 1;
+                            }
+                        }
                         let on_lattice = self
                             .lattice
                             .is_none_or(|l| r.as_fs().is_multiple_of(l.as_fs()));
@@ -671,11 +834,18 @@ impl Scheduler {
                         }
                         let lim = if r < g { Limiter::Stop(i) } else { qg.limiter };
                         g = r;
+                        prof_lim = lim;
                         self.emit_grant(sink, now, g, lim)?;
                     }
-                    _ => e
-                        .advance_to(g)
-                        .map_err(|source| engine_error(e.name(), Phase::Advance, source))?,
+                    _ => {
+                        let t0 = profile::tick(self.prof.is_some());
+                        e.advance_to(g)
+                            .map_err(|source| engine_error(e.name(), Phase::Advance, source))?;
+                        if let Some(p) = self.prof.as_deref_mut() {
+                            let ns = p.eng[i].advance_to.tock_ns(t0);
+                            p.eng[i].advance_this_grant_ns += ns;
+                        }
+                    }
                 }
                 self.collect(i, now, g, false, &mut records, &mut changes)?;
                 if let Some(qg) = &quiet {
@@ -684,6 +854,40 @@ impl Scheduler {
                     }
                     if let Some(&(_, promised)) = qg.promises.iter().find(|(c, _)| *c == i) {
                         self.audit_quiet(i, promised, &changes)?;
+                    }
+                }
+            }
+            let mut prof_class = 0;
+            if let Some(p) = self.prof.as_deref_mut() {
+                p.advance.tock(a0);
+                let len = g.as_fs() - now.as_fs();
+                let cells = self.lattice.map_or(len, |l| len / l.as_fs());
+                prof_class = match cells {
+                    0 | 1 => 0,
+                    2..=10 => 1,
+                    _ => 2,
+                };
+                let c = &mut p.class[prof_class];
+                c.grants += 1;
+                c.sim_fs += u128::from(len);
+                c.advance_ns += p
+                    .eng
+                    .iter()
+                    .map(|e| u128::from(e.advance_this_grant_ns))
+                    .sum::<u128>();
+                p.cells.add(cells);
+                match prof_lim {
+                    Limiter::Engine(k) => p.lim_engine[k] += 1,
+                    Limiter::Stop(k) => p.lim_stop[k] += 1,
+                    Limiter::Sample => p.lim_sample += 1,
+                    Limiter::LoopQuantum => p.lim_loopq += 1,
+                    Limiter::MaxQuantum => p.lim_maxq += 1,
+                    Limiter::TEnd => p.lim_tend += 1,
+                }
+                if let Some(qg) = &quiet {
+                    p.quiet_grants += 1;
+                    if qg.stop.is_some() {
+                        p.quiet_with_stop += 1;
                     }
                 }
             }
@@ -706,14 +910,22 @@ impl Scheduler {
             self.phase = Phase::Exchange;
             self.changes = changes;
             self.exchange(now, records, sink, probes, &gpos)?;
+            if let Some(p) = self.prof.as_deref_mut() {
+                p.class[prof_class].wall.tock(it0);
+                p.iter.tock(it0);
+            }
         }
         // Done: end-of-run self-checks (ADR-003 Amendment 1).
-        for e in self.engines.iter_mut() {
-            e.end_of_run().map_err(|source| SchedError::Engine {
+        let e0 = profile::tick(self.prof.is_some());
+        for (i, e) in self.engines.iter_mut().enumerate() {
+            timed!(self, i, end_of_run, e.end_of_run()).map_err(|source| SchedError::Engine {
                 engine: e.name().to_string(),
                 phase: Phase::Done,
                 source,
             })?;
+        }
+        if let Some(p) = self.prof.as_deref_mut() {
+            p.end_of_run_all.tock(e0);
         }
         Ok(())
     }
@@ -894,10 +1106,13 @@ impl Scheduler {
             let b = &mut self.backoff[c];
             if b.skip > 0 {
                 b.skip -= 1;
+                if let Some(p) = self.prof.as_deref_mut() {
+                    p.quiet_skipped += 1;
+                }
                 continue;
             }
             queried.push(c);
-            let q = self.engines[c].quiet_until(now);
+            let q = timed!(self, c, quiet_until, self.engines[c].quiet_until(now));
             let useful = match self.lattice {
                 Some(l) => q.as_fs() / l.as_fs() * l.as_fs() > now.as_fs(),
                 None => q > now,
@@ -1110,6 +1325,23 @@ impl Scheduler {
         records: &mut Vec<Record>,
         changes: &mut NetChanges,
     ) -> Result<(), SchedError> {
+        let t0 = profile::tick(self.prof.is_some());
+        let r = self.collect_inner(i, prev, at, initial, records, changes);
+        if let Some(p) = self.prof.as_deref_mut() {
+            p.collect.tock(t0);
+        }
+        r
+    }
+
+    fn collect_inner(
+        &mut self,
+        i: usize,
+        prev: Time,
+        at: Time,
+        initial: bool,
+        records: &mut Vec<Record>,
+        changes: &mut NetChanges,
+    ) -> Result<(), SchedError> {
         let e = &mut self.engines[i];
 
         let name = e.name().to_string();
@@ -1121,8 +1353,8 @@ impl Scheduler {
         // Log and reset records (ADR-009 D7: a `reset` sorts like a `log`
         // of its engine), each list in the engine's order, merged by time
         // (stable: at one instant the logs first).
-        let logs = e.drain_logs();
-        let resets = e.drain_resets();
+        let logs = timed!(self, i, drain_logs, e.drain_logs());
+        let resets = timed!(self, i, drain_resets, e.drain_resets());
         let mut own: Vec<(Time, Event)> = Vec::with_capacity(logs.len() + resets.len());
         for rec in logs {
             own.push((
@@ -1164,9 +1396,9 @@ impl Scheduler {
         let trace = if initial {
             None
         } else {
-            e.read_output_trace().map_err(engine_err)?
+            timed!(self, i, read_output_trace, e.read_output_trace()).map_err(engine_err)?
         };
-        let outs = e.read_outputs().map_err(engine_err)?;
+        let outs = timed!(self, i, read_outputs, e.read_outputs()).map_err(engine_err)?;
         for (bi, b) in self
             .outputs
             .iter()
@@ -1240,6 +1472,22 @@ impl Scheduler {
     fn exchange<W: Write>(
         &mut self,
         prev: Time,
+        records: Vec<Record>,
+        sink: &mut EventSink<W>,
+        probes: &mut [&mut dyn Probe],
+        pos: &[usize],
+    ) -> Result<(), SchedError> {
+        let t0 = profile::tick(self.prof.is_some());
+        let r = self.exchange_inner(prev, records, sink, probes, pos);
+        if let Some(p) = self.prof.as_deref_mut() {
+            p.exchange.tock(t0);
+        }
+        r
+    }
+
+    fn exchange_inner<W: Write>(
+        &mut self,
+        prev: Time,
         mut records: Vec<Record>,
         sink: &mut EventSink<W>,
         probes: &mut [&mut dyn Probe],
@@ -1254,24 +1502,35 @@ impl Scheduler {
         //    yet (from an engine at or after it in this grant's order, which
         //    only a feedback loop has), every one in order, then the full
         //    snapshot.
+        let r0 = profile::tick(self.prof.is_some());
         for (i, &here) in pos.iter().enumerate() {
             let (base, trace) = self.input_trace(i, &self.changes, |d| pos[d] >= here);
             let ins = self.input_snapshot(i);
+            if let Some(p) = self.prof.as_deref_mut() {
+                p.route_transitions += trace.len() as u64;
+            }
             let e = &mut self.engines[i];
             let r = if trace.is_empty() {
                 Ok(())
             } else {
-                e.apply_input_trace(&base, &trace)
+                timed!(self, i, apply_trace_ex, e.apply_input_trace(&base, &trace))
             };
-            r.and_then(|()| e.apply_inputs(&ins))
-                .map_err(|source| SchedError::Engine {
-                    engine: e.name().to_string(),
-                    phase: Phase::Exchange,
-                    source,
-                })?;
+            let r = match r {
+                Ok(()) => timed!(self, i, apply_inputs, e.apply_inputs(&ins)),
+                Err(err) => Err(err),
+            };
+            r.map_err(|source| SchedError::Engine {
+                engine: e.name().to_string(),
+                phase: Phase::Exchange,
+                source,
+            })?;
+        }
+        if let Some(p) = self.prof.as_deref_mut() {
+            p.route.tock(r0);
         }
 
         // 3. Periodic net samples.
+        let n0 = profile::tick(self.prof.is_some());
         if let Some(s) = &self.config.event_sampling {
             let mut k = 0;
             while self.next_event_sample <= now {
@@ -1304,23 +1563,37 @@ impl Scheduler {
             }
         }
 
+        if let Some(p) = self.prof.as_deref_mut() {
+            p.nets.tock(n0);
+        }
+
         // 3b. Assertions (ADR-010 D6): the verdicts whose time falls in this
         //     window, after the net samples of equal t_fs.
         if self.assertions.is_some() {
+            let a0 = profile::tick(self.prof.is_some());
             let verdicts = self.assert_window(prev, now, &records)?;
             for (k, ev) in verdicts.into_iter().enumerate() {
                 records.push(((ev.time(), usize::MAX, 1, k), ev));
+            }
+            if let Some(p) = self.prof.as_deref_mut() {
+                p.assert.tock(a0);
             }
         }
 
         // 4. Emit sorted by (t_fs, registration index, pin): never by plan
         //    order (ADR-003 D3).
+        let m0 = profile::tick(self.prof.is_some());
         records.sort_by_key(|r| r.0);
         for (_, ev) in &records {
             sink.emit(ev)?;
         }
+        if let Some(p) = self.prof.as_deref_mut() {
+            p.emit.tock(m0);
+            p.records += records.len() as u64;
+        }
 
         // 5. Probes.
+        let p0 = profile::tick(self.prof.is_some());
         let sampler = WindowSampler {
             engines: &self.engines,
             outputs: &self.outputs,
@@ -1330,6 +1603,9 @@ impl Scheduler {
         };
         for p in probes.iter_mut() {
             p.on_window(prev, now, &self.nets, &sampler)?;
+        }
+        if let Some(p) = self.prof.as_deref_mut() {
+            p.probes.tock(p0);
         }
         Ok(())
     }
@@ -1357,12 +1633,14 @@ impl Scheduler {
                 ))
             })?;
             let e = &self.engines[b.engine];
-            let pts = e.solver_points(&b.pin).ok_or_else(|| {
-                SchedError::Config(format!(
-                    "assertion net {net}: engine {} has no solver points for it (ADR-010 D6)",
-                    e.name()
-                ))
-            })?;
+            let pts = timed!(self, b.engine, solver_points, e.solver_points(&b.pin)).ok_or_else(
+                || {
+                    SchedError::Config(format!(
+                        "assertion net {net}: engine {} has no solver points for it (ADR-010 D6)",
+                        e.name()
+                    ))
+                },
+            )?;
             points.insert(net, pts);
         }
         let initial = prev == now;
@@ -1421,6 +1699,76 @@ impl Scheduler {
 /// components in Kahn order, ties by the lowest registration index; inside a
 /// component, lattice-bound engines (`bound[i]`) first, then registration
 /// index. A pure function of its arguments.
+impl Drop for Scheduler {
+    /// `BB_PROFILE`: the kernel's block and one block per engine (stderr),
+    /// after the run; the engines' own blocks follow when they drop.
+    fn drop(&mut self) {
+        let Some(p) = self.prof.take() else { return };
+        if !p.started {
+            return;
+        }
+        let mut o = Out::new("kernel");
+        o.u("grants", self.grants);
+        o.u("engines", p.eng.len());
+        o.u("lattice_fs", self.lattice.map_or(0, Time::as_fs));
+        o.acc("run", &p.run);
+        o.acc("iter", &p.iter);
+        o.acc("query", &p.query);
+        o.acc("query_quiet", &p.query_quiet);
+        o.u("quiet.skipped", p.quiet_skipped);
+        o.acc("advance", &p.advance);
+        o.acc("collect", &p.collect);
+        o.acc("exchange", &p.exchange);
+        o.acc("exchange.route", &p.route);
+        o.u("exchange.route.transitions", p.route_transitions);
+        o.acc("exchange.nets", &p.nets);
+        o.acc("exchange.assert", &p.assert);
+        o.acc("exchange.emit", &p.emit);
+        o.u("exchange.records", p.records);
+        o.acc("exchange.probes", &p.probes);
+        o.acc("end_of_run", &p.end_of_run_all);
+        for (k, c) in ["c1", "c2_10", "c11p"].iter().zip(&p.class) {
+            o.u(&format!("class.{k}.grants"), c.grants);
+            o.acc(&format!("class.{k}.wall"), &c.wall);
+            o.u(&format!("class.{k}.advance_ns"), c.advance_ns);
+            o.u(&format!("class.{k}.sim_fs"), c.sim_fs);
+        }
+        o.hist("cells", &p.cells);
+        for (i, e) in p.eng.iter().enumerate() {
+            o.u(&format!("limit.engine.{}", e.name), p.lim_engine[i]);
+            o.u(&format!("limit.stop.{}", e.name), p.lim_stop[i]);
+        }
+        o.u("limit.sample", p.lim_sample);
+        o.u("limit.loop_quantum", p.lim_loopq);
+        o.u("limit.max_quantum", p.lim_maxq);
+        o.u("limit.t_end", p.lim_tend);
+        o.u("quiet.grants", p.quiet_grants);
+        o.u("quiet.with_stop", p.quiet_with_stop);
+        o.u("quiet.stopped_early", p.quiet_stopped_early);
+        let calls: u128 = p.eng.iter().map(EngineCalls::total_ns).sum();
+        o.u("engine_calls.ns", calls);
+        o.u("own.ns", p.run.ns.saturating_sub(calls));
+        o.u(
+            "own_excl_io.ns",
+            p.run
+                .ns
+                .saturating_sub(calls)
+                .saturating_sub(p.probes.ns)
+                .saturating_sub(p.emit.ns),
+        );
+        o.emit();
+        for (i, e) in p.eng.iter().enumerate() {
+            let mut o = Out::new(&format!("engine.{}", e.name));
+            o.u("index", i);
+            for (k, a) in e.all() {
+                o.acc(k, a);
+            }
+            o.u("total.ns", e.total_ns());
+            o.emit();
+        }
+    }
+}
+
 fn plan_order(n: usize, edges: &BTreeSet<(usize, usize)>, bound: &[bool]) -> Plan {
     let mut succ = vec![Vec::new(); n];
     let mut self_loop = false;

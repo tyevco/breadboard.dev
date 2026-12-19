@@ -175,6 +175,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use bbcore::profile::{self, Acc, Hist, Out};
 use bbcore::time::FS_PER_NS;
 use bbcore::{Engine, EngineError, Level, PinSignal, PinSignals, Time, Transition};
 
@@ -571,6 +572,91 @@ pub struct LookaheadStats {
     pub promises: u64,
     /// Advances audited against a promise.
     pub audits: u64,
+}
+
+/// Time `$call` into the Renode engine's `BB_PROFILE` accumulator `$f`.
+macro_rules! rtimed {
+    ($self:ident, $f:ident, $call:expr) => {{
+        let t0 = profile::tick($self.prof.is_some());
+        let r = $call;
+        if let Some(p) = $self.prof.as_deref_mut() {
+            p.$f.tock(t0);
+        }
+        r
+    }};
+}
+
+/// `RUN_FOR`s of one length class (`BB_PROFILE`).
+#[derive(Default)]
+struct RunForClass {
+    acc: Acc,
+    sim_ns: u128,
+    events: u64,
+}
+
+/// The Renode engine's `BB_PROFILE` counters (stderr only, printed on
+/// drop; never read by the run).
+#[derive(Default)]
+struct RenodeProfile {
+    startup: Acc,
+    ec_startup: Option<Box<protocol::EcStats>>,
+    leased: bool,
+    gdb: bool,
+    advance: Acc,
+    /// 0: one lattice cell, 1: 2-10 cells, 2: more.
+    run_for: [RunForClass; 3],
+    /// `RUN_FOR`s per advance.
+    segments: Hist,
+    seg_cur: u64,
+    reconnect: Acc,
+    adc_flush: Acc,
+    adc_words: u64,
+    set_input_mid: Acc,
+    verify_time: Acc,
+    verify_pins: Acc,
+    poll_pwm: Acc,
+    poll_hooks: Acc,
+    poll_oe: Acc,
+    poll_saadc: Acc,
+    poll_state: Acc,
+    poll_uart: Acc,
+    poll_pin_cnf: Acc,
+    audit: Acc,
+    quiet: Acc,
+    quiet_carried: u64,
+    quiet_cached: u64,
+    quiet_read: u64,
+    quiet_promise: u64,
+    la_read_query: Acc,
+    la_read_audit: Acc,
+    in_audit: bool,
+    apply_inputs: Acc,
+    apply_trace: Acc,
+    ap_set_now: u64,
+    ap_queued: u64,
+    ap_adc: u64,
+    ap_noop: u64,
+}
+
+fn print_ec(o: &mut Out, prefix: &str, s: &protocol::EcStats) {
+    for (k, st) in protocol::EcKind::ALL.iter().zip(&s.kinds) {
+        if st.acc.n == 0 {
+            continue;
+        }
+        let key = format!("{prefix}.{}", k.key());
+        o.acc(&key, &st.acc);
+        o.u(&format!("{key}.events"), st.events);
+        o.u(&format!("{key}.bytes"), st.bytes_out);
+        o.u(&format!("{key}.words"), st.words);
+    }
+    o.u(
+        &format!("{prefix}.all.n"),
+        s.kinds.iter().map(|k| k.acc.n).sum::<u64>(),
+    );
+    o.u(
+        &format!("{prefix}.all.ns"),
+        s.kinds.iter().map(|k| k.acc.ns).sum::<u128>(),
+    );
 }
 
 /// Which platform description to load.
@@ -1876,6 +1962,8 @@ pub struct RenodeEngine {
     /// The lattice point (ns) of a brown-out hold or release in the current
     /// advance, for the lookahead audit.
     bor_at: Option<u64>,
+    /// `BB_PROFILE` (off: `None`).
+    prof: Option<Box<RenodeProfile>>,
 }
 
 /// The External Control connection's parameters, for reconnecting.
@@ -1976,6 +2064,7 @@ impl RenodeEngine {
     /// Start Renode, load the platform and firmware, connect, and register the
     /// pins. Renode's virtual time is 0 and it is paused when this returns.
     pub fn start(cfg: &RenodeConfig) -> Result<RenodeEngine, EngineError> {
+        let st0 = profile::tick(profile::enabled());
         let quantum_ns = cfg.quantum.as_fs() / FS_PER_NS;
         if quantum_ns == 0 || !cfg.quantum.as_fs().is_multiple_of(FS_PER_NS) {
             return Err(EngineError::Other(format!(
@@ -2348,6 +2437,9 @@ impl RenodeEngine {
         type Setup = (Client, i32, Vec<PinState>, u64, Option<(i32, Vec<u32>)>);
         let setup = || -> Result<Setup, ProtocolError> {
             let mut client = client;
+            if profile::enabled() {
+                client.enable_stats();
+            }
             let md = client.get_machine(&cfg.machine)?;
             let mut pins = Vec::new();
             for (i, spec) in cfg.pins.iter().enumerate() {
@@ -2552,6 +2644,15 @@ impl RenodeEngine {
             sysbus = Some(sb);
             startup = Some(st);
         }
+        let prof = st0.map(|t0| {
+            let mut p = Box::<RenodeProfile>::default();
+            p.startup.add(t0.elapsed());
+            p.ec_startup = client.take_stats();
+            client.enable_stats();
+            p.leased = matches!(host, Some(Host::Lease(_)));
+            p.gdb = gdb.is_some();
+            p
+        });
         Ok(RenodeEngine {
             name: cfg.name.clone(),
             quantum_ns,
@@ -2636,6 +2737,7 @@ impl RenodeEngine {
             bor_held: false,
             resets: Vec::new(),
             bor_at: None,
+            prof,
         })
     }
 
@@ -3273,7 +3375,15 @@ impl RenodeEngine {
         if !self.la.cfg.plugin {
             return Err(EngineError::Other("lookahead plugin not loaded".into()));
         }
+        let t0 = profile::tick(self.prof.is_some());
         let w = self.sysbus_read_u32s(self.la.cfg.address, 8)?;
+        if let Some(p) = self.prof.as_deref_mut() {
+            if p.in_audit {
+                p.la_read_audit.tock(t0);
+            } else {
+                p.la_read_query.tock(t0);
+            }
+        }
         self.la.stats.reads += 1;
         let st = LookaheadStatus::from_words(self.renode_ns, &w)?;
         self.la.cached = Some(st);
@@ -3294,11 +3404,24 @@ impl RenodeEngine {
             || !self.hook_oe.is_empty()
             || self.state.as_ref().is_some_and(|p| !p.carried.is_empty())
         {
+            if let Some(p) = self.prof.as_deref_mut() {
+                p.quiet_carried += 1;
+            }
             return Ok(now);
         }
         let st = match self.la.cached {
-            Some(st) if st.at_ns == self.renode_ns => st,
-            _ => self.lookahead_query()?,
+            Some(st) if st.at_ns == self.renode_ns => {
+                if let Some(p) = self.prof.as_deref_mut() {
+                    p.quiet_cached += 1;
+                }
+                st
+            }
+            _ => {
+                if let Some(p) = self.prof.as_deref_mut() {
+                    p.quiet_read += 1;
+                }
+                self.lookahead_query()?
+            }
         };
         self.la.stats.queries += 1;
         // ADR-009 D7: held in reset, the machine runs nothing and every
@@ -3329,6 +3452,9 @@ impl RenodeEngine {
         }
         self.la.promise = Some((now, until));
         self.la.stats.promises += 1;
+        if let Some(p) = self.prof.as_deref_mut() {
+            p.quiet_promise += 1;
+        }
         Ok(until)
     }
 
@@ -3576,53 +3702,16 @@ impl Engine for RenodeEngine {
     }
 
     fn advance_to(&mut self, t: Time) -> Result<(), EngineError> {
-        // A grant outside the promise or off the lattice is the caller's
-        // error; Renode was not touched, so there is no log worth keeping.
-        if t <= self.now || t > self.promised {
-            return Err(EngineError::Protocol(format!(
-                "advance_to({t}) outside ({}, {}]",
-                self.now, self.promised
-            )));
+        let t0 = profile::tick(self.prof.is_some());
+        if let Some(p) = self.prof.as_deref_mut() {
+            p.seg_cur = 0;
         }
-        if !t.as_fs().is_multiple_of(self.quantum_ns * FS_PER_NS) {
-            return Err(EngineError::Protocol(format!(
-                "advance_to({t}) is not on the grant lattice {} (a RUN_FOR must never \
-                 end off the lattice, ADR-003 D2)",
-                Time::from_ns(self.quantum_ns)
-            )));
+        let r = self.advance_to_body(t);
+        if let Some(p) = self.prof.as_deref_mut() {
+            p.advance.tock(t0);
+            p.segments.add(p.seg_cur);
         }
-        if let Some(e) = self.la.deferred.take() {
-            return Err(self.failure(e));
-        }
-        // A promise holds for the one advance that starts where it was given.
-        // An advance past it means the kernel did not use it: with several
-        // promises the quiet set is the one that gives the longest grant
-        // (ADR-014 D3), so a shorter promise may be left out, and this
-        // engine's inputs are then not held constant by anyone. A used
-        // promise always covers the grant (`t <= floor_L(until)`).
-        let promise = self
-            .la
-            .promise
-            .take()
-            .filter(|(from, until)| *from == self.now && t <= *until);
-        let from = self.now;
-        self.la.cached = None;
-        self.advance_inner(t).map_err(|e| self.failure(e))?;
-        self.poll_pin_cnf_writes().map_err(|e| self.failure(e))?;
-        if let Some((_, until)) = promise {
-            if let Err(e) = self.audit(from, until) {
-                return Err(match e {
-                    EngineError::PromiseBroken { .. } => {
-                        self.failed = true;
-                        e
-                    }
-                    e => self.failure(e),
-                });
-            }
-        }
-        // A brown-out applied before this advance (at its start) or in it.
-        self.bor_at = None;
-        Ok(())
+        r
     }
 
     /// ADR-003 D5: while the CPU sleeps in WFI with nothing pending or
@@ -3640,7 +3729,7 @@ impl Engine for RenodeEngine {
         if !usable {
             return now;
         }
-        match self.quiet_inner(now) {
+        match rtimed!(self, quiet, self.quiet_inner(now)) {
             Ok(t) => t,
             Err(e) => {
                 self.la.deferred = Some(e);
@@ -3672,7 +3761,7 @@ impl Engine for RenodeEngine {
     }
 
     fn apply_inputs(&mut self, inputs: &PinSignals) -> Result<(), EngineError> {
-        self.apply_inner(inputs).map_err(|e| self.failure(e))
+        rtimed!(self, apply_inputs, self.apply_inner(inputs)).map_err(|e| self.failure(e))
     }
 
     fn apply_input_trace(
@@ -3680,8 +3769,7 @@ impl Engine for RenodeEngine {
         base: &PinSignals,
         trace: &[Transition],
     ) -> Result<(), EngineError> {
-        self.apply_trace_inner(base, trace)
-            .map_err(|e| self.failure(e))
+        rtimed!(self, apply_trace, self.apply_trace_inner(base, trace)).map_err(|e| self.failure(e))
     }
 
     /// The end-of-run cross-check of [`Verify::Edges`] and [`Verify::Final`]
@@ -3760,6 +3848,66 @@ impl Engine for RenodeEngine {
 }
 
 impl RenodeEngine {
+    /// [`Engine::advance_to`]'s body (the trait method times it).
+    fn advance_to_body(&mut self, t: Time) -> Result<(), EngineError> {
+        // A grant outside the promise or off the lattice is the caller's
+        // error; Renode was not touched, so there is no log worth keeping.
+        if t <= self.now || t > self.promised {
+            return Err(EngineError::Protocol(format!(
+                "advance_to({t}) outside ({}, {}]",
+                self.now, self.promised
+            )));
+        }
+        if !t.as_fs().is_multiple_of(self.quantum_ns * FS_PER_NS) {
+            return Err(EngineError::Protocol(format!(
+                "advance_to({t}) is not on the grant lattice {} (a RUN_FOR must never \
+                 end off the lattice, ADR-003 D2)",
+                Time::from_ns(self.quantum_ns)
+            )));
+        }
+        if let Some(e) = self.la.deferred.take() {
+            return Err(self.failure(e));
+        }
+        // A promise holds for the one advance that starts where it was given.
+        // An advance past it means the kernel did not use it: with several
+        // promises the quiet set is the one that gives the longest grant
+        // (ADR-014 D3), so a shorter promise may be left out, and this
+        // engine's inputs are then not held constant by anyone. A used
+        // promise always covers the grant (`t <= floor_L(until)`).
+        let promise = self
+            .la
+            .promise
+            .take()
+            .filter(|(from, until)| *from == self.now && t <= *until);
+        let from = self.now;
+        self.la.cached = None;
+        self.advance_inner(t).map_err(|e| self.failure(e))?;
+        rtimed!(self, poll_pin_cnf, self.poll_pin_cnf_writes()).map_err(|e| self.failure(e))?;
+        if let Some((_, until)) = promise {
+            let a0 = profile::tick(self.prof.is_some());
+            if let Some(p) = self.prof.as_deref_mut() {
+                p.in_audit = true;
+            }
+            let audited = self.audit(from, until);
+            if let Some(p) = self.prof.as_deref_mut() {
+                p.in_audit = false;
+                p.audit.tock(a0);
+            }
+            if let Err(e) = audited {
+                return Err(match e {
+                    EngineError::PromiseBroken { .. } => {
+                        self.failed = true;
+                        e
+                    }
+                    e => self.failure(e),
+                });
+            }
+        }
+        // A brown-out applied before this advance (at its start) or in it.
+        self.bor_at = None;
+        Ok(())
+    }
+
     /// `GET_TIME` must equal the tracked time.
     fn verify_time(&mut self) -> Result<(), EngineError> {
         let vt = self.client.get_time().map_err(proto)?;
@@ -3864,7 +4012,9 @@ impl RenodeEngine {
             g.before_run_for(to_ns)
                 .map_err(|e| EngineError::Protocol(format!("GDB: {e}")))?;
         }
+        let rf0 = profile::tick(self.prof.is_some());
         let r = self.client.run_for(ns).map_err(proto);
+        let rf = rf0.map(|t0| t0.elapsed());
         if let Some(g) = &self.gdb {
             let what = g
                 .after_run_for()
@@ -3890,7 +4040,22 @@ impl RenodeEngine {
         r?;
         self.run_for_calls += 1;
         self.renode_ns = to_ns;
-        events.extend(self.client.take_events());
+        let taken = self.client.take_events();
+        if let Some(p) = self.prof.as_deref_mut() {
+            let class = match ns.div_ceil(self.quantum_ns) {
+                0 | 1 => 0,
+                2..=10 => 1,
+                _ => 2,
+            };
+            let c = &mut p.run_for[class];
+            if let Some(d) = rf {
+                c.acc.add(d);
+            }
+            c.sim_ns += u128::from(ns);
+            c.events += taken.len() as u64;
+            p.seg_cur += 1;
+        }
+        events.extend(taken);
         Ok(())
     }
 
@@ -3902,7 +4067,7 @@ impl RenodeEngine {
         if n == 0 || self.client.messages_sent() < n {
             return Ok(());
         }
-        self.reconnect()
+        rtimed!(self, reconnect, self.reconnect())
     }
 
     /// Close the External Control connection and open a new one while
@@ -3998,6 +4163,7 @@ impl RenodeEngine {
             self.sysbus = Some(client.get_sysbus(md, "sysbus").map_err(proto)?);
         }
         client.restore_events(pending_events);
+        client.put_stats(self.client.take_stats());
         self.machine = md;
         self.client = client;
         self.ec.reconnects += 1;
@@ -4108,7 +4274,7 @@ impl RenodeEngine {
         // are stamped `start_ns` (lattice rule 3).
         let mut events = std::mem::take(&mut self.carried);
         // Timed ADC inputs go to the model before Renode runs (ADR-005 D5).
-        self.flush_adc_batch()?;
+        rtimed!(self, adc_flush, self.flush_adc_batch())?;
         // Split the advance at each queued input's lattice point and drive
         // the input while Renode is paused there (ADR-003 D2: never early).
         // Every segment ends on the lattice at or before `t`.
@@ -4119,7 +4285,7 @@ impl RenodeEngine {
             self.run_to(at_ns, &mut events)?;
             while self.pending.first().is_some_and(|p| p.at_ns == at_ns) {
                 let p = self.pending.remove(0);
-                self.set_input(p.pin, p.value)?;
+                rtimed!(self, set_input_mid, self.set_input(p.pin, p.value))?;
             }
         }
         self.run_to(target_ns, &mut events)?;
@@ -4157,7 +4323,7 @@ impl RenodeEngine {
         self.input_applied = false;
         self.renode_ns = target_ns;
         if check {
-            self.verify_time()?;
+            rtimed!(self, verify_time, self.verify_time())?;
         }
         self.trace.clear();
         // Per pin: the time of its last change in this grant.
@@ -4218,7 +4384,7 @@ impl RenodeEngine {
         if self.pwm.is_some() {
             let mut pwm = std::mem::take(&mut self.pwm.as_mut().expect("some").carried);
             if pwm_due {
-                pwm.extend(self.poll_pwm()?);
+                pwm.extend(rtimed!(self, poll_pwm, self.poll_pwm())?);
             }
             let mut carried = Vec::new();
             for c in pwm {
@@ -4275,8 +4441,9 @@ impl RenodeEngine {
             .iter()
             .any(|p| p.spec.direction == PinDirection::OutputEnable)
         {
-            self.read_hook_lines()?;
-            for (edge_time, i, level) in self.oe_changes(t)? {
+            rtimed!(self, poll_hooks, self.read_hook_lines())?;
+            let oe = rtimed!(self, poll_oe, self.oe_changes(t))?;
+            for (edge_time, i, level) in oe {
                 if last_change[i].is_some_and(|x| edge_time <= x) {
                     return Err(EngineError::Protocol(format!(
                         "{}: two direction changes stamped in the same Renode slice ({edge_time}); \
@@ -4304,7 +4471,7 @@ impl RenodeEngine {
         if self.saadc.is_some() {
             let mut toggles = std::mem::take(&mut self.saadc.as_mut().expect("some").carried);
             if saadc_due {
-                toggles.extend(self.poll_saadc()?);
+                toggles.extend(rtimed!(self, poll_saadc, self.poll_saadc())?);
             }
             let mut carried = Vec::new();
             for (edge_time, i) in toggles {
@@ -4348,7 +4515,7 @@ impl RenodeEngine {
                 .iter()
                 .any(|p| p.spec.direction == PinDirection::State && p.spec.index == 0);
             if state_due || run {
-                list.extend(self.poll_state()?);
+                list.extend(rtimed!(self, poll_state, self.poll_state())?);
             }
             let mut carried = Vec::new();
             for (edge_time, i, level) in list {
@@ -4381,12 +4548,12 @@ impl RenodeEngine {
             self.trace.sort_by_key(|tr| tr.t);
         }
         if uart_due {
-            self.poll_uart()?;
+            rtimed!(self, poll_uart, self.poll_uart())?;
         }
         self.logs.sort_by_key(|r| r.t);
         self.now = t;
         if check {
-            self.verify_pins()?;
+            rtimed!(self, verify_pins, self.verify_pins())?;
             self.verifications += 1;
         }
         Ok(())
@@ -4421,6 +4588,9 @@ impl RenodeEngine {
         let value = match (self.pins[i].spec.direction, sig) {
             (PinDirection::Input, PinSignal::Digital { level, .. }) => {
                 if self.pins[i].scheduled == Some(*level) {
+                    if let Some(p) = self.prof.as_deref_mut() {
+                        p.ap_noop += 1;
+                    }
                     return Ok(()); // a snapshot already applied or queued: no-op
                 }
                 self.pins[i].scheduled = Some(*level);
@@ -4437,6 +4607,9 @@ impl RenodeEngine {
                 }
                 let uv = (volts * 1e6).round() as u32;
                 if self.pins[i].scheduled_uv == Some(uv) {
+                    if let Some(p) = self.prof.as_deref_mut() {
+                        p.ap_noop += 1;
+                    }
                     return Ok(());
                 }
                 self.pins[i].scheduled_uv = Some(uv);
@@ -4447,6 +4620,9 @@ impl RenodeEngine {
                 let t_ns = at.as_fs().div_ceil(FS_PER_NS);
                 self.adc_batch.push((t_ns, i, uv));
                 self.input_applied = true;
+                if let Some(p) = self.prof.as_deref_mut() {
+                    p.ap_adc += 1;
+                }
                 return Ok(());
             }
             (PinDirection::Input, PinSignal::Analog { .. }) => {
@@ -4467,6 +4643,13 @@ impl RenodeEngine {
         // transition at `t` takes effect at ceil_L(t), never earlier. One
         // already in the past (delivered at a boundary) takes effect now.
         let at_ns = ceil_lattice_ns(t.max(self.now), self.quantum_ns);
+        if let Some(p) = self.prof.as_deref_mut() {
+            if at_ns <= self.renode_ns {
+                p.ap_set_now += 1;
+            } else {
+                p.ap_queued += 1;
+            }
+        }
         if at_ns <= self.renode_ns {
             self.set_input(i, value)?;
         } else {
@@ -4507,6 +4690,9 @@ impl RenodeEngine {
                 words.push(uv);
             }
             let id = self.sysbus_id()?;
+            if let Some(p) = self.prof.as_deref_mut() {
+                p.adc_words += words.len() as u64;
+            }
             for w in words.chunks(PORT_BATCH_WORDS) {
                 self.client
                     .sysbus_write_u32s(id, BB_ADC_PORT_ADDRESS + PORT_BATCH, w)
@@ -4573,8 +4759,89 @@ fn ceil_lattice_ns(t: Time, quantum_ns: u64) -> u64 {
     t.as_fs().div_ceil(l) * quantum_ns
 }
 
+impl RenodeEngine {
+    /// The engine's `BB_PROFILE` block (stderr).
+    fn print_profile(&mut self, p: &RenodeProfile) {
+        let mut o = Out::new(&format!("renode.{}", profile::key_part(&self.name)));
+        o.u("leased", u8::from(p.leased));
+        o.u("gdb", u8::from(p.gdb));
+        o.u("quantum_ns", self.quantum_ns);
+        o.acc("startup", &p.startup);
+        if let Some(s) = &p.ec_startup {
+            print_ec(&mut o, "ec_startup", s);
+        }
+        if let Some(s) = self.client.take_stats() {
+            print_ec(&mut o, "ec", &s);
+        }
+        o.u("ec.messages_sent", self.client.messages_sent());
+        o.u("ec.reconnects", self.ec.reconnects);
+        o.acc("advance", &p.advance);
+        for (k, c) in ["c1", "c2_10", "c11p"].iter().zip(&p.run_for) {
+            o.acc(&format!("run_for.{k}"), &c.acc);
+            o.u(&format!("run_for.{k}.sim_ns"), c.sim_ns);
+            o.u(&format!("run_for.{k}.events"), c.events);
+        }
+        o.u("run_for.n", p.run_for.iter().map(|c| c.acc.n).sum::<u64>());
+        o.u(
+            "run_for.ns",
+            p.run_for.iter().map(|c| c.acc.ns).sum::<u128>(),
+        );
+        o.hist("run_for.segments", &p.segments);
+        let parts: [(&str, &Acc); 15] = [
+            ("reconnect", &p.reconnect),
+            ("adc_flush", &p.adc_flush),
+            ("set_input_mid", &p.set_input_mid),
+            ("verify_time", &p.verify_time),
+            ("verify_pins", &p.verify_pins),
+            ("poll.pwm", &p.poll_pwm),
+            ("poll.hooks", &p.poll_hooks),
+            ("poll.oe", &p.poll_oe),
+            ("poll.saadc", &p.poll_saadc),
+            ("poll.state", &p.poll_state),
+            ("poll.uart", &p.poll_uart),
+            ("poll.pin_cnf", &p.poll_pin_cnf),
+            ("audit", &p.audit),
+            ("la_read.query", &p.la_read_query),
+            ("la_read.audit", &p.la_read_audit),
+        ];
+        for (k, a) in parts {
+            o.acc(k, a);
+        }
+        o.u("adc_words", p.adc_words);
+        // The advance's time outside the RUN_FORs and the parts above (the
+        // lookahead reads of an audit are inside `audit`).
+        let inside: u128 = p.run_for.iter().map(|c| c.acc.ns).sum::<u128>()
+            + parts[..13].iter().map(|(_, a)| a.ns).sum::<u128>();
+        o.u("advance.other.ns", p.advance.ns.saturating_sub(inside));
+        o.acc("quiet", &p.quiet);
+        o.u("quiet.carried", p.quiet_carried);
+        o.u("quiet.cached", p.quiet_cached);
+        o.u("quiet.read", p.quiet_read);
+        o.u("quiet.promise", p.quiet_promise);
+        o.acc("apply.inputs", &p.apply_inputs);
+        o.acc("apply.trace", &p.apply_trace);
+        o.u("apply.set_now", p.ap_set_now);
+        o.u("apply.queued", p.ap_queued);
+        o.u("apply.adc", p.ap_adc);
+        o.u("apply.noop", p.ap_noop);
+        o.u("run_for_calls", self.run_for_calls);
+        o.u("boundary_edges", self.boundary_edges);
+        o.u("carried_edges", self.carried_edges);
+        o.u("verifications", self.verifications);
+        o.u("la.queries", self.la.stats.queries);
+        o.u("la.reads", self.la.stats.reads);
+        o.u("la.promises", self.la.stats.promises);
+        o.u("la.audits", self.la.stats.audits);
+        o.emit();
+    }
+}
+
 impl Drop for RenodeEngine {
     fn drop(&mut self) {
+        // BB_PROFILE: memory only, before Renode is stopped.
+        if let Some(p) = self.prof.take() {
+            self.print_profile(&p);
+        }
         // ADR-008 Amendment 8: Renode dies before the proxy closes its stub
         // connection, so the stub's listener never accepts a client that
         // waited in its backlog. Then the debugger gets `W00` if it waits
