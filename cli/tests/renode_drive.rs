@@ -1,18 +1,20 @@
 //! `bb run --renode-drive auto|held|run-for` and `bb test`'s run option
-//! `renode_drive` end to end (ADR-003 Amendment 13, held step 1):
+//! `renode_drive` end to end (ADR-003 Amendment 13, held step 1; `auto` is
+//! the default since held step 3b, Amendment 15):
 //!
 //! - the spike at one-cell grants gives the same `nets.csv`, `nets.vcd`
-//!   and whole `events.jsonl` in the `run-for` drive, held and under
-//!   `auto`, and every held run prints the engine's summary line with one
-//!   hold per cell and the single t = 0 hold;
+//!   and whole `events.jsonl` in the `run-for` drive, held, under `auto`
+//!   and with no `--renode-drive` (the default, `auto`), and every held run
+//!   prints the engine's summary line with one hold per cell and the
+//!   single t = 0 hold;
 //! - an explicit `held` at bb's defaults (10 ms grants), or with `--gdb`,
 //!   is refused before any output is written, as is an invalid test knob
 //!   `BB_RENODE_HELD_CHUNK` under `held` and under `auto` on a one-cell
 //!   run; `--elaborate-only` chooses no drive; a held run never leases,
 //!   even with `$BB_RENODE_POOL` set;
 //! - a project's `run.json` records `options.renode_drive: "held"` on a
-//!   held run (a feedback board with `--lookahead off`) and nothing else
-//!   differs from the `run-for` run's;
+//!   held run (a feedback board with `--lookahead off`, under `auto` and
+//!   under the default) and nothing else differs from the `run-for` run's;
 //! - W2 binds the brown-out input `#bor`: `held` is refused before any
 //!   output;
 //! - `bb test`: a case's `renode_drive` reaches its run and its reference.
@@ -25,11 +27,12 @@
 //! committed reference.
 //!
 //! Tiers (ADR-003 Amendment 14): the refusals start no Renode and run in
-//! `cargo-test`. The tests that start Renode (eight runs: the spike's
-//! drives, the project's `run.json`, `bb test`'s runs) are `#[ignore]`d
-//! and run by `make held-equiv` in the nightly tier, because on the 4-CPU
-//! VM of held step 1 they took `cargo-test`'s addition past HG1's 30 s
-//! budget; step 3's HG2 brings the CLI's held runs into `make test`.
+//! `cargo-test`. The tests that start Renode (ten runs since held step
+//! 3b: the spike's drives, the project's `run.json`, `bb test`'s runs) are
+//! `#[ignore]`d and run by `make held-equiv` in the nightly tier, because
+//! on the 4-CPU VM of held step 1 they took `cargo-test`'s addition past
+//! HG1's 30 s budget; step 3's HG2 brings the CLI's held runs into `make
+//! test`.
 //!
 //! Needs Renode and arm-none-eabi-gcc (`BB_REQUIRE_RENODE=1`: fail instead
 //! of skip).
@@ -111,10 +114,11 @@ fn spike(elf: &Path, out: &Path, args: &[&str]) -> Command {
     c
 }
 
-/// The spike's one-cell run in each drive: the same outputs, the held
-/// summary, a fresh Renode whatever the pool (nightly, `make held-equiv`).
+/// The spike's one-cell run in each drive, and with no `--renode-drive`
+/// (the default, `auto`): the same outputs, the held summary, a fresh
+/// Renode whatever the pool (nightly, `make held-equiv`).
 #[test]
-#[ignore = "starts Renode three times; run by `make held-equiv` (nightly)"]
+#[ignore = "starts Renode four times; run by `make held-equiv` (nightly)"]
 fn board_file_drives() {
     if !have_renode() {
         return;
@@ -131,21 +135,26 @@ fn board_file_drives() {
     // A pool that does not exist: a held run never asks it.
     held.env("BB_RENODE_POOL", t.0.join("no-such-pool.sock"));
     let o = run_all(vec![
-        spike(&elf, &d("rf"), &one),
+        spike(
+            &elf,
+            &d("rf"),
+            &[&one[..], &["--renode-drive", "run-for"]].concat(),
+        ),
         held,
         spike(
             &elf,
             &d("auto"),
             &[&one[..], &["--renode-drive", "auto"]].concat(),
         ),
+        spike(&elf, &d("default"), &one),
     ]);
-    for (name, o) in ["rf", "held", "auto"].iter().zip(&o) {
+    for (name, o) in ["rf", "held", "auto", "default"].iter().zip(&o) {
         let (so, se) = text(o);
         assert!(o.status.success(), "{name}: {so}{se}");
     }
     let rf = outputs(&d("rf"));
     let summary = held_summary(1000);
-    for (name, o) in [("held", &o[1]), ("auto", &o[2])] {
+    for (name, o) in [("held", &o[1]), ("auto", &o[2]), ("default", &o[3])] {
         // The whole events.jsonl too: every grant is one cell in both.
         assert!(
             outputs(&d(name)) == rf,
@@ -265,10 +274,10 @@ fn feedback_elf() -> Option<PathBuf> {
     Some(dir.join("build/feedback.elf"))
 }
 
-/// A project's run.json records the held drive, and only it (nightly,
-/// `make held-equiv`).
+/// A project's run.json records the held drive, and only it, under `auto`
+/// and under the default (nightly, `make held-equiv`).
 #[test]
-#[ignore = "starts Renode twice; run by `make held-equiv` (nightly)"]
+#[ignore = "starts Renode three times; run by `make held-equiv` (nightly)"]
 fn project_run_json_names_the_held_drive_only() {
     if !have_renode() {
         return;
@@ -295,28 +304,40 @@ fn project_run_json_names_the_held_drive_only() {
         c
     };
     let o = run_all(vec![
-        run("rf", &[]),
+        run("rf", &["--renode-drive", "run-for"]),
         run("auto", &["--renode-drive", "auto"]),
+        run("default", &[]),
     ]);
     for o in &o {
         let (so, se) = text(o);
         assert!(o.status.success(), "{so}{se}");
     }
-    assert!(
-        text(&o[1]).1.contains(&held_summary(1000)),
-        "{}",
-        text(&o[1]).1
-    );
+    for (name, o) in [("auto", &o[1]), ("default", &o[2])] {
+        assert!(
+            text(o).1.contains(&held_summary(1000)),
+            "{name}: {}",
+            text(o).1
+        );
+        assert!(
+            outputs(&t.0.join("rf")) == outputs(&t.0.join(name)),
+            "{name}"
+        );
+    }
     assert!(!text(&o[0]).1.contains("held drive:"));
-    assert!(outputs(&t.0.join("rf")) == outputs(&t.0.join("auto")));
     let rj = |n: &str| std::fs::read_to_string(t.0.join(n).join("run.json")).unwrap();
-    let (rf, held) = (rj("rf"), rj("auto"));
+    let rf = rj("rf");
     assert!(!rf.contains("renode_drive"), "{rf}");
     // Canonical JSON: the key sorts before renode_quantum_fs.
     let key = "\"renode_drive\":\"held\",";
-    assert_eq!(held.matches(key).count(), 1, "{held}");
-    assert!(held.contains(&format!("{key}\"renode_quantum_fs\"")));
-    assert_eq!(held.replace(key, ""), rf);
+    for name in ["auto", "default"] {
+        let held = rj(name);
+        assert_eq!(held.matches(key).count(), 1, "{name}: {held}");
+        assert!(
+            held.contains(&format!("{key}\"renode_quantum_fs\"")),
+            "{name}"
+        );
+        assert_eq!(held.replace(key, ""), rf, "{name}");
+    }
 }
 
 /// W2 binds the brown-out input #bor (ADR-003 Amendment 13, the static

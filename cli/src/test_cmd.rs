@@ -72,7 +72,9 @@ struct Opts {
     max_quantum: Option<String>,
     renode_quantum: Option<String>,
     /// Renode's drive (ADR-003 Amendment 13), for every run of the case,
-    /// its reference included.
+    /// its reference included. Without it a run names no drive and takes
+    /// `bb run`'s default, `auto` since held step 3 (Amendment 15), so a
+    /// reference runs held where it may.
     renode_drive: Option<String>,
     engine_order: Option<String>,
     lookahead: Option<String>,
@@ -1842,7 +1844,8 @@ max = "0.7V"
     #[test]
     fn renode_drive_run_option() {
         let no_bench = FILE.replace("bench = \"bench.toml\"\n", "");
-        // Without it, no run names a drive (today's argv).
+        // Without it, no run names a drive: every run, the reference
+        // included, takes bb run's default (auto, ADR-003 Amendment 15).
         let tf = parse(&no_bench).unwrap();
         for reference in [false, true] {
             let argv =

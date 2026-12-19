@@ -8,6 +8,7 @@
 #   scripts/bench_gate.sh perf <bb> <out>     make bench-perf: the playback cost gate (idle host,
 #                                             under the measurement lock)
 #   scripts/bench_gate.sh update <bb> <out>   rewrite tests/golden/bench from one-cell references
+#                                             (run-for)
 #   scripts/bench_gate.sh prepare <bb>        only the project copy (pool-equiv)
 #
 # The cases (examples/bench/bench/*.toml):
@@ -289,8 +290,9 @@ do_update() {
   mkdir -p "$OUT" "$GOLD"
   prepare
   for c in "${CASES[@]}"; do
-    # The one-cell reference: --lookahead off on a feedback board; --max-quantum 10us otherwise.
-    run_case "$OUT/$c-ref" "$c" --lookahead off --max-quantum 10us
+    # The one-cell reference: --lookahead off on a feedback board; --max-quantum 10us otherwise; on
+    # the run-for drive, the drive that always made the goldens (ADR-003 decision 13, open point 4).
+    run_case "$OUT/$c-ref" "$c" --lookahead off --max-quantum 10us --renode-drive run-for
     hashes_of "$OUT/$c-ref" > "$GOLD/$c.sha256"
     echo "bench: wrote $GOLD/$c.sha256"
   done

@@ -68,7 +68,7 @@
 #                                         against typ and step (run here too), analog-first on
 #                                         project-step, and project-typ's grants and digital-only nets
 #                                         reported (ADR-014's long grants need them out of the deck)
-#   scripts/dms_home.sh ref <bb> <out>    the one-cell references only (for golden-update)
+#   scripts/dms_home.sh ref <bb> <out>    the one-cell references only (for golden-update, run-for)
 #   scripts/dms_home.sh update <out>      write tests/golden/dms-home from <out>'s references
 #   scripts/dms_home.sh run <bb> <out> <cases...>   only run the named cases at bb's defaults, no checks
 #                                         (make docs-plots draws from them)
@@ -219,9 +219,10 @@ records (a true equivalence: the partitions differ)" nets.csv nets.vcd non-grant
 
 # ADR-014 G3: E3 typ at bb's defaults takes at most TYP_MAX_GRANTS grants (from 270 000) and at least
 # TYP_MIN_GAIN (3) times less simulation time than its one-cell reference, the model change alone (D4
-# at one cell). Here both run beside the gate's other jobs, so this is a sanity bound; the protocol
-# measurement (interleaved, idle host, medians) is make dms-home-g0. The quiet sets bb used are
-# printed (the {devices} grants have no early stop: P is empty, D1).
+# at one cell), on the run-for drive (ref_drive, ADR-003 decision 13: the bound's calibration; held,
+# the gain was 3.3x, Amendment 13). Here both run beside the gate's other jobs, so this is a sanity
+# bound; the protocol measurement (interleaved, idle host, medians) is make dms-home-g0. The quiet
+# sets bb used are printed (the {devices} grants have no early stop: P is empty, D1).
 grants_typ() { # <typ dir> <typ-ref dir>
   local g sd sr
   g=$(grep -c '"type":"grant"' "$1/events.jsonl")
@@ -379,11 +380,21 @@ EOF
   grep -h 'bb run: lookahead' "$out/project-typ.log" | sed 's/^/dms-home:   project-typ: /'
 }
 
+# The references for the goldens (ref mode) run on the run-for drive, the drive that always made
+# them (ADR-003 decision 13, open point 4).
 do_ref() { # <bb> <out> <cases...>
   local bb=$1 out=$2 c jobs=()
   shift 2
-  for c in "$@"; do jobs+=("$out/$c-ref|$c|--lookahead off"); done
+  for c in "$@"; do jobs+=("$out/$c-ref|$c|--lookahead off --renode-drive run-for"); done
   run_jobs "$bb" "${jobs[@]}"
+}
+
+# The gate's one-cell references take bb's default drive (auto since ADR-003 Amendment 15: held),
+# except typ's: it is both typ's golden check and the denominator of ADR-014 G3's gain, which was
+# calibrated on the run-for drive, so it stays there (ADR-003 decision 13, open point 3).
+ref_drive() { # <case>
+  [[ $1 == typ ]] && echo "--renode-drive run-for"
+  return 0
 }
 
 do_gate() { # <bb> <out>
@@ -391,7 +402,7 @@ do_gate() { # <bb> <out>
   boards
   NEG=$out/neg-boards
   neg_boards "$NEG"
-  for c in "${CASES[@]}"; do jobs+=("$out/$c|$c|" "$out/$c-ref|$c|--lookahead off"); done
+  for c in "${CASES[@]}"; do jobs+=("$out/$c|$c|" "$out/$c-ref|$c|--lookahead off $(ref_drive "$c")"); done
   for c in "${NEGS[@]}"; do jobs+=("$out/$c|$c|"); done
   for c in typ step; do
     jobs+=("$out/$c-order|$c|--engine-order analog-first" "$out/$c-q1ms|$c|--max-quantum 1ms")

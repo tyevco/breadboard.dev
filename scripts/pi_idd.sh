@@ -27,7 +27,8 @@
 #               run in nets.csv, nets.vcd and the non-grant records; the references equal the committed
 #               hashes, grants included), --engine-order analog-first byte-identical and a second
 #               default run byte-identical.
-#   scripts/pi_idd.sh update <bb> <out> run the one-cell references and write tests/golden/pi-idd
+#   scripts/pi_idd.sh update <bb> <out> run the one-cell references (run-for) and write
+#                                       tests/golden/pi-idd
 #   scripts/pi_idd.sh prepare <bb>      only the project copies
 set -euo pipefail
 MODE=$1
@@ -200,9 +201,14 @@ EOF
   done
 }
 
+# The references' drive: empty (bb run's default, auto since ADR-003 Amendment 15: held where the run
+# may use it) except in the update mode, which makes the goldens and runs them on the run-for drive
+# (ADR-003 decision 13, open point 4).
+REF_DRIVE=
 do_ref() { # <bb> <out>
   local bb=$1 out=$2 c
-  for c in "${CASES[@]}"; do run_case "$bb" "$out/$c-ref" "$c" --max-quantum 10us --lookahead off & done
+  # shellcheck disable=SC2086
+  for c in "${CASES[@]}"; do run_case "$bb" "$out/$c-ref" "$c" --max-quantum 10us --lookahead off $REF_DRIVE & done
   wait
 }
 
@@ -233,6 +239,7 @@ case $MODE in
     bb=$(realpath "$1"); out=$2
     rm -rf "$out" && mkdir -p "$out"
     prepare "$bb"
+    REF_DRIVE="--renode-drive run-for"
     do_ref "$bb" "$out"
     for c in "${CASES[@]}"; do
       mkdir -p "$GOLD/$c"

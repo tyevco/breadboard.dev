@@ -40,7 +40,9 @@ decision is made. No engine runs in the background between calls, and no
 engine's time ever passes the latest grant ("no engine free-runs",
 `AGENTS.md`). Renode's held drive, for one-cell runs, keeps one `RUN_FOR`
 open across a chunk of cells but holds Renode at every lattice point, so
-its time still stops at each grant (ADR-003 Amendment 13).
+its time still stops at each grant (ADR-003 Amendment 13). `bb run` picks
+it by default for a one-cell run that may use it (`--renode-drive auto`,
+ADR-003 Amendment 15).
 
 ## The lattice
 

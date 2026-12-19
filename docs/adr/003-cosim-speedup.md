@@ -12,14 +12,17 @@
   lattice cell (research option O0b, `docs/research/o0b-results.md`); it
   revisits the rejected alternative "Held-sync Renode drive" for those
   runs only. Later amendments record its steps as implemented: Amendment
-  14 (2026-12-18), held step 1.
+  14 (2026-12-18), held step 1; Amendment 15 (2026-12-18, HG8 recorded
+  2026-12-19), held step 3, whose second commit makes `auto` `bb run`'s
+  default; HG8 measured a saving from that switch, so it is kept.
 - **Amends:** ADR-002 (D2 `t_safe`, D3 grant/order, D4 exchange, D6
   determinism, Amendments 2 and 3) and, with Amendment 13, ADR-010 (the
   `bb-test/0` run options of A5.1). Normative text changes:
   `spec/time-grant.md`, `spec/pin-model.md`, `spec/event-stream.md`
   (schema version 0 → 1); with Amendment 13, `spec/time-grant.md`,
   `spec/project.md` section 6, and `spec/test.md` section 1 with
-  `spec/schema/test.schema.json`.
+  `spec/schema/test.schema.json`; with Amendment 15, the default drive's
+  wording in the same three files.
 - **Parts.** Approval can be given per part:
   - **Part A** (plan steps 1–4): engine-local cost cuts, the lattice, edge
     traces, binding-graph order, the loop cap and a feedback example. Part A
@@ -113,6 +116,18 @@ and the O0b spike (`docs/research/o0b-results.md`).
     system's 2 (24 000), `pi-glue`'s 3 (27 200) and `pi-idd`'s 3 (60 000),
     171 200 cells in all, in place of W1's and W2's 12 references and
     60 000 cells. A narrower rule still needs its own amendment.)*
+    *(2026-12-19, after held step 3: HG8 ran on a 4-CPU VM, not the
+    baseline host, and measured both `make baseline` and `make nightly`
+    shorter with `auto` than on the standing-gate commit, so the switch to
+    `auto` is kept (Amendment 15, "HG8"). HG8 departed from two of its
+    own conditions: a container restart split its session between its two
+    pairs of nightlies (the second pair ran about 6.5 hours later, on
+    another kernel build), and read-only agents of another track ran on
+    the host during four of the six counted `make baseline` rounds and
+    the first pair of nightlies, so the host was not idle for all of it.
+    The session before the restart alone, `make baseline` (N = 3) and the
+    first pair, shows both tiers shorter. Its figures are to be measured
+    again on the baseline host.)*
 
 ## Context
 
@@ -3339,7 +3354,7 @@ once).
 | --- | --- | --- | --- |
 | **HG1** held engine and protocol tests (`cargo-test`, step 1) | the wire format and foreign-response tests (the prototype: `protocol.rs:851`, `:976`); command 7 still refused outside a chunk (`engines/cpu-renode/src/protocol.rs:484-491`); blinky one-cell in both drives at K = 1, 100 and 1000, every edge and grant identical, one registration, `stray == 1`; a small `ec_messages_per_connection` at K = 100 with `registrations == reconnects + 1`; the `nrf_ppi` image one-cell in both drives, byte for byte (the PPI deferral's positive control), and held again at K = 100 with a small reconnect interval; the reset image and the fence (rule 3); the refusals (a longer grant, a fault, a `#bor` pin, `--gdb`, an advance past the run's end, `reconnect()` with a chunk in flight); an engine error in another (mock) engine with a chunk in flight: `Drop` returns within 2 s, Renode is killed, no orphan, no JIT profile is published, the work directory is kept; `Fault::BadHoldAck` with an InvalidCommand, an Error and a wrong id (outputs identical, the log check flags the run) and with a second answer (the log check flags the run; its outputs are not compared) | PR (`make test`, CI job `cargo-test`) | +30 s |
 | **HG2** `make held-equiv-test` (new `make test` step, step 3) | short one-cell runs of the spike, feedback, adc (`--adc-push every`, `--verify every`) and E1 ok-cold in both drives: `nets.csv`, `nets.vcd` and the whole `events.jsonl` identical; each held `renode.log` without an External Control warning or error, and its warning and error lines equal to the `run-for` log's, Renode's `Thread has been woken up` warning allowed; feedback with `--engine-order analog-first`; the spike at `--renode-quantum 20us --max-quantum 20us`; one held run with an empty `BB_CACHE_DIR`, which leaves exactly one JIT profile; the selection: the spike's and feedback's one-cell references with `--renode-drive auto` (and, after the switch, with no `--renode-drive`) have `run.json` `options.renode_drive` `"held"` and a held summary *(Amendment 14: these are board files, which write no `run.json`; the check reads their held summary, and `run.json` on a project's one-cell reference, E1 ok-cold)* with holds = `t_end / L`, `stray == 1` and `registrations == reconnects + 1`, and the spike's default run (10 ms grants) under `auto` has no `renode_drive` key and no held summary; W1 and W2 (both bind `#bor`): `auto` picks `run-for` (no `renode_drive` key, the stderr reason) and explicit `held` is refused before any output | PR; nightly if the switch is not taken | +30 s |
-| **HG3** `make ec-reconnect`'s held legs (step 3) | adc and feedback held at K = 1000 and K = 100 with `BB_RENODE_EC_MESSAGES=2000`, against the committed hashes, each with `registrations == reconnects + 1` and `stray == 1`; one `run-for` leg (feedback), so the `RUN_FOR` reconnect path stays in the PR tier | PR; nightly if the switch is not taken | +20 s, net of the legs' own held saving |
+| **HG3** `make ec-reconnect`'s held legs (step 3) | adc and feedback held at K = 1000 and K = 100 with `BB_RENODE_EC_MESSAGES=2000`, against the committed hashes, each with `registrations == reconnects + 1` and `stray == 1`; one `run-for` leg (feedback), so the `RUN_FOR` reconnect path stays in the PR tier *(Amendment 15: and, since the step's review, an ADC `run-for` leg, which keeps the ADC half of ADR-004 Amendment 8's gate on the `RUN_FOR` drive)* | PR; nightly if the switch is not taken | +20 s, net of the legs' own held saving |
 | **HG4** `make held-equiv` (step 1, nightly from step 1) | every committed one-cell reference that is eligible, with `--renode-drive held`, against every line of its `RUN_FOR`-made golden (the whole `events.jsonl` where the golden has it); where a golden has no `events.jsonl` line or there is no golden (the spike's and feedback-open's one-cell runs, the bench legs, the nrf-pwm, device-smoke and multi-producer references), a `run-for` run of the same arguments, whole files; the log check on every held run; every run it counts as held prints the held summary with holds = `t_end / L` and has `run.json` `options.renode_drive` `"held"`, and a run without them fails the gate *(Amendment 14: `run.json` on a project run, where it is required; a board file writes none, and its held summary is the record)*; each E2 and E3 case holds at least one UART log record (the UARTE's PPI path ran); `--verify every` on adc; 10-run determinism of feedback, E1 ok-cold and E3 step, five in parallel, one hash per file and equal to the `run-for` run; K = 1 and K = 10 000 on the spike and feedback; E3 step held at K = 100 with `BB_RENODE_EC_MESSAGES=2000`, against its golden; E3 typ held, run by HG4 itself (its reference in `make dms-home` stays `run-for`, open point 3); the W1 and W2 checks of HG2 at full length. After the switch it may take a reference that the same night's gates ran held (their `run.json` names the drive). Green on two `make nightly` runs before step 3 | nightly (`NIGHTLY_STEPS`, `Makefile:1747`; `nightly.yml`) | at most 10 min on the baseline host |
 | **HG5** G5-held (`engines/cpu-renode/tests/pool.rs`), only with held leases (open point 2) | on one 1-slot pool: a fresh held run, two held leases, then a `run-for` lease, every edge equal to the fresh `RUN_FOR` reference, leases 3 kept 3 discarded 0, no leaked listener, `stray == 1` on the held leases; a held lease dropped mid-chunk with a hold open and no `end_of_run` (the kernel's early return): the drop returns in under 2 s, the process is discarded and the next lease has a new pid and equals fresh; the same with an engine error mid-chunk; a held lease at K = 100 with a small reconnect interval, `registrations == reconnects + 1` | PR (`cargo-test`) | with HG1, recorded by its step |
 | **HG6** G4-held (`make pool-equiv`), only with held leases | a held twin listed right after each one-cell configuration's `run-for` twin (spike 10 µs, feedback off, the polling firmware off, the adc reference, nrf-feedback off, nrf-saadc ref, dms-rail ref, a new E3 step reference), so the alternating rounds give `RUN_FOR` then held and held then `RUN_FOR` on one process; the held `ec-reconnect` runs of feedback and adc at K = 100 side by side; every pooled run leased and byte-identical to its fresh twin and to the committed hashes; `discarded == 0`; `--max-runs 1000`, so the one slot is not recycled after 100 leases. No held twin for W1 and W2 (`#bor`) | full gate (local) | recorded |
@@ -3770,3 +3785,517 @@ baseline host (AGENTS.md, "Runtime baseline (H0)"):
 
 Every figure is to be measured again on the baseline host, under the
 lock, before step 3's HG8.
+
+### Amendment 15: held step 3 (the standing gate and the default `auto`) as implemented (2026-12-18; HG8, the decision and the review 2026-12-19)
+
+**Status:** Accepted with held step 3 under decision 13, on the branch
+`p2/held` (worktree `~/src/bb-held`). It records both commits of Amendment
+13's step 3 (see its "Implementation plan"): step 3a (`b7af5fb`), the
+standing gate with the default still `run-for`, and step 3b (`e65a0bb`,
+made on the branch `p2/held-auto` in the worktree `~/src/bb-held-auto`),
+the switch of `bb run`'s default to `auto`. It also records HG4's
+precondition for step 3 and HG8, which decision 13 put between the two
+commits: the switch is kept only if `make baseline` or `make nightly` is
+shorter with `auto` than on step 3a, on one host under the lock. HG8 ran
+on 2026-12-18 and 2026-12-19 and measured both shorter (below, "HG8"), so
+the switch is kept: `p2/held` was fast-forwarded from step 3a to step 3b,
+and HG2 and HG3 stay in `make test`. HG8 ran on a 4-CPU VM, not on the
+baseline host, and a container restart split its session between its two
+pairs of nightlies; every figure here is to be measured again on the
+baseline host (below, "What remains for the baseline host"). The step's
+review then added the ADC board's `run-for` leg to HG3 and ran, on the
+same VM, the full gates whose one-cell runs the switch moved to the held
+drive (below, "After the review").
+
+**HG4's precondition** (Amendment 13, "Gates": HG4 "green on two `make
+nightly` runs before step 3"). `make nightly` passed twice at `aeeaa39`,
+the commit step 3a starts from, on the same 4-CPU VM on 2026-12-18, in
+42 min 54 s and 43 min 56 s (its step times sum to 2 574.6 s and
+2 636.3 s), every step returning 0: `nightly-fresh` 822.7 and 779.6 s,
+`ec-long` 133.5 and 139.7 s, `ngspice-stall` 60.0 and 54.2 s, `dms-home`
+199.7 and 209.2 s, `dms-vsense` 872.9 and 926.8 s, `held-equiv` 448.1 and
+486.1 s (HG4, under its 10 minutes) and `inspect-api` 37.7 and 40.7 s
+(load 0.6-14, as recorded with step 3a).
+
+**Step 3a, the standing gate** (`b7af5fb`).
+
+- **HG2, `make held-equiv-test`**, a new `make test` step right after
+  `ec-reconnect`: the `test` case set of `scripts/held_equiv.sh` (which now
+  takes `full`, `test` or `ec`), checked by `scripts/check_held_equiv.py`,
+  every Renode fresh, 4 at a time. The spike (60 ms, and at
+  `--renode-quantum 20us --max-quantum 20us`), feedback (110 ms: the PB0
+  rise and fall; held also with `--engine-order analog-first`), adc (60 ms,
+  `--adc-push every --verify every`) and E1 ok-cold (40 ms) held, each
+  against a `run-for` run of the same arguments (its twin): `nets.csv`,
+  `nets.vcd` and the whole `events.jsonl` identical, the held summary, each
+  held `renode.log` without an External Control line and with its twin's
+  warning set. One held run with an empty `BB_CACHE_DIR` leaves exactly one
+  JIT startup profile (the flag `jit`). The selection: the spike's,
+  feedback's and E1 ok-cold's one-cell runs under `auto` are held (the drive
+  kind `auto-held`; E1's `run.json` names the drive, the board files' held
+  summary is their record, Amendment 14 departure 7) and equal their twins;
+  the spike's default run under `auto` is `run-for` and gives its golden,
+  and `held` is refused there; W1 and W2 (`#bor`, 2 ms each) run `run-for`
+  under `auto` with its reason and no `run.json` key, and `held` is refused
+  before any output.
+- **HG3, `make ec-reconnect`**, now the `ec` case set: adc and feedback held
+  at K = 1000 and K = 100 with `BB_RENODE_EC_MESSAGES=2000`, and feedback
+  `run-for`, each against every line of its committed hashes, the whole
+  `events.jsonl` included (the recipe before step 3a left it out; all five
+  legs give it), each held leg with registrations = reconnects + 1, one
+  t = 0 hold, and the engine's reconnect count equal to the summary's (the
+  flag `reconnect` reads the engine's line on every drive). *(After the
+  review, the ADC board's `run-for` leg as well: below, "After the
+  review".)*
+- **Choices** that Amendment 13 left open:
+  1. HG2's runs are short, and no golden exists at their lengths, so each
+     held run is compared with its `run-for` twin, and the selection uses
+     the same short runs, not the full references (`make held-equiv` keeps
+     the full references against their goldens, nightly).
+  2. E1, W1 and W2 run on the committed projects with `--image`, as `bb
+     test` does, so `make test` prepares no project copy for HG2.
+  3. `ec-reconnect`'s `run-for` leg (since the review, both of them)
+     starts Renode fresh, like its held legs, instead of leasing: the
+     reconnect of a leased Renode stays covered by `ec_exposure` in
+     `cargo-test` (ADR-015 Amendment 2).
+  4. `held_equiv.sh` orders its runs longest first, counting a `run-for`
+     run as three times its cells (the full set's order changes, not its
+     cases).
+- **Measured** on a 4-CPU VM, not the baseline host, at aeeaa39's `bb` (step
+  3a changed no code), under the lock, N = 3 interleaved with alternating
+  order after an uncounted warm-up round, medians, on a warm 5-slot pool
+  as `make test` runs them (load 2.4-5.4 before each run, the previous
+  run's own tail): `held-equiv-test` 24.9 s (24.8, 24.9, 25.7 s) against
+  its +30 s; `ec-reconnect` 43.4 s against 46.8 s for the two `run-for`
+  legs before (42.0, 43.4, 44.3 s against 46.6, 46.8, 47.9 s), -3.4 s net
+  against its +20 s; step 3a adds +21.5 s to `make test`. A green pooled
+  `make test` of 665 s (load 1.0 at its start); `make held-equiv` PASS in
+  7 min 53 s after the shared scripts' change.
+
+**Step 3b, the default `auto`** (`e65a0bb`).
+
+- **The CLI.** `bb run --renode-drive` defaults to `auto`
+  (`cli/src/main.rs`: the parser's default, the usage, the module and
+  `DriveChoice` comments, and the unit test of the default). `bb test`
+  passes `--renode-drive` only for a case that sets `renode_drive`, so a
+  case without it takes `bb run`'s default, its reference included
+  (`cli/src/test_cmd.rs`, comments only). No engine code changed; the
+  engine's refusal remedies already name `auto`.
+- **`spec/`.** `spec/test.md` section 1 (the reference without
+  `renode_drive` takes `bb run`'s default), `spec/project.md` section 6
+  (`options.renode_drive` also on a run that `auto` drives held) and
+  `spec/time-grant.md` (the header, the held drive in the free-run rule and
+  the reset fence's sentence name the default). Amendment 13 listed these
+  files for step 1 only; the default's wording is this step's.
+- **The pins** (decision 13, open points 2 to 4). The Makefile's
+  `DRIVE_RUN_FOR` (`--renode-drive run-for`), or the same flag in a script,
+  on:
+  - the gain gates' one-cell sides: `make perf` (both of its sides,
+    because `scripts/perf.sh` takes one argument list; its B, 10 ms grants,
+    is `run-for` under `auto` too), `make lookahead-perf`'s two A sides,
+    `cost-table-runs` and every `cost-table-*` target's A sides, `make
+    dms-home`'s `typ` reference (its golden check and the denominator of
+    ADR-014 G3's gain; `step`, `worst` and `park` run their references
+    under the default, held) and `make dms-home-g0`'s one-cell case `d4`
+    (its `base` case runs an older `bb`, which has only the `RUN_FOR`
+    drive);
+  - the golden regeneration: `golden-update`'s `-ref` targets
+    (`feedback-ref`, `feedback-open-ref`, `adc-ref`, `adc-open-ref`,
+    `adc-kicad-ref`, `nrf-feedback-ref`), the `ref` modes of
+    `scripts/dms_rail.sh`, `dms_e1_system.sh`, `dms_vsense.sh`,
+    `dms_home.sh`, `dms_w1.sh` and `dms_w2.sh` (which the `*-update`
+    targets run; a `REF_DRIVE` set only in that mode, so each gate's own
+    references keep the default) and the `update` modes of
+    `scripts/nrf_saadc_board.sh`, `pi_glue.sh`, `pi_idd.sh` and
+    `bench_gate.sh`;
+  - `make pool-equiv`'s twelve one-cell configurations, since every pooled
+    run must be leased and a held run never leases. That includes the
+    four whose boards bind `#bor` (`dms-e1-system-ref`, `pi-idd-duty-ref`,
+    `dms-w1-ref`, `dms-w2-old-ref`), which `auto` keeps on `run-for`
+    anyway, so the list does not depend on the brown-out clause.
+- **Not pinned**, because they do not compare a gain with a `run-for`
+  calibration, make a golden or require a lease: `make held-perf` and
+  `cost-table-held` (both drives named); `startup-perf`, `pool-perf`,
+  `jit-profile-stress`, `ngspice-stall`, `bench-perf`, `pi-oe-cost` and
+  `pi-idd-cost`, whose runs are not one-cell by their options (so `auto`
+  drives them `run-for`); `lookahead-startup` and `nrf-costs`, engine tests
+  that start no `bb run`; and `make bb-test-cost`, which compares `bb test`
+  with the scripts it replaced, both under the default. The equivalence
+  gates that compare against a committed one-cell golden (`make partition`,
+  `feedback-open`, `lookahead-inert`, `lookahead-equiv`, `adc-equiv`, and
+  every gate's eligible reference) now run their one-cell runs held and so
+  compare a held run with a `run-for`-made golden, as Amendment 13,
+  "Gates", says.
+  `make ec-long`'s 1 500 ms reference runs held under the default too, so
+  it now gates the held drive's reconnect at the production threshold (9
+  reconnects in HG8's nightlies) and no longer the `RUN_FOR` drive's. The
+  `RUN_FOR` reconnect stays gated by `make ec-reconnect`'s `run-for` legs,
+  every 2 000 messages, in the PR tier, and at the production threshold
+  on the nRF52840 by `make dms-home`'s `typ` reference (8 reconnects,
+  nightly). At this commit that `run-for` leg was feedback's alone (GPIO
+  `SET_STATE`), so the ADC board's sampled input and its host port's
+  timed inputs across a `RUN_FOR` reconnect, the ADC half of ADR-004
+  Amendment 8's gate, were no longer gated anywhere; the review restored
+  them in `make ec-reconnect` (below, "After the review"). No gate runs
+  the ADC board on `RUN_FOR` at the production threshold any more.
+- **HG2's selection without `--renode-drive`.** Five runs join the `test`
+  set, with two new drive kinds in `scripts/check_held_equiv.py`:
+  `default-held` (no `--renode-drive`, checked as `auto-held`) for the
+  spike's, feedback's and E1 ok-cold's one-cell runs, each against its
+  twin, and `default` (checked as `auto`) for the spike's default run,
+  against its golden with no `auto` line, and for W1, with `auto`'s reason.
+  Amendment 13 names only the spike's and feedback's references; the
+  spike's default run and W1 cover the default's other two outcomes (not
+  one-cell, and a brown-out input). The manifest now refuses an unknown
+  drive kind. Negative controls, on a copy of a real run's outputs: a
+  `run-for` run listed as `default-held` fails (no held summary), a held
+  run listed as `default` fails (a held summary on it), and a misspelt kind
+  stops the check.
+- **The CLI's end-to-end drive tests** (`cli/tests/renode_drive.rs`, the
+  ignored tests that `make held-equiv` runs first). Their `run-for` runs
+  relied on the default and failed `make held-equiv` on this step's first
+  run; they now pass `--renode-drive run-for`, and the spike's one-cell
+  test and the project's `run.json` test gain a run with no
+  `--renode-drive`, which must be held, equal to the `run-for` run, and,
+  on the project, name the drive in `run.json` (ten Renode starts, against
+  eight).
+- **The documents.** The README (HG2's item, and the held drive's rows,
+  HG7, which held step 1 measured and no commit had written: from that
+  run's `make cost-table-held`, on the 4-CPU VM, beside the table's rows
+  from the development machine and labelled so), the site (the CLI
+  reference, the co-simulation, determinism, outputs and performance
+  pages, the testing guide) and AGENTS.md (the status bullet, invariant 3,
+  the new-board rule, the command table's rows and the O0b 3 budget row).
+- **`make measure-lock-test`'s race**, found by this step's first `make
+  test` and fixed here: the test polled the lock with an outside `flock -n`
+  while its holder started, and a holder whose own `flock -n` fell in that
+  instant was refused (exit 75), so the test failed about once in ten runs
+  right after a pool's start. It now waits for the holder's owner line and
+  only then checks from outside that the lock is held; its negative
+  control (a helper that never takes the lock) still fails it.
+
+**Measured** on the same 4-CPU VM, not the baseline host:
+
+- **HG2's addition**: step 3a's `test` set (21 runs, its own scripts on
+  `p2/held`) against step 3b's (26 runs), both with step 3b's `bb`, every
+  Renode fresh, N = 3 interleaved with alternating order after an
+  uncounted warm-up round, medians, under the lock (load 5.8-7.2 before
+  each run, the previous run's own tail): 22.9 s (22.9, 24.5, 22.6 s)
+  against 25.8 s (25.8, 25.6, 28.7 s), so the five runs without
+  `--renode-drive` add +2.9 s. HG2 is 25.8 s against its +30 s, and step
+  3's new checks add +24.4 s to `make test` (step 3a's +21.5 s and these)
+  against the O0b 3 row's +50 s, before the switch's own saving.
+- **`make test`** green, pooled, in 617 s (load 0.9 at its start), against
+  step 3a's green 665 s (load 1.0). One run on each side, so not HG8's
+  measurement; the steps whose one-cell references now run held were
+  shorter (nrf-feedback 9.4 s against 24.9 s, adc-kicad 19.8 s against
+  29.1 s, device-smoke 14.8 s against 18.6 s, nrf-saadc-model 15.1 s
+  against 17.2 s), and the step times sum to 611.8 s against 659.9 s.
+  The two `make test` runs before it failed, neither from the switch:
+  `measure-lock-test`'s race (fixed above), and once `cargo-test`'s
+  `engines/cpu-renode/tests/console.rs` (`batches_errors_clear_and_log`:
+  the output of a `Clear` batch lacked the disposed machine's log line, at
+  load 12-15; it passed alone three times and in the green run; not
+  investigated further here).
+- **`make held-equiv`** (the full set, with the CLI's end-to-end drive
+  tests first) PASS in 8 min 0 s (121 runs, 76 held; load 6.1 at its
+  start).
+- **`make inspect-api`** PASS in 31.0 s: its four `--gdb --inspect` runs on
+  E1 take the `run-for` drive under the default, each with `auto`'s line
+  ("--gdb keeps the run-for drive").
+- **`make dms-rail`** (E1's full gate, pooled) PASS in 57.6 s: its four
+  one-cell references (`--max-quantum 10us`, no `--renode-drive`) ran held
+  (each log has the held summary, 12 000 holds in 12 chunks, and the line
+  that a held run starts Renode fresh) and equal every line of their
+  committed hashes, the whole `events.jsonl` included. `make dms-rail-test`
+  runs no reference (its cases compare with the committed hashes), so this
+  is the spot check; in `make test` the references of nrf-feedback,
+  nrf-saadc-model, adc-kicad, nrf-pwm-model, device-smoke and
+  multi-producer run held the same way.
+- **The CI jobs' equivalence gates** (`make partition`, `feedback-open`,
+  `lookahead-inert`, `lookahead-equiv` and `adc-equiv`, pooled) PASS in
+  2 min 0 s, their one-cell runs held (the spike's and feedback-open's
+  10 µs runs, feedback's and the polling firmware's `--lookahead off`,
+  the no-plugin run, the ADC references) against the committed one-cell
+  hashes; `make gdb` PASS in 5 min 10 s, its `--gdb` runs on `run-for`
+  under the default.
+- **`make golden-update`** (which runs `dms-rail-update` and
+  `dms-vsense-update`) in 12 min 44 s: no run in it printed a held summary,
+  and every golden it rewrote is byte for byte the committed one (`git
+  status` clean under `tests/`), so the pinned regeneration reproduces the
+  goldens the `RUN_FOR` drive always made.
+
+**HG8, the switch measured** (2026-12-18 19:50 UTC to 2026-12-19 06:23
+UTC; Amendment 13, "Gates").
+
+- **Host and setup.** A 4-CPU VM (4 CPUs, 15.7 GiB, an Intel Xeon
+  processor at 2.30 GHz, the worktrees on ext4), not the baseline host
+  (AGENTS.md, "Runtime baseline (H0)"). One driver held the host
+  measurement lock for the whole session (`scripts/measure_lock.sh`), so
+  every run, and the measurement targets inside `make nightly`, ran under
+  it. Step 3a ran in `~/src/bb-held` at `b7af5fb` and step 3b in
+  `~/src/bb-held-auto` at `e65a0bb`, each with its own target directory,
+  both clean before and after. `make baseline` ran pooled, as `make
+  check` does by default, and `make nightly` as it always runs (its
+  `nightly-fresh` with `POOL=0`). Before every run the driver waited
+  until no Renode and no `bb` process was left and the 1-minute load was
+  at most 0.5 (99-180 s after a run), and it sampled the load average
+  every 30 s for the whole session. Every run passed, and none was
+  repeated except the one the restart killed.
+- **The restart.** A container restart at about 22:53 UTC killed the
+  session during step 3a's second `make nightly`, in `nightly-fresh`'s
+  36th of 37 steps (`limits-test`), with no result. The session resumed
+  at 05:15 UTC on the same host class with another kernel build
+  (6.18.44-fc-v3140, against 6.18.44-fc-v2836 before), checked that
+  neither worktree needed a build (`make firmware bb` and `cargo test
+  --workspace --no-run` compiled no crate on either side), and ran that
+  nightly again, then step 3b's second. So the `make baseline` rounds and
+  the first pair of nightlies ran before the restart and the second pair
+  about 6.5 hours later, each pair back to back. HG8 asks for every
+  compared figure in one session on one host; the restart departs from
+  that between the two pairs only, so each pair below is a comparison of
+  its own.
+- **Other work on the host.** From about 20:39 to 22:45 UTC read-only
+  review agents of another track ran short Python checks on the host (no
+  builds). The window covers step 3b's second and third `make baseline`
+  rounds, step 3a's second and third, both nightlies of the first pair
+  and the first minute of the killed nightly. The load log cannot tell
+  their load from the runs' own; the 1-minute load during step 3a's
+  slowest round (median 5.07, mean 10.08, maximum 41.66) lies within the
+  range of the other counted rounds.
+
+**`make baseline` (`make check`, pooled).** Each side's own `make
+baseline BASELINE_N=1 BASELINE_WARMUP=0`: one uncounted warm-up on each
+side (3a, then 3b), then N = 3 rounds with the order alternating (3a 3b,
+3b 3a, 3a 3b). The load average before each run (1, 5 and 15 minutes):
+
+| Run | Step 3a (`run-for`) | Step 3b (`auto`) |
+| --- | --- | --- |
+| Warm-up (uncounted) | 588.5 s (0.04 1.33 3.73) | 602.1 s (0.50 3.74 5.24) |
+| Round 1 | 623.5 s (0.47 3.94 6.04) | 603.5 s (0.49 3.74 5.97) |
+| Round 2 | 664.4 s (0.50 4.07 6.51) | 609.9 s (0.47 3.86 6.20) |
+| Round 3 | 619.4 s (0.48 4.02 6.70) | 612.0 s (0.48 3.88 6.59) |
+| Median | **623.5 s** (10 min 24 s; spread 45.0 s) | **609.9 s** (10 min 10 s; spread 8.5 s) |
+
+Step 3b is 13.6 s (2.2 %) shorter by the medians, and shorter in every
+round (by 20.0, 54.5 and 7.4 s). The uncounted warm-ups went the other
+way, by 13.6 s; step 3a's was the session's first run, the only `make
+baseline` run that did not follow another run (a 1-minute load of 0.04
+before it). During the counted rounds the 1-minute load, mostly the
+runs' own, had medians of 4.8-5.4, means of 8.5-10.1 and maxima of 29-44.
+`fmt-check`, `clippy` and the up-to-date builds take 5.7-7.2 s of each
+run; the rest is `make test`. Its steps, medians of the three counted
+rounds, step 3a against step 3b:
+
+- the three steps whose one-cell references run held under `auto`:
+  `nrf-feedback` 21.6 s against 10.8 s, `device-smoke` 19.0 s against
+  12.6 s and `adc-kicad` 26.7 s against 21.1 s, 22.8 s shorter together,
+  and shorter in every round;
+- `multi-producer` 12.4 s against 10.3 s, `cargo-test` 202.2 s against
+  197.0 s;
+- HG2, `held-equiv-test`, 22.2 s against 26.9 s (+4.7 s: step 3b's set
+  has five more runs, 26 against 21); HG3, `ec-reconnect`, 41.9 s against
+  38.9 s;
+- `packages` 9.9 s against 11.6 s, `dms-vsense-test` 15.2 s against
+  16.6 s, `gdb-test` 49.3 s against 50.5 s;
+- every other step within 1 s. The step medians sum to 626.2 s against
+  602.0 s (-24.2 s).
+
+**`make nightly`**, twice on each side, as two pairs, each pair step 3a
+then step 3b, back to back. Every step of every run returned 0. The load
+average before each run (1, 5 and 15 minutes), and the 1-minute load
+inside it (median, mean, maximum):
+
+| Run (UTC) | Wall | Load before | Load inside |
+| --- | --- | --- | --- |
+| 3a, pair 1 (21:27-22:09) | 2 507.7 s | 0.50 4.20 6.81 | 7.37, 8.10, 36.65 |
+| 3b, pair 1 (22:12-22:41) | 1 748.8 s | 0.50 5.15 6.89 | 7.79, 9.25, 47.65 |
+| 3a, pair 2 (05:15-05:51) | 2 109.0 s | 0.15 2.77 3.32 | 8.02, 8.27, 36.98 |
+| 3b, pair 2 (05:53-06:20) | 1 617.4 s | 0.50 5.06 6.60 | 8.10, 8.47, 32.35 |
+
+Step 3b is 758.9 s (30.3 %) shorter in the first pair and 491.6 s
+(23.3 %) in the second. The medians of the two runs are 2 308.3 s (38 min
+28 s; spread 398.7 s) for step 3a and 1 683.1 s (28 min 3 s; spread
+131.4 s) for step 3b, 625.2 s (27.1 %) apart, and every step 3b run is
+shorter than every step 3a run, by at least 360.2 s (17.1 %; step 3b's
+first against step 3a's second). The steps, step 3a against step 3b:
+
+| Step | Pair 1 | Pair 2 |
+| --- | --- | --- |
+| `nightly-fresh` | 762.9 s, 710.9 s (-52.0 s) | 688.9 s, 630.5 s (-58.4 s) |
+| `ec-long` | 126.3 s, 72.3 s (-54.0 s) | 95.2 s, 70.1 s (-25.1 s) |
+| `ngspice-stall` | 55.2 s, 48.3 s (-6.9 s) | 47.5 s, 47.8 s (+0.3 s) |
+| `dms-home` | 218.6 s, 114.2 s (-104.4 s) | 159.0 s, 110.5 s (-48.5 s) |
+| `dms-vsense` | 825.3 s, 406.6 s (-418.7 s) | 711.2 s, 372.8 s (-338.4 s) |
+| `held-equiv` | 481.2 s, 369.8 s (-111.4 s) | 376.9 s, 361.0 s (-15.9 s) |
+| `inspect-api` | 38.1 s, 26.6 s (-11.5 s) | 30.3 s, 24.6 s (-5.7 s) |
+
+Inside `nightly-fresh` (`make test POOL=0`), whose step times sum to
+762.7 s against 710.8 s and 688.9 s against 630.1 s: `adc-kicad` -11.3 s
+and -9.6 s, `nrf-feedback` -9.1 s and -10.9 s, `device-smoke` -7.9 s and
+-6.1 s; HG2 22.7 s against 25.3 s and 21.4 s against 23.1 s; HG3 37.1 s
+against 34.6 s and 33.9 s against 31.4 s. `make dms-home` saved more than
+Amendment 13 expected ("Budget"), although its `typ` reference, its
+longest job, stays `run-for`: its `step`, `worst` and `park` references
+now run held. `make held-equiv` (HG4) took 361.0-481.2 s, under its 10
+minutes. The killed run (step 3a's second nightly, first try, started at
+22:43:51 UTC at a load of 0.47 5.13 7.18) took 608.2 s for the 35 steps
+of `nightly-fresh` it finished, which took 754.2 s and 681.5 s in step
+3a's two complete nightlies and 703.5 s and 623.2 s in step 3b's; it ran
+almost entirely after the review agents had stopped. The variance between
+runs on this VM is large, so these runs cannot tell whether the review
+agents or the restart made the first pair slower than the second. Each
+pair shows step 3b shorter either way.
+
+**The decision.** Decision 13 keeps the switch if at least one of the two
+tiers is shorter with `auto`. Both are. `make nightly` is clearly
+shorter: by 23-30 % in each pair, and every run with `auto` is shorter
+than every run without it. `make baseline` is only slightly shorter:
+13.6 s by the medians and in every round, but inside step 3a's 45.0 s
+spread, with the uncounted warm-ups 13.6 s the other way, and below the
+20-30 s that Amendment 13 estimated ("Budget"). The three `make test`
+steps whose references switched to held support it (22.8 s together, in
+every round and in both pairs' `nightly-fresh`). The decision therefore
+rests on the nightly tier, whose saving is mostly `make dms-vsense`'s
+references (338-419 s), `make dms-home` (49-104 s), `nightly-fresh`
+(52-58 s) and `make ec-long` (25-54 s). Step 3b is kept: `p2/held` was
+fast-forwarded from `b7af5fb` to `e65a0bb` (`git merge --ff-only
+p2/held-auto`), `bb run`'s default drive is `auto`, and HG2 and HG3 stay
+in `make test`, in the PR tier, as decision 13 point 8 has them.
+
+**After the review** (2026-12-19). The review of step 3 found four
+things: the `make ec-long` sentence under "Not pinned" overstated what
+still gates the `RUN_FOR` reconnect (corrected there, and in AGENTS.md's
+`make ec-long` row); the README and the testing guide said that every
+run of HG2's selection is repeated without `--renode-drive`, where five
+are (both now name the five); decision 13's note and AGENTS.md's status
+bullet reported HG8 without its two departures (both now name them); and
+"Not run" left out the gates and measurements whose runs step 3b changed
+(below). On `p2/held`:
+
+- **HG3 gains the ADC board's `run-for` leg** (`scripts/held_equiv.sh`'s
+  `ec` set, `adc-runfor`): the ADC board's one-cell reference
+  (`--lookahead off --adc-push every`) on the `RUN_FOR` drive with a
+  reconnect every 2 000 messages (86 reconnects), against every line of
+  `tests/golden/adc/outputs.sha256`, the whole `events.jsonl` included,
+  fresh like the other legs. So ADR-004 Amendment 8's gate runs whole on
+  the `RUN_FOR` drive again (the sampled ADC input and the host port's
+  timed inputs across a reconnect, beside feedback's GPIO input), next to
+  its held legs: six fresh Renodes, 4 at a time. The `RUN_FOR` drive
+  stays the drive of every run that is not one cell, of the gain gates'
+  one-cell sides, of `--gdb` and of the brown-out boards, so its
+  reconnect keeps its PR-tier gate on both boards. Amendment 13's HG3 has
+  one `run-for` leg (feedback); this leg is a superset of it. Measured on
+  the same 4-CPU VM, not the baseline host, at this commit's `bb` (step
+  3b's code), under the lock, every Renode fresh: `make ec-reconnect`
+  without the leg (the five legs, selected by `HELD_EQUIV_ONLY`) against
+  with it, N = 3 rounds in alternating order after an uncounted warm-up
+  round (A, B), medians, each run started once no Renode or `bb` was
+  left and the 1-minute load was at most 0.5 (0.47-0.49 before the
+  counted runs): 33.3 s (32.5, 33.3, 34.6 s) against 46.7 s (47.5, 44.4,
+  46.7 s), so the leg adds +13.4 s; every run with it passed. The two
+  `run-for` legs now run side by side as the longest jobs, each about
+  45 s. HG3 is therefore +10.0 s net (step 3a's -3.4 s against the two
+  `run-for` legs it replaced, plus this leg), under its +20 s, and step
+  3's checks add +37.8 s to `make test` (step 3a's +21.5 s, step 3b's
+  +2.9 s and this leg's +13.4 s) against the O0b 3 row's +50 s, before
+  the switch's own saving. The figures of separate sessions are added
+  here, not compared: the five legs took 43.4 s in step 3a's measurement
+  (load 2.4-5.4) and 33.3 s in this one.
+- **The full gates whose one-cell runs now run held** ran on the same VM
+  at `b76f3a3` (step 3b's code; this commit changes only scripts and
+  documents), one after another with nothing else on the host (1-minute
+  load 0.0-3.2 before each), pooled as each target runs:
+  - `make dms-home-project` PASS in 1 min 42 s: `project-step-ref` and
+    `project-typ-ref` held (4 500 and 270 000 holds, the latter with 8
+    reconnects), each equal to its committed hashes, every line, and
+    each default run equal to its reference except grant records;
+  - `make bench-gate` PASS in 1 min 2 s: its seven `--max-quantum 10us`
+    legs held, each equal to its default run, which equals the committed
+    one-cell reference;
+  - `make assert-gate` PASS in 3 min 19 s: E1's four one-cell references
+    (`--max-quantum 10us`) and E2's `s50` and `sag` every-lattice-point
+    references held, each with the same assert records and every
+    non-grant record, `nets.csv` and `nets.vcd` as its default run;
+  - `make bb-test-gate` in 6 min 57 s, parts 1 to 4 PASS:
+    `tests/bb-test/semantics.toml`'s three `reference = true` cases with
+    their references held (and the `feedback-one-cell` case itself,
+    which runs at `--lookahead off`), equivalence and consistency as
+    before, the negative controls, G9, and ten runs of each dms-* test
+    file with `test.json` byte-identical. Part 5, the JUnit reporter
+    check, failed to start: the VM has the `docker` client but no running
+    container engine (Amendment 14 lists the check as not run).
+
+  When their milestones measured them (AGENTS.md's milestone table),
+  with every reference on `RUN_FOR` and beside other tracks at loads up
+  to 60, these four took 9 min (`dms-home-project`, R1), 6.5 min
+  (`bench-gate`, B1), 24 min (`assert-gate`, B2) and 14 min
+  (`bb-test-gate`, B3); the times here are not a comparison with those.
+- **`make perf` and `make lookahead-perf`**, each under the lock right
+  after the other, at a 1-minute load of 0.16 and 0.50 before each, as a
+  check of the recipes step 3b pinned (not the baseline host's figures):
+  both PASS, with no held summary in any run. `make perf` (N = 5, 1 min
+  32 s): the spike at 10 µs against 10 ms grants, both `run-for`, 15.05 s
+  against 0.46 s of simulation, medians, 32.7x (gate 15x), exactly 50
+  grants. `make lookahead-perf` (N = 5 each, 7 min 6 s): feedback with
+  lookahead on against its one-cell `run-for` run without the plugin,
+  16.22 s against 0.65 s, 24.95x (gate 10x), 117 grants (gate 200); the
+  polling firmware with lookahead on against its one-cell `run-for` run,
+  B / A 0.987 (gate 1.10).
+- **`make test`** green after the change, pooled, in 545 s (1-minute load
+  0.79 at its start; one run, so not a comparison with HG8's rounds):
+  `ec-reconnect` 45.9 s with its six legs, `held-equiv-test` 25.3 s,
+  `cargo-test` 173.9 s, the step times summing to 540.5 s. `make
+  fmt-check`, `make clippy`, `make docs-sync` and `make workflows-check`
+  pass (no Rust source changed).
+
+**What remains for the baseline host.** Every figure of this amendment and
+of Amendment 14 is a 4-CPU VM figure. On the baseline host (24 CPUs, an
+idle ext4 worktree, under the lock), the following are still to be
+measured:
+
+- HG8 itself, `make baseline` (N = 3) and `make nightly` twice on each
+  side of the switch, with `make baseline` against the technical exit's
+  478 s and the PR-tier target of 710 s (AGENTS.md, "Gate budgets"). On
+  this VM both sides' medians (623.5 s and 609.9 s) are under 710 s, but
+  that target is the baseline host's, and the comparison with 478 s
+  cannot be made from these runs.
+- The `make test` addition of step 3 (HG2 and HG3: step 3a's +21.5 s and
+  step 3b's +2.9 s, against the O0b 3 row's +50 s) and the switch's saving
+  on `make test`.
+- HG4's 10-minute bound on `make held-equiv`, and Amendment 14's figures
+  (HG1's `cargo-test` addition, `make held-perf`, `make
+  cost-table-held`).
+- The measurement targets whose one-cell sides step 3b pinned to
+  `run-for` and that have not run since the pin: `make perf`, `make
+  lookahead-perf` (its two A sides), `make cost-table` (`cost-table-runs`
+  and its seven pinned rows: `cost-table-nrf-saadc`, `cost-table-dms-rail`,
+  `cost-table-adc-kicad`, `cost-table-dms-vsense`, `cost-table-dms-home`,
+  `cost-table-dms-home-project` and `cost-table-dms-e1-system`) and `make
+  dms-home-g0` (its `d4` case). Each needs the idle host and the lock;
+  their figures and gates are the baseline host's. `make perf` and `make
+  lookahead-perf` ran once on this VM after the review, as a check of
+  their pinned recipes (above, "After the review"); `make cost-table` and
+  `make dms-home-g0` have not run at all since the pin.
+- The PR tier's CI job times: `make ci-jobs-local` has not run since step
+  3 (its last run was H6's and the technical exit's, ADR-015 Amendment
+  5), and the jobs' times on GitHub come only with a push.
+- The review's HG3 leg (above) as part of the `make test` addition.
+- AGENTS.md's O0b 3 row, which records these figures with their host.
+
+**Not run.** `make pool-equiv` (57 min at R2), whose one-cell
+configurations gained the pin; the other `*-update` targets than
+`golden-update`'s two, whose reference runs gained the same flag; the
+measurement targets `make cost-table` and `make dms-home-g0`, and `make
+ci-jobs-local` (above); and the two checks that Amendment 14 lists as
+not run (the E1-on-the-system cross-check and the JUnit reporter check,
+which also failed to start in `make bb-test-gate` above). The full gates
+whose one-cell references bind `#bor` (`make dms-e1-system`, `pi-glue`,
+`pi-idd`, `dms-w1` and `dms-w2`) keep those references on `run-for`
+under `auto` and were not run on step 3b; HG2 checks that choice on W1
+and W2. What did run on step 3b's code: `make held-equiv` (HG4), `make
+dms-home` and `make dms-vsense` in HG8's nightlies; `make dms-rail`,
+`make gdb`, `make inspect-api`, `make golden-update` and the CI jobs'
+equivalence gates with step 3b (above); and, after the review, `make
+dms-home-project`, `bench-gate`, `assert-gate`, `bb-test-gate` (parts 1
+to 4), `perf` and `lookahead-perf`.

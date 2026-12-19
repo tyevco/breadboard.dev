@@ -49,8 +49,12 @@ make test        # the exit gate alone
     their `load = "none"` twins (see [the E2 demo](./demo-e2)).
 13. **`dms-home-test`**: E3's one full step at 446 PPS on dial-me-spinner's
     detent sheet against the suite (see [the E3 demo](./demo-e3)).
-14. **`ec-reconnect`**: the one-cell references with the Renode engine
-    replacing its External Control connection every 2 000 messages.
+14. **`ec-reconnect`**: the one-cell references of the ADC and feedback
+    boards with the Renode engine replacing its External Control
+    connection every 2 000 messages, against their committed hashes: both
+    in Renode's held drive, in chunks of 1 000 and of 100 cells, and both
+    in the `RUN_FOR` drive (ADR-003 Amendment 13, gate HG3; the ADC
+    board's `RUN_FOR` leg since Amendment 15).
 15. **`packages`**: every package file, lockfile, project, bench and
     `board.bbm` against `spec/schema`, `bb pkg lint`, `bb pkg test`, current
     `bb.lock` files, and that nothing local-only is committed.
@@ -114,12 +118,36 @@ order they run in):
     the CLI reference, every `make test` step in this list and in the
     README.
 
+The held Renode drive (ADR-003 Amendment 13, outside the Phase 2 plan)
+added one step, which runs right after `ec-reconnect`:
+
+33. **`held-equiv-test`** (gate HG2): short one-cell runs of the spike,
+    feedback, the ADC board (with `--verify every`) and E1 in both Renode
+    drives (`--renode-drive held` and `run-for`): `nets.csv`, `nets.vcd`
+    and the whole `events.jsonl` identical, and each held `renode.log`
+    with no External Control warning or error and the same warnings as
+    the `RUN_FOR` run's. Also feedback held in the other engine order, the
+    spike on a 20 µs lattice, and a held run with an empty cache that
+    leaves exactly one JIT startup profile. Then the selection:
+    `--renode-drive auto` drives a one-cell run held, keeps the spike's
+    default run (10 ms grants) on `RUN_FOR`, and keeps W1 and W2 on
+    `RUN_FOR` with its reason, since they bind a brown-out input; on
+    these three an explicit `held` is refused before any output. Since
+    `auto` is `bb run`'s default (ADR-003 Amendment 15), five runs have
+    no `--renode-drive` at all: the one-cell runs of the spike, feedback
+    and E1 must be held, and the spike's default run and W1 must run on
+    `RUN_FOR`. Every Renode starts fresh (a held run never leases from
+    the pool).
+
 ## Pooled or fresh: `POOL=0`
 
 `make test` and the gate targets run on a **warm Renode pool** by default
 (ADR-004 Part B): each `bb run` leases a pre-warmed Renode process instead of
 starting one. A run that finds no idle process starts Renode fresh, and the
-outputs are the same either way (`make pool-equiv` checks this).
+outputs are the same either way (`make pool-equiv` checks this). A one-cell
+reference that runs in Renode's held drive, as `bb run`'s default (`auto`)
+drives one where it may, never leases: it starts Renode fresh, so its drive
+depends only on its arguments (ADR-003 Amendments 13 and 15).
 
 ```sh
 make test              # on a warm pool (POOL_SLOTS, default 5)

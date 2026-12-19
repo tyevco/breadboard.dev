@@ -23,7 +23,7 @@ Renode's held drive for runs whose every grant is one lattice cell (one
 `RunFor` per chunk of cells, Renode held at every lattice point by
 External Control's time-elapsed callback), its `end_of_run`, the refused
 resume and the order of Renode's own actions at a boundary are ADR-003
-Amendment 13.
+Amendment 13; `bb run`'s default drive, `auto`, is Amendment 15.
 Implementation: `bbcore::Scheduler`. Changing this file requires an ADR (see
 `AGENTS.md`).
 
@@ -203,9 +203,10 @@ touch an engine adapter.
    at exactly `r`; every later engine of the grant is then advanced to `r`.
    Advancing a producer before a quiet consumer is not a free-run. Nor is
    Renode's held drive (ADR-003 Amendment 13), which only a run whose every
-   grant is one lattice cell uses: one `RunFor` covers a chunk of cells and
-   ends on a lattice point at most `t_end`, External Control's time-elapsed
-   callback holds Renode at every lattice point inside it, and
+   grant is one lattice cell uses (`bb run` picks it by default where the
+   run may use it, ADR-003 Amendment 15): one `RunFor` covers a chunk of
+   cells and ends on a lattice point at most `t_end`, External Control's
+   time-elapsed callback holds Renode at every lattice point inside it, and
    `advance_to(t)` answers the open hold at `now`, if any, and returns once
    Renode is held at exactly `t`. While its connection stays open, a held
    Renode executes no instruction between calls, and the engine never
@@ -425,9 +426,9 @@ A machine reset that `bb` did not make (a firmware reset or a watchdog)
 and an input at the same lattice point diverge between the drives, so
 Renode's held drive fails a run in which something other than `bb` resets
 the machine, at the next chunk start or at `end_of_run` (ADR-003
-Amendment 13, rule 3). That is the one way a held run, `auto`'s included,
-fails where the `run-for` drive completes; such a run needs
-`--renode-drive run-for`.
+Amendment 13, rule 3). That is the one way a held run, `auto`'s included
+(`bb run`'s default since ADR-003 Amendment 15), fails where the `run-for`
+drive completes; such a run needs `--renode-drive run-for`.
 
 ## Sequence example 1: MCU toggles PA5, LED net follows
 
