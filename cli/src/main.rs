@@ -42,6 +42,19 @@
 //! starts one fresh otherwise; `--renode-pool off` ignores the pool. The
 //! outputs are the same either way.
 //!
+//! `--renode-drive` (ADR-003 Amendment 13) chooses how Renode is advanced:
+//! `run-for`, one `RUN_FOR` per advance; `held`, for a run whose every
+//! grant is one lattice cell, one `RUN_FOR` per chunk of cells with Renode
+//! held at every lattice point; `auto` (the default since held step 3,
+//! Amendment 15), `held` when the run may use it. The CLI decides with the engine's predicate
+//! (`bb_cpu_renode::held_eligible`) before any engine starts, and checks its
+//! cyclic classification against the kernel's plan before the first grant.
+//! A held run starts Renode fresh. The outputs are the same in either
+//! drive; a held run fails (and `run-for` completes) when something other
+//! than bb resets the machine (the reset fence, Amendment 13 rule 3).
+//! `--operating-point` and `--elaborate-only` start no engine and choose no
+//! drive.
+//!
 //! Phase 1 M3 (ADR-006): a board file's part may come from a package
 //! (`*bb part U1 package=st/stm32f103c8`), its pin models from the
 //! package's `pins.toml`; such a board needs a current `bb.lock` next to it
@@ -55,6 +68,7 @@ mod elab;
 mod flash;
 mod image;
 mod import;
+mod inspect;
 mod names;
 mod open;
 mod pkg;
@@ -76,8 +90,9 @@ use bb_analog_ngspice::{
     NgspiceEngine, OutputBinding, Watchdog,
 };
 use bb_cpu_renode::{
-    find_renode, LookaheadCfg, PinCnfAudit, PinCnfExpect, PinDirection, PinSpec, Platform,
-    RenodeConfig, RenodeEngine, Verify,
+    find_renode, held_eligible, Drive as RenodeDrive, GrantFacts, HeldFacts, HeldRefusal,
+    LookaheadCfg, PinCnfAudit, PinCnfExpect, PinDirection, PinSpec, Platform, RenodeConfig,
+    RenodeEngine, Verify,
 };
 use bbcore::{
     AdcIn, AdcKey, CsvWriter, Direction, Engine, EventSink, Level, PinSignal, PinSignals, Probe,
@@ -93,7 +108,9 @@ usage: bb run --netlist <board.cir> --firmware <elf> --target <ref> --for <time>
               [--max-quantum 10ms] [--renode-quantum 10us] [--sample-rate 100kHz] [--seed 0]
               [--renode <path>] [--verify edges] [--no-verify] [--engine-order mcu-first]
               [--lookahead on|off] [--adc-push change|every]
-              [--renode-pool env|off] [--uart-log on|off] [--gdb <port> [--gdb-wait on|off]]
+              [--renode-pool env|off] [--renode-drive auto|held|run-for]
+              [--uart-log on|off]
+              [--gdb <port> [--gdb-wait on|off] [--inspect <port>]]
               [--ngspice-watchdog 200000,10000] [--ngspice-lattice-snap on|off]
               [--assert <file.toml> ...] [--image <instance>=<file.elf> ...]
               [--pi-oe pin-cnf|fixed] [--operating-point] [--limits]
@@ -213,8 +230,22 @@ usage: bb run --netlist <board.cir> --firmware <elf> --target <ref> --for <time>
                  same conversions either way (a test knob)
   --renode-pool  env (default): lease a pre-warmed Renode from the pool in
                  $BB_RENODE_POOL when one is idle (`bb pool run`, ADR-004),
-                 else start Renode fresh; off: always fresh. Never changes
-                 the outputs
+                 else start Renode fresh; off: always fresh. A held run
+                 (held, or auto, the default, on an eligible one-cell run)
+                 and a --gdb run always start fresh. Never changes the
+                 outputs
+  --renode-drive auto (default), held or run-for: how Renode is advanced.
+                 run-for runs one RUN_FOR per advance. held (one-cell runs
+                 only: --max-quantum equal to --renode-quantum, or a
+                 feedback board with lookahead off; not with --gdb or a
+                 brown-out input; a held run never leases from the pool)
+                 runs one RUN_FOR per chunk of cells and holds Renode at
+                 every lattice point by External Control's time-elapsed
+                 callback; auto picks held when the run may use it, else
+                 run-for. Never changes the outputs (ADR-003 Amendment 13).
+                 A held run, auto's included, fails if something other than
+                 bb resets the machine (a firmware reset or a watchdog),
+                 which run-for completes: use --renode-drive run-for there
   --uart-log     on (default) or off: on the nRF52840, every line the firmware
                  writes to UARTE0/1 becomes an info log record at the time of
                  its last byte (ADR-008 D8)
@@ -233,6 +264,20 @@ usage: bb run --netlist <board.cir> --firmware <elf> --target <ref> --for <time>
                  attached and continued (or detached), like QEMU's -S; off:
                  the run starts at once and a debugger may attach at any
                  time (the CPU halts at its next slice boundary)
+  --inspect      with --gdb, on a project: while the run lasts, serve a
+                 read-only view of the board at
+                 http://127.0.0.1:<port>/<token>/ (0: a free port; the URL
+                 with its per-run token is printed). Its KiCad sheets with
+                 each pin labelled by its net's value at the last exchange,
+                 coloured by the run's assertions, each board's layout where
+                 it has one (its .kicad_pcb, from the front and the back)
+                 with its pads and copper coloured the same way or by
+                 voltage, and the CPU's halt (reason, virtual time, PC and
+                 symbol), for reading while GDB holds the CPU (ADR-017).
+                 Reads only: the outputs are those of the same run without
+                 it, and run.json does not record it. Like --gdb, it runs
+                 on the run-for drive (--renode-drive held is refused;
+                 auto, the default, picks run-for)
   --ngspice-watchdog
                  <points per cell>,<points without progress> (default
                  200000,10000): ngspice's progress watchdog (ADR-015 D1). A
@@ -278,12 +323,16 @@ struct RunArgs {
     adc_push: AdcPush,
     /// `--renode-pool env` (true, the default) or `off`.
     renode_pool: bool,
+    /// `--renode-drive` (ADR-003 Amendment 13).
+    renode_drive: DriveChoice,
     /// `--uart-log on` (true, the default) or `off` (ADR-008 D8).
     uart_log: bool,
     /// `--gdb <port>` (ADR-008 D10).
     gdb: Option<u16>,
     /// `--gdb-wait on` (true, the default) or `off`.
     gdb_wait: bool,
+    /// `--inspect <port>` (ADR-017 D1).
+    inspect: Option<u16>,
     /// `--ngspice-watchdog` (ADR-015 D1).
     watchdog: Watchdog,
     /// `--ngspice-lattice-snap on` (true, the default) or `off` (ADR-015
@@ -358,6 +407,87 @@ fn parse_on_off(s: &str) -> Result<bool, String> {
         "off" => Ok(false),
         _ => Err(format!("{s:?}: expected on or off")),
     }
+}
+
+/// `--renode-drive` (ADR-003 Amendment 13): how Renode is advanced. The
+/// drive never changes the outputs.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum DriveChoice {
+    /// `run-for`: one `RUN_FOR` per advance.
+    RunFor,
+    /// `held`: Renode's held drive; refused before any engine starts and
+    /// before any output is written when the run may not use it.
+    Held,
+    /// `auto` (the default since held step 3, ADR-003 Amendment 15):
+    /// `held` when the run may use it, else `run-for`.
+    Auto,
+}
+
+impl DriveChoice {
+    /// The option's value as written.
+    fn as_str(self) -> &'static str {
+        match self {
+            DriveChoice::RunFor => "run-for",
+            DriveChoice::Held => "held",
+            DriveChoice::Auto => "auto",
+        }
+    }
+}
+
+impl std::str::FromStr for DriveChoice {
+    type Err = String;
+    fn from_str(s: &str) -> Result<DriveChoice, String> {
+        match s {
+            "run-for" => Ok(DriveChoice::RunFor),
+            "held" => Ok(DriveChoice::Held),
+            "auto" => Ok(DriveChoice::Auto),
+            _ => Err(format!("{s:?}: expected auto, held or run-for")),
+        }
+    }
+}
+
+/// The Renode drive of a run (ADR-003 Amendment 13, "Selection"), from the
+/// choice and the run's facts, by the engine's predicate
+/// ([`bb_cpu_renode::held_eligible`]). Returns the drive and, for `auto` on
+/// a one-cell run that another clause keeps on `run-for`, the line that
+/// says so on stderr; a run that is not one-cell is simply `run-for` under
+/// `auto`. An explicit `held` that fails the predicate is an error with the
+/// reason and its remedy.
+fn select_drive(
+    choice: DriveChoice,
+    facts: &HeldFacts,
+) -> Result<(RenodeDrive, Option<String>), String> {
+    match (choice, held_eligible(facts)) {
+        (DriveChoice::RunFor, _) => Ok((RenodeDrive::RunFor, None)),
+        (DriveChoice::Held | DriveChoice::Auto, Ok(())) => Ok((RenodeDrive::Held, None)),
+        (DriveChoice::Held, Err(r)) => Err(format!(
+            "--renode-drive held: {r}; {} (ADR-003 Amendment 13)",
+            r.remedy()
+        )),
+        (DriveChoice::Auto, Err(HeldRefusal::NotOneCell)) => Ok((RenodeDrive::RunFor, None)),
+        (DriveChoice::Auto, Err(r)) => Ok((
+            RenodeDrive::RunFor,
+            Some(format!("bb run: Renode drive run-for (auto: {r})")),
+        )),
+    }
+}
+
+/// `--gdb` and `--inspect` on the CPU engine's configuration. `--inspect`
+/// needs `--gdb`, and `--gdb` keeps the `RUN_FOR` drive (ADR-003 Amendment
+/// 13), so an inspected run always runs on it: [`select_drive`] refuses
+/// `held` and `auto` picks `run-for`. On a one-cell run that is `--gdb`'s
+/// clause, and `auto` says why. On a run that is not one-cell (an acyclic
+/// board at bb's defaults: `--gdb` turns the kernel's lookahead off, which
+/// makes only a feedback board one-cell), the predicate's first clause
+/// comes first, and `auto` picks `run-for` without a line, as on every run
+/// that is not one-cell.
+fn set_debug(rcfg: &mut RenodeConfig, a: &RunArgs) {
+    rcfg.gdb = a.gdb.map(|port| bb_cpu_renode::gdb::GdbConfig {
+        port,
+        wait: a.gdb_wait,
+    });
+    // ADR-017 D3, D4: the stop view and the grant mirror, for --inspect.
+    rcfg.inspect = a.inspect.is_some();
 }
 
 /// Registration order of the two engines (`--engine-order`). It must not
@@ -459,8 +589,10 @@ fn parse_args(args: &[String]) -> Result<RunArgs, String> {
     let mut adc_push = AdcPush::OnChange;
     let mut uart_log = true;
     let mut renode_pool = true;
+    let mut renode_drive = DriveChoice::Auto;
     let mut gdb = None;
     let mut gdb_wait = None;
+    let mut inspect = None;
     let mut watchdog = Watchdog::default();
     let mut lattice_snap = true;
     let mut asserts = Vec::new();
@@ -570,6 +702,13 @@ fn parse_args(args: &[String]) -> Result<RunArgs, String> {
             "--gdb-wait" => {
                 gdb_wait = Some(parse_on_off(&val(a)?).map_err(|e| format!("--gdb-wait: {e}"))?)
             }
+            "--inspect" => {
+                inspect = Some(
+                    val(a)?
+                        .parse::<u16>()
+                        .map_err(|_| "--inspect: expected a TCP port (0-65535)".to_string())?,
+                )
+            }
             "--ngspice-watchdog" => {
                 watchdog =
                     parse_watchdog(&val(a)?).map_err(|e| format!("--ngspice-watchdog: {e}"))?
@@ -584,6 +723,11 @@ fn parse_args(args: &[String]) -> Result<RunArgs, String> {
                     "off" => false,
                     v => return Err(format!("--renode-pool: {v:?}: expected env or off")),
                 }
+            }
+            "--renode-drive" => {
+                renode_drive = val(a)?
+                    .parse()
+                    .map_err(|e| format!("--renode-drive: {e}"))?
             }
             other => return Err(format!("unknown argument {other:?}")),
         }
@@ -649,6 +793,39 @@ fn parse_args(args: &[String]) -> Result<RunArgs, String> {
     if gdb.is_none() && gdb_wait.is_some() {
         return Err("--gdb-wait needs --gdb".into());
     }
+    // ADR-017 D1: the board inspector shows a project's board while GDB
+    // holds the CPU.
+    if let Some(ip) = inspect {
+        if gdb.is_none() {
+            return Err(
+                "--inspect needs --gdb: it shows the board while the firmware is halted (ADR-017 D1)"
+                    .into(),
+            );
+        }
+        if netlist.is_some() {
+            return Err(
+                "--inspect: a board file has neither a schematic nor board.bbm; the inspector \
+                 shows a project (ADR-017 D1)"
+                    .into(),
+            );
+        }
+        if elaborate_only || operating_point {
+            return Err(format!(
+                "--inspect: {} starts no run, so there is nothing to inspect (ADR-017 D1)",
+                if elaborate_only {
+                    "--elaborate-only"
+                } else {
+                    "--operating-point"
+                }
+            ));
+        }
+        if ip != 0 && gdb == Some(ip) {
+            return Err(format!(
+                "--inspect {ip}: the same port as --gdb; give another, or 0 for a free one \
+                 (ADR-017 D1)"
+            ));
+        }
+    }
     if limits && netlist.is_some() {
         return Err(
             "--limits: a project's package limits (ADR-009 D3); a board file has none".into(),
@@ -677,9 +854,11 @@ fn parse_args(args: &[String]) -> Result<RunArgs, String> {
         plugin,
         adc_push,
         renode_pool,
+        renode_drive,
         uart_log,
         gdb,
         gdb_wait: gdb_wait.unwrap_or(true),
+        inspect,
         watchdog,
         lattice_snap,
         asserts,
@@ -1192,10 +1371,7 @@ fn run(a: RunArgs) -> Result<(), String> {
     } else {
         None
     };
-    rcfg.gdb = a.gdb.map(|port| bb_cpu_renode::gdb::GdbConfig {
-        port,
-        wait: a.gdb_wait,
-    });
+    set_debug(&mut rcfg, &a);
     // The STM32F072's ADC: Breadboard's model on its overlay (ADR-005 D6:
     // bbAdc, BbStm32Timer TRGO; pushes keyed by code12 and delivered as
     // timed inputs). Renode's stock platform (`--adc-model stock`) was
@@ -1365,8 +1541,9 @@ fn run(a: RunArgs) -> Result<(), String> {
     // drives the circuit and reads it (U1 -> ngspice and ngspice -> U1; one
     // MCU and one analog engine in Phase 1). Such boards load the lookahead
     // plugin, with --lookahead off as well, so both modes run the same
-    // platform. Checked against the kernel's plan after the run. A loading
-    // adc_in is both (its #smp toggle drives the circuit).
+    // platform. Checked against the kernel's plan before the first grant
+    // (ADR-003 Amendment 13). A loading adc_in is both (its #smp toggle
+    // drives the circuit).
     // With device parts (ADR-006 D7, Amendment 6) the loop may be the CPU
     // and a device (E3: PWM edges in, HOME_N out); the plugin is loaded when
     // the CPU is in a loop.
@@ -1468,7 +1645,16 @@ fn run(a: RunArgs) -> Result<(), String> {
         enabled: lookahead && plugin,
         ..LookaheadCfg::default()
     };
-
+    // The kernel's configuration. Its lookahead is the bare flag, not the
+    // plugin's: without the plugin a cyclic board still takes long grants
+    // from another engine's promise (a device's, ADR-014).
+    let sched_cfg = SchedulerConfig {
+        max_quantum: a.max_quantum,
+        loop_quantum: None, // one Renode quantum (ADR-003 D4)
+        lookahead,
+        log_grants: true,
+        event_sampling: None,
+    };
     // --- Device engine (ADR-006 D7, Amendment 6): every device part, in
     // reference order, seeded from the run seed; it stops early on the grant
     // lattice, as the analog engine does.
@@ -1718,6 +1904,46 @@ fn run(a: RunArgs) -> Result<(), String> {
             node: node.clone(),
         });
     }
+    // ADR-017 D5: the board inspector's analog outputs, one per deck node
+    // of a board net in the scope (and per open fault's node), after every
+    // other output and in no output file; and D1's memory bound, before any
+    // engine starts.
+    let prepared = match a.inspect {
+        Some(_) => {
+            let fi = fe
+                .inspect
+                .as_ref()
+                .ok_or("internal: --inspect without a project (ADR-017 D1)")?;
+            let p = inspect::prepare(&inspect::Inputs {
+                project_dir: &fi.dir,
+                target: &fi.target,
+                scope: &fi.scope,
+                asserts: &assert_specs,
+                assert_nodes: &assert_nodes,
+                binds: &binds,
+                image: &firmware,
+                duration: a.duration,
+                quantum: a.renode_quantum,
+            })?;
+            for o in &p.outputs {
+                let taken = binds.iter().any(|b| b.net == o.pin)
+                    || analog_probes.iter().any(|(n, _)| **n == o.pin)
+                    || assert_outputs.iter().any(|(k, _)| *k == o.pin);
+                if taken {
+                    return Err(format!(
+                        "internal: the kernel net {} exists already (ADR-017 D5)",
+                        o.pin
+                    ));
+                }
+                ncfg.outputs.push(OutputBinding {
+                    pin: o.pin.clone(),
+                    node: o.node.clone(),
+                });
+            }
+            Some(p)
+        }
+        None => None,
+    };
 
     if a.operating_point {
         // ADR-009 G9 (milestone P2) with ADR-015 D4's fail-fast: the deck's
@@ -1736,11 +1962,11 @@ fn run(a: RunArgs) -> Result<(), String> {
         );
         return Ok(());
     }
-    fs::create_dir_all(&a.out).map_err(|e| format!("create {}: {e}", a.out.display()))?;
     if a.elaborate_only {
         // A board file's elaboration (milestone S's deck gate): the netlist
         // the analog engine would read (the board's SPICE, its package
         // views and the glue), and no engine starts.
+        fs::create_dir_all(&a.out).map_err(|e| format!("create {}: {e}", a.out.display()))?;
         fs::write(a.out.join("deck.cir"), &ncfg.netlist)
             .map_err(|e| format!("write deck.cir: {e}"))?;
         println!(
@@ -1749,6 +1975,48 @@ fn run(a: RunArgs) -> Result<(), String> {
         );
         return Ok(());
     }
+    // ADR-003 Amendment 13, "Selection": Renode's drive, chosen once no
+    // engine-less mode (--operating-point, --elaborate-only) has returned,
+    // and before any engine starts and any output is written, from the
+    // kernel's configuration, this classification of the plan (checked
+    // against the kernel's before the first grant, below), --gdb and a
+    // brown-out input (the #bor pin is among rcfg.pins by now). An explicit
+    // held that fails the predicate is refused here; auto says why it falls
+    // back. A run that will run held has its own configuration checked here
+    // too (the run's end and the test knob BB_RENODE_HELD_CHUNK), so that a
+    // bad knob is refused before any output under held and auto alike.
+    let held_facts = rcfg.held_facts(Some(GrantFacts {
+        lattice: a.renode_quantum,
+        max_quantum: sched_cfg.max_quantum,
+        cyclic,
+        lookahead: sched_cfg.lookahead,
+        loop_quantum: sched_cfg.loop_quantum,
+    }));
+    let (drive, drive_note) = select_drive(a.renode_drive, &held_facts)?;
+    if let Some(n) = drive_note {
+        eprintln!("{n}");
+    }
+    if drive == RenodeDrive::Held {
+        rcfg.drive = RenodeDrive::Held;
+        // The held drive's last chunk ends at the run's end, fixed now.
+        rcfg.run_end = Some(a.duration);
+        rcfg.held_run_check().map_err(|e| {
+            format!(
+                "--renode-drive {}: the held Renode drive: {e} (ADR-003 Amendment 13)",
+                a.renode_drive.as_str()
+            )
+        })?;
+        // A held run never leases: it starts Renode fresh whatever
+        // --renode-pool says (ADR-003 Amendment 13, decision 13), so its
+        // drive never depends on whether a lease was free.
+        if rcfg.pool.take().is_some() {
+            eprintln!(
+                "bb run: Renode drive held: Renode starts fresh; a held run never leases from \
+                 the pool in $BB_RENODE_POOL (ADR-003 Amendment 13)"
+            );
+        }
+    }
+    fs::create_dir_all(&a.out).map_err(|e| format!("create {}: {e}", a.out.display()))?;
     if fe.run_json.is_some() {
         // A project's elaborated deck, for review (its sha256 is in run.json).
         fs::write(a.out.join("deck.cir"), &board.spice)
@@ -1768,6 +2036,36 @@ fn run(a: RunArgs) -> Result<(), String> {
             }
         );
     }
+    // ADR-017 D1, D10: the inspector's server, once the CPU engine (and
+    // with it the GDB proxy's stop view) exists; its line after GDB's, and
+    // never with GDB's `listening on` (gdb_gate.py and the VS Code
+    // template match that).
+    let inspect_outputs: Vec<String> = prepared
+        .as_ref()
+        .map(|p| p.outputs.iter().map(|o| o.pin.clone()).collect())
+        .unwrap_or_default();
+    let inspector = match prepared {
+        Some(p) => {
+            let (n, mb) = (p.outputs.len(), p.save_mb);
+            let i = p.start(
+                a.inspect.unwrap_or(0),
+                inspect::Sources {
+                    stop: cpu.gdb_stop_view(),
+                    cpu: cpu.cpu_inspect(),
+                    pin_names: cpu.pin_names(),
+                    quantum_ns: cpu.quantum_ns(),
+                    gdb: cpu.gdb_status(),
+                },
+            )?;
+            eprintln!("bb run: inspector: {} (read-only; ADR-017)", i.url());
+            eprintln!(
+                "bb run: inspector: {n} node vectors saved, at least {mb} MB over the run \
+                 (ADR-017 D5)"
+            );
+            Some(i)
+        }
+        None => None,
+    };
     let renode_how = if cpu.leased() {
         format!("leased from the pool (pid {})", cpu.renode_pid())
     } else {
@@ -1785,14 +2083,7 @@ fn run(a: RunArgs) -> Result<(), String> {
     let analog_name = analog.name().to_string();
     let startup_s = wall.elapsed().as_secs_f64();
 
-    let mut sched = Scheduler::new(SchedulerConfig {
-        max_quantum: a.max_quantum,
-        loop_quantum: None, // one Renode quantum (ADR-003 D4)
-        lookahead,
-        log_grants: true,
-        event_sampling: None,
-    })
-    .map_err(|e| e.to_string())?;
+    let mut sched = Scheduler::new(sched_cfg).map_err(|e| e.to_string())?;
     // Per-grant plans, for the lookahead line of the run summary only
     // (diagnostics; they never reach the output files).
     sched.record_plans(lookahead);
@@ -1849,6 +2140,31 @@ fn run(a: RunArgs) -> Result<(), String> {
     for (k, _) in &assert_outputs {
         bind(&mut sched, an_id, k, k, Direction::Output)?;
     }
+    // ADR-017 D5: the inspector's outputs, after the assertions'; no
+    // engine reads them, so the plan and every grant stay the same.
+    for k in &inspect_outputs {
+        bind(&mut sched, an_id, k, k, Direction::Output)?;
+    }
+    // The classification that chose the drive and the plugin, checked
+    // against the plan the kernel's first run builds from these bindings,
+    // before the first grant and before events.jsonl, nets.csv and nets.vcd
+    // are created (ADR-003 Amendment 13; the --out directory, and a
+    // project's deck.cir, exist by now): a held run never meets its
+    // one-cell check mid-run because of a wrong prediction. The
+    // inspector's outputs above are among the bindings it checks; no
+    // engine reads them, so they cannot make a board cyclic.
+    let kernel_plan = sched.plan_from_bindings();
+    if kernel_plan.cyclic != cyclic {
+        return Err(format!(
+            "internal: the board was classified as {} but the kernel's plan is {}",
+            if cyclic { "cyclic" } else { "acyclic" },
+            if kernel_plan.cyclic {
+                "cyclic"
+            } else {
+                "acyclic"
+            }
+        ));
+    }
     let with_asserts = !assert_specs.is_empty();
     if with_asserts {
         let a8s = bbcore::assert::Assertions::new(assert_specs, a.duration, &fe.fidelity)?;
@@ -1892,9 +2208,14 @@ fn run(a: RunArgs) -> Result<(), String> {
         .and_then(|v| v.with_references(&vcd_refs))
         .map_err(|e| e.to_string())?;
 
+    // ADR-017 D6: the inspector's probe, last; it adds no boundary.
+    let mut inspect_probe = inspector.as_ref().map(inspect::Inspector::probe);
     let t_run = Instant::now();
     let summary = {
-        let mut probes: [&mut dyn Probe; 2] = [&mut csv, &mut vcd];
+        let mut probes: Vec<&mut dyn Probe> = vec![&mut csv, &mut vcd];
+        if let Some(p) = inspect_probe.as_mut() {
+            probes.push(p);
+        }
         let r = sched.run(a.duration, &mut sink, &mut probes);
         // On an error, the records of every completed grant are written
         // before the error is reported (ADR-003 D4).
@@ -1923,15 +2244,6 @@ fn run(a: RunArgs) -> Result<(), String> {
     }
     sink.flush().map_err(|e| format!("write events: {e}"))?;
     let run_s = t_run.elapsed().as_secs_f64();
-    if let Some(p) = sched.plan() {
-        if p.cyclic != cyclic {
-            return Err(format!(
-                "internal: the board was classified as {} but the kernel's plan is {}",
-                if cyclic { "cyclic" } else { "acyclic" },
-                if p.cyclic { "cyclic" } else { "acyclic" }
-            ));
-        }
-    }
     let engine_name = |i: usize| -> &str {
         if i == cpu_id.index() {
             part.reference.as_str()
@@ -1981,6 +2293,9 @@ fn run(a: RunArgs) -> Result<(), String> {
         .collect::<Vec<_>>()
         .join(", ");
     drop(sched); // stops Renode and releases ngspice
+
+    // ADR-017 D1: the inspector's server stops with the run.
+    let inspect_answered = inspector.map(inspect::Inspector::shutdown);
     let total_s = wall.elapsed().as_secs_f64();
 
     // ADR-008 D10: what the debugger did.
@@ -2072,6 +2387,12 @@ fn run(a: RunArgs) -> Result<(), String> {
             // run.json is unchanged.
             options.push(("ngspice_lattice_snap", bbcore::cjson::Json::str("off")));
         }
+        if drive == RenodeDrive::Held {
+            // ADR-003 Amendment 13 (open point 5): only a held run records
+            // its drive, so every run-for run's run.json is unchanged. K is
+            // not recorded: it changes no output.
+            options.push(("renode_drive", bbcore::cjson::Json::str(drive.as_str())));
+        }
         rj.push(("options".into(), bbcore::cjson::Json::obj(options)));
         rj.push((
             "versions".into(),
@@ -2139,6 +2460,9 @@ fn run(a: RunArgs) -> Result<(), String> {
                 g.refused.join(", ")
             );
         }
+    }
+    if let Some(n) = inspect_answered {
+        let _ = writeln!(so, "bb run: inspector: {n} requests answered (reads only)");
     }
     if with_asserts {
         // The verdicts (ADR-010 D7), read back from the stream.
@@ -2276,6 +2600,17 @@ struct FrontEnd {
     /// The rung the run is at: `--fidelity`, else the bench's, else `fast`
     /// (ADR-009 D1).
     fidelity: String,
+    /// A project's view for the board inspector (ADR-017); `None` for a
+    /// board file.
+    inspect: Option<InspectFront>,
+}
+
+/// What the board inspector needs from a project's front end (ADR-017).
+struct InspectFront {
+    dir: PathBuf,
+    /// The CPU target, qualified (`main:U10`).
+    target: String,
+    scope: elab::InspectScope,
 }
 
 /// The `--assert` files: their assertions, and `(file name, text)` for
@@ -2412,6 +2747,7 @@ fn front_end(a: &RunArgs) -> Result<FrontEnd, String> {
             flagged: Vec::new(),
             stimulus: elab::Stimulus::default(),
             fidelity,
+            inspect: None,
         });
     }
     // A project: read-only (ADR-007 D7). board.bbm and bb.lock must be what
@@ -2490,7 +2826,13 @@ fn front_end(a: &RunArgs) -> Result<FrontEnd, String> {
             bbcore::cjson::Json::Arr(files_json),
         ));
     }
+    let inspect = InspectFront {
+        dir: dir.clone(),
+        target: format!("{}:{}", p.simulate, plan.target),
+        scope: plan.inspect_scope,
+    };
     Ok(FrontEnd {
+        inspect: Some(inspect),
         asserts: plan.asserts,
         assert_nodes: Some(plan.assert_nodes),
         board: plan.board,
@@ -2876,5 +3218,266 @@ mod tests {
         let mut wo = v.clone();
         wo.extend(["--gdb-wait".into(), "on".into()]);
         assert!(parse_args(&wo).is_err(), "--gdb-wait without --gdb");
+        // ADR-003 Amendment 13: --renode-drive, auto by default since held
+        // step 3 (Amendment 15).
+        assert_eq!(a.renode_drive, DriveChoice::Auto);
+        for (s, d) in [
+            ("run-for", DriveChoice::RunFor),
+            ("held", DriveChoice::Held),
+            ("auto", DriveChoice::Auto),
+        ] {
+            let mut rd = v.clone();
+            rd.extend(["--renode-drive".into(), s.into()]);
+            assert_eq!(parse_args(&rd).unwrap().renode_drive, d);
+        }
+        let mut rb = v.clone();
+        rb.extend(["--renode-drive".into(), "lockstep".into()]);
+        let e = parse_args(&rb).err().expect("an unknown drive");
+        assert!(e.contains("--renode-drive") && e.contains("run-for"), "{e}");
+        let mut rn = v.clone();
+        rn.push("--renode-drive".into());
+        assert!(parse_args(&rn).is_err(), "no value");
+    }
+
+    /// ADR-003 Amendment 13, "Selection": the drive by the engine's
+    /// predicate. run-for is always run-for; held runs held or is refused
+    /// with the reason and its remedy; auto runs held when it may, is
+    /// simply run-for on a run that is not one-cell, and on a one-cell run
+    /// that another clause keeps on run-for says why.
+    #[test]
+    fn drive_selection() {
+        let l = Time::from_us(10);
+        let grants = |max_quantum: Time, cyclic: bool, lookahead: bool| GrantFacts {
+            lattice: l,
+            max_quantum,
+            cyclic,
+            lookahead,
+            loop_quantum: None,
+        };
+        let facts = |g: GrantFacts, gdb: bool, brown_out: bool| HeldFacts {
+            grants: Some(g),
+            gdb,
+            brown_out,
+            fault: false,
+        };
+        let ten_ms = Time::from_ms(10);
+        // One cell: --max-quantum = L, or a feedback board with the
+        // kernel's lookahead off.
+        let one_cell = [
+            grants(l, false, false),
+            grants(l, true, true),
+            grants(ten_ms, true, false),
+        ];
+        // Not one cell: bb's defaults on an acyclic board, a feedback
+        // board with lookahead on, an acyclic board with lookahead off.
+        let longer = [
+            grants(ten_ms, false, true),
+            grants(ten_ms, true, true),
+            grants(ten_ms, false, false),
+        ];
+        for g in one_cell {
+            let f = facts(g, false, false);
+            assert_eq!(
+                select_drive(DriveChoice::Held, &f).unwrap(),
+                (RenodeDrive::Held, None)
+            );
+            assert_eq!(
+                select_drive(DriveChoice::Auto, &f).unwrap(),
+                (RenodeDrive::Held, None)
+            );
+            assert_eq!(
+                select_drive(DriveChoice::RunFor, &f).unwrap(),
+                (RenodeDrive::RunFor, None)
+            );
+            // --gdb and a brown-out input: held refused, auto falls back
+            // and says why.
+            for (gdb, bor, why) in [(true, false, "--gdb"), (false, true, "#bor")] {
+                let f = facts(g, gdb, bor);
+                let e = select_drive(DriveChoice::Held, &f).unwrap_err();
+                assert!(
+                    e.starts_with("--renode-drive held: ")
+                        && e.contains(why)
+                        && e.contains("--renode-drive run-for")
+                        && e.contains("ADR-003 Amendment 13"),
+                    "{e}"
+                );
+                let (d, note) = select_drive(DriveChoice::Auto, &f).unwrap();
+                assert_eq!(d, RenodeDrive::RunFor);
+                let note = note.expect("auto says why");
+                assert!(
+                    note.starts_with("bb run: Renode drive run-for (auto: ") && note.contains(why),
+                    "{note}"
+                );
+                assert_eq!(
+                    select_drive(DriveChoice::RunFor, &f).unwrap(),
+                    (RenodeDrive::RunFor, None)
+                );
+            }
+        }
+        for g in longer {
+            let f = facts(g, false, false);
+            let e = select_drive(DriveChoice::Held, &f).unwrap_err();
+            assert!(
+                e.contains("longer than one lattice cell") && e.contains("--max-quantum"),
+                "{e}"
+            );
+            // auto: simply run-for, with no line.
+            assert_eq!(
+                select_drive(DriveChoice::Auto, &f).unwrap(),
+                (RenodeDrive::RunFor, None)
+            );
+            // Not one cell comes first: with --gdb too, auto says nothing.
+            assert_eq!(
+                select_drive(DriveChoice::Auto, &facts(g, true, true)).unwrap(),
+                (RenodeDrive::RunFor, None)
+            );
+        }
+    }
+
+    /// ADR-017 D1: `--inspect <port>` and its refusals, beside `--gdb`'s.
+    /// (The memory bound is refused after elaboration, `inspect::prepare`;
+    /// its test is in `inspect`.)
+    #[test]
+    fn inspect_option_and_refusals() {
+        let with = |extra: &str| {
+            let v: Vec<String> = format!("--for 1ms --out out {extra}")
+                .split(' ')
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            parse_args(&v)
+        };
+        assert_eq!(with("").unwrap().inspect, None);
+        let a = with("--gdb 0 --inspect 0").unwrap();
+        assert_eq!((a.gdb, a.inspect), (Some(0), Some(0)), "both free ports");
+        let a = with("--gdb 3333 --inspect 3334 --gdb-wait off").unwrap();
+        assert_eq!(
+            (a.gdb, a.inspect, a.gdb_wait),
+            (Some(3333), Some(3334), false)
+        );
+        let err = |extra: &str, want: &str| {
+            let e = with(extra)
+                .err()
+                .unwrap_or_else(|| panic!("{extra}: accepted"));
+            assert!(e.contains(want), "{extra}: {e}");
+        };
+        err(
+            "--inspect 0",
+            "--inspect needs --gdb: it shows the board while the firmware is halted",
+        );
+        err("--inspect 0", "ADR-017 D1");
+        err("--gdb 0 --inspect 70000", "--inspect: expected a TCP port");
+        err("--gdb 0 --inspect", "--inspect needs a value");
+        err("--gdb 3333 --inspect 3333", "the same port as --gdb");
+        err(
+            "--gdb 0 --inspect 0 --elaborate-only",
+            "--elaborate-only starts no run",
+        );
+        err(
+            "--gdb 0 --inspect 0 --operating-point",
+            "--operating-point starts no run",
+        );
+        err(
+            "--gdb 0 --inspect 0 --netlist b.cir --firmware f.elf --target U1 --probe net:A",
+            "a board file has neither a schematic nor board.bbm",
+        );
+        // The usage names the option; the URL line (`bb run: inspector:
+        // http://...`) is printed by `run`, never in the usage.
+        assert!(!USAGE.contains("inspector: http") && USAGE.contains("[--inspect <port>]"));
+    }
+
+    /// ADR-017 D1 with the held drive (ADR-003 Amendment 13): `--inspect`
+    /// needs `--gdb`, which keeps the `RUN_FOR` drive, so an inspected run
+    /// always runs on it. On a one-cell run that could otherwise run held,
+    /// `--renode-drive held` is refused through `--gdb`'s clause and `auto`
+    /// picks `run-for` and says why; the same run without `--gdb` and
+    /// `--inspect` runs held. On a run that is not one-cell (an acyclic
+    /// board at bb's defaults, which `--gdb` leaves at 10 ms grants), the
+    /// predicate's first clause refuses `held` before `--gdb`'s, and `auto`
+    /// picks `run-for` without a line.
+    #[test]
+    fn inspect_runs_on_the_run_for_drive() {
+        let l = Time::from_us(10);
+        let one_cell = GrantFacts {
+            lattice: l,
+            max_quantum: l,
+            cyclic: false,
+            lookahead: false,
+            loop_quantum: None,
+        };
+        // An acyclic board at bb's defaults under --gdb: the kernel's
+        // lookahead is off (ADR-008 D10), which does not cap an acyclic
+        // plan's grants, so they stay at --max-quantum.
+        let acyclic_defaults = GrantFacts {
+            max_quantum: Time::from_ms(10),
+            ..one_cell
+        };
+        assert!(one_cell.one_cell() && !acyclic_defaults.one_cell());
+        let parsed = |args: &str, extra: &str, choice: &str, g: GrantFacts| {
+            let v: Vec<String> = format!("--for 1ms --out out {args} {extra}")
+                .split(' ')
+                .chain(["--renode-drive", choice])
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            let a = parse_args(&v).unwrap();
+            let mut rcfg = RenodeConfig::stm32f103(PathBuf::from("renode"), PathBuf::from("f.elf"));
+            set_debug(&mut rcfg, &a);
+            (a.renode_drive, rcfg.held_facts(Some(g)))
+        };
+        let facts =
+            |extra: &str, choice: &str| parsed("--max-quantum 10us", extra, choice, one_cell);
+        let at_defaults = |extra: &str, choice: &str| parsed("", extra, choice, acyclic_defaults);
+        for extra in [
+            "--gdb 0 --inspect 0",
+            "--gdb 3333 --inspect 3334 --gdb-wait off",
+        ] {
+            // Not one cell: clause 1 refuses held first, with its remedy
+            // (the one-cell reference or run-for); auto is run-for, silent.
+            let (choice, f) = at_defaults(extra, "held");
+            assert!(f.gdb, "{extra}: --gdb reaches the predicate");
+            let e = select_drive(choice, &f).unwrap_err();
+            assert!(
+                e.starts_with("--renode-drive held: ")
+                    && e.contains("longer than one lattice cell")
+                    && !e.contains("--gdb")
+                    && e.contains("--renode-drive run-for"),
+                "{extra}: {e}"
+            );
+            let (choice, f) = at_defaults(extra, "auto");
+            assert_eq!(
+                select_drive(choice, &f).unwrap(),
+                (RenodeDrive::RunFor, None),
+                "{extra}"
+            );
+            let (choice, f) = at_defaults(extra, "run-for");
+            assert_eq!(
+                select_drive(choice, &f).unwrap(),
+                (RenodeDrive::RunFor, None)
+            );
+            // One cell: --gdb's clause.
+            let (choice, f) = facts(extra, "held");
+            assert!(f.gdb, "{extra}: --gdb reaches the predicate");
+            let e = select_drive(choice, &f).unwrap_err();
+            assert!(
+                e.starts_with("--renode-drive held: ")
+                    && e.contains("--gdb")
+                    && e.contains("--renode-drive run-for"),
+                "{extra}: {e}"
+            );
+            let (choice, f) = facts(extra, "auto");
+            let (d, note) = select_drive(choice, &f).unwrap();
+            assert_eq!(d, RenodeDrive::RunFor, "{extra}");
+            assert!(note.is_some_and(|n| n.contains("--gdb")), "{extra}");
+            let (choice, f) = facts(extra, "run-for");
+            assert_eq!(
+                select_drive(choice, &f).unwrap(),
+                (RenodeDrive::RunFor, None)
+            );
+        }
+        // The control: the same one-cell run without them may run held.
+        let (choice, f) = facts("", "held");
+        assert!(!f.gdb);
+        assert_eq!(select_drive(choice, &f).unwrap(), (RenodeDrive::Held, None));
     }
 }

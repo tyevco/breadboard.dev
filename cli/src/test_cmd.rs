@@ -71,6 +71,11 @@ struct Opts {
     assert_files: Option<Vec<String>>,
     max_quantum: Option<String>,
     renode_quantum: Option<String>,
+    /// Renode's drive (ADR-003 Amendment 13), for every run of the case,
+    /// its reference included. Without it a run names no drive and takes
+    /// `bb run`'s default, `auto` since held step 3 (Amendment 15), so a
+    /// reference runs held where it may.
+    renode_drive: Option<String>,
     engine_order: Option<String>,
     lookahead: Option<String>,
     adc_push: Option<String>,
@@ -91,6 +96,7 @@ impl Opts {
             assert_files: self.assert_files.or_else(|| d.assert_files.clone()),
             max_quantum: self.max_quantum.or_else(|| d.max_quantum.clone()),
             renode_quantum: self.renode_quantum.or_else(|| d.renode_quantum.clone()),
+            renode_drive: self.renode_drive.or_else(|| d.renode_drive.clone()),
             engine_order: self.engine_order.or_else(|| d.engine_order.clone()),
             lookahead: self.lookahead.or_else(|| d.lookahead.clone()),
             adc_push: self.adc_push.or_else(|| d.adc_push.clone()),
@@ -241,6 +247,11 @@ fn opts(o: &mut Obj) -> Result<Opts, String> {
         assert_files: strs_opt(o, "assert_files")?,
         max_quantum: time(o.str_opt("max_quantum")?, "max_quantum")?,
         renode_quantum: time(o.str_opt("renode_quantum")?, "renode_quantum")?,
+        renode_drive: one_of(
+            o.str_opt("renode_drive")?,
+            "renode_drive",
+            &["auto", "held", "run-for"],
+        )?,
         engine_order: one_of(
             o.str_opt("engine_order")?,
             "engine_order",
@@ -602,6 +613,11 @@ fn run_argv(
     }
     if let Some(v) = &o.renode_quantum {
         a.extend(["--renode-quantum".into(), v.clone()]);
+    }
+    // The case's drive, its reference's too (spec/test.md, ADR-003
+    // Amendment 13).
+    if let Some(v) = &o.renode_drive {
+        a.extend(["--renode-drive".into(), v.clone()]);
     }
     if let Some(v) = &o.engine_order {
         a.extend(["--engine-order".into(), v.clone()]);
@@ -1820,6 +1836,52 @@ max = "0.7V"
         let e = parse(&no_bench.replace("schema = \"bb-test/0\"", "schema = \"bb-test/1\""))
             .unwrap_err();
         assert!(e.contains("upgrade bb"), "{e}");
+    }
+
+    /// The run option `renode_drive` (ADR-003 Amendment 13): a case's value
+    /// wins over `[defaults]`, it reaches every run of the case, the
+    /// reference included, and an unknown drive is refused.
+    #[test]
+    fn renode_drive_run_option() {
+        let no_bench = FILE.replace("bench = \"bench.toml\"\n", "");
+        // Without it, no run names a drive: every run, the reference
+        // included, takes bb run's default (auto, ADR-003 Amendment 15).
+        let tf = parse(&no_bench).unwrap();
+        for reference in [false, true] {
+            let argv =
+                run_argv(&tf, &tf.cases[0], Path::new("/o/x"), reference, false, None).unwrap();
+            assert!(!argv.iter().any(|a| a == "--renode-drive"), "{argv:?}");
+        }
+        let with = no_bench
+            .replace(
+                "probes = [\"VSYS\"]\n",
+                "probes = [\"VSYS\"]\nrenode_drive = \"auto\"\n",
+            )
+            .replace(
+                "reference = true\n",
+                "reference = true\nrenode_drive = \"held\"\n",
+            );
+        let tf = parse(&with).unwrap();
+        assert_eq!(tf.cases[0].o.renode_drive.as_deref(), Some("held"));
+        assert_eq!(tf.cases[1].o.renode_drive.as_deref(), Some("auto"));
+        for (case, reference, drive) in [(0, false, "held"), (0, true, "held"), (1, false, "auto")]
+        {
+            let argv = run_argv(
+                &tf,
+                &tf.cases[case],
+                Path::new("/o/x"),
+                reference,
+                false,
+                None,
+            )
+            .unwrap();
+            let j = argv.join(" ");
+            assert!(j.contains(&format!("--renode-drive {drive} ")), "{j}");
+            assert_eq!(argv.iter().filter(|a| *a == "--renode-drive").count(), 1);
+        }
+        let e = parse(&with.replace("renode_drive = \"auto\"", "renode_drive = \"lockstep\""))
+            .unwrap_err();
+        assert!(e.contains("renode_drive") && e.contains("run-for"), "{e}");
     }
 
     #[test]

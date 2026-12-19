@@ -48,6 +48,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+# bb's Renode workdirs, where the engine makes them (Rust's std::env::temp_dir).
+TMP = os.environ.get("TMPDIR") or "/tmp"
+# The line GDB echoes just before the `continue` that a Ctrl-C case interrupts.
+CONTINUE_MARK = "bb-gdb-gate: continue"
 FAILS = []
 
 
@@ -180,8 +184,23 @@ class Run:
 
     def wait_port(self):
         if not self.got_port.wait(120):
+            # bb's own startup timeout is as long, so its error would come
+            # too late: report what its Renode workdir says (ADR-008
+            # Amendment 13).
+            diag = self.workdir_state()
             self.p.kill()
-            raise RuntimeError(f"{self.out}: no GDB port: {self.err}")
+            raise RuntimeError(f"{self.out}: no GDB port: {self.err}{diag}")
+
+    def workdir_state(self):
+        out = []
+        for d in sorted(Path(TMP).glob(f"bb-renode-{self.p.pid}-*")):
+            for name, tail in (("gdb-stub.log", 20), ("renode.log", 15)):
+                try:
+                    lines = (d / name).read_text(errors="replace").splitlines()[-tail:]
+                except OSError:
+                    lines = ["(none)"]
+                out.append(f"\n  {d / name}:\n    " + "\n    ".join(lines))
+        return "".join(out) or "\n  (no Renode workdir)"
 
     def _read_err(self):
         for line in self.p.stderr:
@@ -193,13 +212,37 @@ class Run:
         self.got_port.set()
 
     def gdb(self, lines, name="gdb", interrupt_after=None, timeout=600):
+        """Run GDB in batch mode on `lines`. With `interrupt_after`, GDB gets
+        SIGINT that many seconds after it runs its first `continue` (an
+        `echo` marker just before it, read from GDB's output as it comes),
+        not after GDB starts: a fixed delay from GDB's start let a fast host
+        finish E1's 120 ms before the interrupt, and on a slow one could
+        come before GDB had connected (ADR-008 Amendment 13)."""
+        if interrupt_after is not None:
+            i = next(k for k, line in enumerate(lines) if line.split()[0] == "continue")
+            lines = [*lines[:i], f"echo {CONTINUE_MARK}\\n", *lines[i:]]
         script = Path(f"{self.out}.{name}.gdb")
         script.write_text("\n".join(["set pagination off", "set confirm off", "set remotetimeout 60",
                                      f"target remote :{self.port}", *lines]) + "\n")
         log = open(f"{self.out}.{name}.log", "w")
-        g = subprocess.Popen([self.a.gdb, "-nx", "-batch", "-x", str(script), str(self.board.elf)],
-                             stdout=log, stderr=subprocess.STDOUT)
-        if interrupt_after is not None:
+        cmd = [self.a.gdb, "-nx", "-batch", "-x", str(script), str(self.board.elf)]
+        tee = None
+        if interrupt_after is None:
+            g = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+        else:
+            g = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            continued = threading.Event()
+
+            def copy():
+                for line in g.stdout:
+                    log.write(line)
+                    if line.strip() == CONTINUE_MARK:
+                        continued.set()
+                continued.set()
+
+            tee = threading.Thread(target=copy, daemon=True)
+            tee.start()
+            continued.wait(timeout)
             time.sleep(interrupt_after)
             g.send_signal(signal.SIGINT)
         try:
@@ -207,6 +250,8 @@ class Run:
         except subprocess.TimeoutExpired:
             g.kill()
             g.wait()
+        if tee is not None:
+            tee.join(60)
         log.close()
         return Path(f"{self.out}.{name}.log").read_text()
 
@@ -236,8 +281,9 @@ def frame(p):
 class Intruder:
     """A client of Renode's internal GDB stub port (ADR-008 Amendment 8).
 
-    It finds the port in the run's Renode workdir (session.resc), connects as
-    soon as the port listens, sends qSupported and a `monitor python` (which
+    It finds the port in the run's Renode workdir (the `ready <port>` line of
+    gdb-stub.log: Renode's listener binds port 0, ADR-008 Amendment 13),
+    connects as soon as the port listens, sends qSupported and a `monitor python` (which
     would reach Renode's monitor if the stub served it) and records what came
     back: a GDB packet, or EOF/reset/silence. `connected` is its local
     endpoint, as bb reports a refused connection."""
@@ -250,12 +296,21 @@ class Intruder:
         self.t.start()
 
     def _stub_port(self):
-        for d in Path("/tmp").glob(f"bb-renode-{self.run.p.pid}-*"):
+        for d in Path(TMP).glob(f"bb-renode-{self.run.p.pid}-*"):
+            m = None
             try:
-                m = re.search(r"(?:bb_gdb_stub\(monitor\.Machine, |StartGdbServer )(\d+)",
-                              (d / "session.resc").read_text())
+                m = re.search(r"^ready (\d+)$", (d / "gdb-stub.log").read_text(), re.M)
             except OSError:
-                continue
+                pass
+            if m is None:
+                # A bb before ADR-008 Amendment 13 chose the port and wrote it
+                # into the session script (so Amendment 8's negative control
+                # against 14e95b5 still runs).
+                try:
+                    m = re.search(r"(?:bb_gdb_stub\(monitor\.Machine, |StartGdbServer )(\d+)",
+                                  (d / "session.resc").read_text())
+                except OSError:
+                    pass
             if m:
                 return int(m.group(1))
         return None
@@ -486,7 +541,7 @@ def gate(a, bs):
     # Ctrl-C, then detach or continue.
     for then in ("detach", "continue"):
         r = Run(a, sp, o / f"spike-intr-{then}", dur="5s")
-        glog = r.gdb(["continue", 'printf "INTR pc=%#x\\n", $pc', then], interrupt_after=1.5)
+        glog = r.gdb(["continue", 'printf "INTR pc=%#x\\n", $pc', then], interrupt_after=1.0)
         r.finish()
         check(r.rc == 0 and "SIGINT" in glog and same(r.h, base5.h) and not marks(r.out),
               f"spike: Ctrl-C then {then}: the run finishes, identical to the run without GDB, no mark")
@@ -576,7 +631,7 @@ def gate(a, bs):
           f"e1: the breakpoint session {a.e1_reps} times byte-identical")
     r = Run(a, e1, o / "e1-intr")
     glog = r.gdb(["continue", 'printf "INTR pc=%#x\\n", $pc', "stepi 700", 'printf "STEP pc=%#x\\n", $pc',
-                  "continue"], interrupt_after=5)
+                  "continue"], interrupt_after=1.0)
     r.finish()
     check(r.rc == 0 and "SIGINT" in glog and "STEP pc" in glog and "exited normally" in glog,
           "e1: Ctrl-C, 700 single-steps, continue: the run finishes")

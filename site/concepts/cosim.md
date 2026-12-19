@@ -38,7 +38,11 @@ Each iteration has four steps:
 Time is an integer number of **femtoseconds** (`u64`) everywhere a scheduling
 decision is made. No engine runs in the background between calls, and no
 engine's time ever passes the latest grant ("no engine free-runs",
-`AGENTS.md`).
+`AGENTS.md`). Renode's held drive, for one-cell runs, keeps one `RUN_FOR`
+open across a chunk of cells but holds Renode at every lattice point, so
+its time still stops at each grant (ADR-003 Amendment 13). `bb run` picks
+it by default for a one-cell run that may use it (`--renode-drive auto`,
+ADR-003 Amendment 15).
 
 ## The lattice
 
@@ -46,10 +50,11 @@ Renode advances in quanta. Its global quantum (`--renode-quantum`, default
 10 µs) is the **grant lattice** `L`: every grant boundary must be a multiple of
 it, and ngspice steps at most `L` and lands on every multiple of it.
 
-Because every `RUN_FOR` ends on the lattice, Renode's edge times depend on the
-lattice, not on how time is cut into grants. The README records that the
-spike gives the identical edge list at grants of 10 µs, 70 µs and 100 µs, and
-1, 10, 50 and 500 ms.
+Because every `RUN_FOR` ends on the lattice, and every hold of the held drive
+is a lattice point, Renode's edge times depend only on the lattice: how time
+is cut into grants and which drive ran change none of them. The README
+records that the spike gives the identical edge list at grants of 10 µs,
+70 µs and 100 µs, and 1, 10, 50 and 500 ms.
 
 The lattice is run configuration, like the seed: changing `--renode-quantum`
 changes results. `--max-quantum` (default 10 ms) is a pure cap on the length

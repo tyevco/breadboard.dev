@@ -633,7 +633,8 @@ Python prototype first, then the engine):
   <port>`, where the server line was before. The listener lives as long as
   the engine, because a reconnect goes to the same port. The engine no
   longer takes a port from `free_port` for External Control; the GDB stub
-  still does.
+  still does. *(2026-12-19: no longer; Renode's stub listener binds port 0
+  and logs the port it got, ADR-008 Amendment 13.)*
 - **The owner check.** For each accepted connection, the engine reads
   `/proc/net/tcp`. It takes the entry whose local address is the peer's
   and whose remote address is the listener's, and so finds the peer

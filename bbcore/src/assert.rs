@@ -640,6 +640,9 @@ struct State {
     cross_last: [Option<SolverPoint>; 2],
     /// An error found while evaluating (reported as `fail`).
     error: Option<String>,
+    /// The verdict, once its record is emitted (for
+    /// [`Assertions::expectations`], ADR-017 D8).
+    verdict: Option<AssertOutcome>,
 }
 
 /// The kernel's assertion evaluator: one per run.
@@ -838,6 +841,7 @@ impl Assertions {
                 };
             }
         }
+        self.states[k].verdict = Some(rec.outcome);
         let unit = spec.kind.unit();
         let msg = match &spec.msg {
             Some(m) => format!("{m}: {}", rec.detail),
@@ -932,6 +936,264 @@ impl Ctx<'_, '_> {
 
     fn inside(&self, ivs: &[(Time, Time)], t: Time) -> bool {
         ivs.iter().any(|&(a, b)| a <= t && t <= b)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expectations: the evaluator's state at an instant, for an observer
+// ---------------------------------------------------------------------------
+
+/// One assertion at an instant, for an observer that is not an output (the
+/// board inspector, ADR-017 D8): a pure read of the evaluator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Expectation {
+    pub name: String,
+    /// `Kind::name()`.
+    pub kind: &'static str,
+    /// The quantity's nets (`range`, `settle`, analog `at`).
+    pub signal: Option<Signal>,
+    pub state: ExpectState,
+    /// `range`: the quantity at `t` (µV); `settle`: the quantity at `t`
+    /// while an instance is open.
+    pub value_uv: Option<i64>,
+    /// `range`: the window's extremes so far `(µV, t)`.
+    pub lo: Option<(i64, Time)>,
+    pub hi: Option<(i64, Time)>,
+    /// `range`: the window has already failed; `settle`: the open
+    /// instance is past its deadline and its last entry into the band is
+    /// missing or after the deadline.
+    pub failed_so_far: bool,
+    /// `settle`: the open instance's absolute band (µV).
+    pub band_uv: Option<(Option<i64>, Option<i64>)>,
+    /// `at`: the last instance `(value, t, held)`.
+    pub last: Option<(i64, Time, bool)>,
+}
+
+/// What an assertion says at an instant (ADR-017 D8).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExpectState {
+    /// The window is not open at `t`, or its `while` level does not hold.
+    Inactive {
+        why: String,
+    },
+    In,
+    Out,
+    /// A `settle` instance before its deadline.
+    Settling {
+        deadline: Time,
+    },
+    /// `at`: instants only.
+    Instants,
+    /// `edge_timing`, `count`, `frequency`, `log`, `event`.
+    Records,
+    NotEvaluable {
+        why: String,
+    },
+    /// The window closed; its record's verdict.
+    Decided(AssertOutcome),
+}
+
+impl Assertions {
+    /// Every assertion's state at `t` (the end of the last window the
+    /// evaluator was given), with the kernel's net values at `t`. In spec
+    /// order. A pure read: it changes no state, so it cannot change a
+    /// verdict or a record (ADR-017 D6, D8).
+    pub fn expectations(&self, t: Time, nets: &NetValues) -> Vec<Expectation> {
+        self.specs
+            .iter()
+            .zip(&self.states)
+            .map(|(spec, st)| self.expectation(spec, st, t, nets))
+            .collect()
+    }
+
+    fn expectation(&self, spec: &Spec, st: &State, t: Time, nets: &NetValues) -> Expectation {
+        let signal = match &spec.kind {
+            Kind::Range { sig, .. } | Kind::Settle { sig, .. } => Some(sig.clone()),
+            Kind::At {
+                what: AtWhat::Analog(sig),
+                ..
+            } => Some(sig.clone()),
+            _ => None,
+        };
+        let mut e = Expectation {
+            name: spec.name.clone(),
+            kind: spec.kind.name(),
+            signal,
+            state: ExpectState::Records,
+            value_uv: None,
+            lo: None,
+            hi: None,
+            failed_so_far: false,
+            band_uv: None,
+            last: None,
+        };
+        if let Kind::Range { lim, .. } = &spec.kind {
+            e.lo = st.lo;
+            e.hi = st.hi;
+            // The verdict's own rule (`Limits::report`): a violated extreme.
+            e.failed_so_far = st.lo.is_some_and(|(v, _)| !lim.holds(v))
+                || st.hi.is_some_and(|(v, _)| !lim.holds(v));
+        }
+        if let Kind::At { lim, .. } = &spec.kind {
+            e.last = st.vals.last().map(|&(v, tv)| (v, tv, lim.holds(v)));
+        }
+        // What decides the state before the kind: the verdict, then what
+        // makes the assertion not evaluable.
+        if let Some(o) = st.verdict {
+            e.state = ExpectState::Decided(o);
+            return e;
+        }
+        if let Some(why) = &spec.not_evaluable {
+            e.state = ExpectState::NotEvaluable { why: why.clone() };
+            return e;
+        }
+        if let Some(req) = &spec.requires {
+            let need = LADDER.iter().position(|r| r == req).unwrap_or(0);
+            let have = LADDER.iter().position(|r| *r == self.rung).unwrap_or(0);
+            if have < need {
+                e.state = ExpectState::NotEvaluable {
+                    why: format!("requires the {req} rung; the run's is {}", self.rung),
+                };
+                return e;
+            }
+        }
+        if self.replay && !spec.analog_nets().is_empty() {
+            e.state = ExpectState::NotEvaluable {
+                why: "reads solver points; a replay has none".into(),
+            };
+            return e;
+        }
+        if let Some(err) = &st.error {
+            e.state = ExpectState::NotEvaluable {
+                why: format!("{err} (its verdict will be fail)"),
+            };
+            return e;
+        }
+        let pass_kind = match &spec.kind {
+            Kind::At { .. } => Some(ExpectState::Instants),
+            Kind::Range { .. } | Kind::Settle { .. } => None,
+            _ => Some(ExpectState::Records),
+        };
+        if let Some(s) = pass_kind {
+            e.state = s;
+            return e;
+        }
+        // range and settle: the window at t.
+        match st.open {
+            Some(o) if o <= t && o <= self.t_end => {}
+            Some(o) => {
+                e.state = ExpectState::Inactive {
+                    why: format!("the window opens at {}", fmt_t(o)),
+                };
+                return e;
+            }
+            None => {
+                e.state = ExpectState::Inactive {
+                    why: match &spec.window.after {
+                        Some((sel, _)) => {
+                            format!("the window has not opened: no {} yet", sel.label())
+                        }
+                        None => "the window has not opened".into(),
+                    },
+                };
+                return e;
+            }
+        }
+        if let Some(c) = st.close {
+            if c < t {
+                e.state = ExpectState::Inactive {
+                    why: format!("the window closed at {}", fmt_t(c)),
+                };
+                return e;
+            }
+        }
+        if let Some((net, level)) = &spec.window.while_level {
+            let now = self
+                .levels
+                .get(net)
+                .copied()
+                .or_else(|| match nets.get(net) {
+                    Some(PinSignal::Digital { level, .. }) => Some(level.as_bit()),
+                    _ => None,
+                });
+            if now != Some(*level) {
+                e.state = ExpectState::Inactive {
+                    why: match now {
+                        Some(l) => format!("while {net} = {level}: it is {l}"),
+                        None => format!("while {net} = {level}: it has no level"),
+                    },
+                };
+                return e;
+            }
+        }
+        let value = |sig: &Signal| -> Option<f64> {
+            let v = match nets.get(&sig.net)? {
+                PinSignal::Analog { volts } => *volts,
+                PinSignal::Digital { .. } => return None,
+            };
+            match &sig.minus {
+                None => Some(v),
+                Some(m) => match nets.get(m)? {
+                    PinSignal::Analog { volts } => Some(v - *volts),
+                    PinSignal::Digital { .. } => None,
+                },
+            }
+        };
+        match &spec.kind {
+            Kind::Range { sig, lim } => {
+                let Some(v) = value(sig) else {
+                    e.state = ExpectState::Inactive {
+                        why: format!("{} has no analog value at {}", sig.label(), fmt_t(t)),
+                    };
+                    return e;
+                };
+                let uv = volts_to_microvolts(v);
+                e.value_uv = Some(uv);
+                e.state = if lim.holds(uv) {
+                    ExpectState::In
+                } else {
+                    ExpectState::Out
+                };
+            }
+            Kind::Settle { sig, .. } => {
+                // The latest open instance (the evaluator keeps them in
+                // event order).
+                let Some(inst) = st.open_inst.last() else {
+                    e.state = ExpectState::Inactive {
+                        why: "no open instance (no event yet, or the last one ended)".into(),
+                    };
+                    return e;
+                };
+                e.band_uv = Some((
+                    inst.lo.map(volts_to_microvolts),
+                    inst.hi.map(volts_to_microvolts),
+                ));
+                let v = value(sig);
+                e.value_uv = v.map(volts_to_microvolts);
+                if t < inst.deadline {
+                    e.state = ExpectState::Settling {
+                        deadline: inst.deadline,
+                    };
+                    return e;
+                }
+                e.failed_so_far = inst.t_in.is_none_or(|ti| ti > inst.deadline);
+                let Some(v) = v else {
+                    e.state = ExpectState::Inactive {
+                        why: format!("{} has no analog value at {}", sig.label(), fmt_t(t)),
+                    };
+                    return e;
+                };
+                // The evaluator's own band test (`update`, `inn`).
+                let inside = inst.lo.is_none_or(|l| v >= l) && inst.hi.is_none_or(|h| v <= h);
+                e.state = if inside {
+                    ExpectState::In
+                } else {
+                    ExpectState::Out
+                };
+            }
+            _ => {}
+        }
+        e
     }
 }
 
@@ -1780,6 +2042,19 @@ mod tests {
         edges: &[(u64, &str, u8)],
         logs: &[(u64, &str)],
     ) -> Vec<Event> {
+        run_obs(specs, bounds, edges, logs, &mut |_, _, _| {})
+    }
+
+    /// [`run`], with an observer called after every window with the
+    /// evaluator and the net values at the window's end (A and B analog, D
+    /// and E digital), as the scheduler's step 5 calls a probe.
+    fn run_obs(
+        specs: Vec<Spec>,
+        bounds: &[u64],
+        edges: &[(u64, &str, u8)],
+        logs: &[(u64, &str)],
+        obs: &mut dyn FnMut(Time, &Assertions, &NetValues),
+    ) -> Vec<Event> {
         let t_end = Time::from_fs(*bounds.last().unwrap() * US);
         let mut a = Assertions::new(specs, t_end, "fast").unwrap();
         let wave = |t: u64| -> f64 {
@@ -1863,6 +2138,22 @@ mod tests {
             // As the scheduler emits them: by time, assertion order at ties.
             v.sort_by_key(Event::time);
             out.extend(v);
+            let mut at_now = NetValues::new();
+            at_now.insert("A".into(), PinSignal::analog(wave(now)));
+            at_now.insert("B".into(), PinSignal::analog(1.0));
+            for n in ["D", "E"] {
+                let hi = edges
+                    .iter()
+                    .rfind(|e| e.1 == n && e.0 <= now)
+                    .is_some_and(|e| e.2 == 1);
+                let lv = if hi {
+                    crate::signal::Level::High
+                } else {
+                    crate::signal::Level::Low
+                };
+                at_now.insert(n.into(), PinSignal::digital(lv, Time::ZERO));
+            }
+            obs(Time::from_fs(now * US), &a, &at_now);
             prev = now;
         }
         out
@@ -2428,5 +2719,264 @@ mod tests {
         assert_eq!(log_field("x", "code", Unit::Count), None);
         assert_eq!(fmt_fs(45_261_750_000_000), "45.26175 ms");
         assert_eq!(fmt_uv(-792_874), "-0.792874 V");
+    }
+
+    /// The expectations of `specs` after the window ending at each of
+    /// `bounds` (us), by name.
+    fn expect_at(specs: Vec<Spec>, bounds: &[u64]) -> Vec<(u64, BTreeMap<String, Expectation>)> {
+        let mut seen = Vec::new();
+        run_obs(specs, bounds, EDGES, LOGS, &mut |t, a, nets| {
+            let by: BTreeMap<String, Expectation> = a
+                .expectations(t, nets)
+                .into_iter()
+                .map(|e| (e.name.clone(), e))
+                .collect();
+            seen.push((t.as_fs() / US, by));
+        });
+        seen
+    }
+
+    fn state_at(seen: &[(u64, BTreeMap<String, Expectation>)], t: u64, name: &str) -> Expectation {
+        seen.iter()
+            .find(|(x, _)| *x == t)
+            .and_then(|(_, by)| by.get(name).cloned())
+            .unwrap_or_else(|| panic!("no expectation {name} at {t} us"))
+    }
+
+    fn range(name: &str, net: &str, max_uv: i64) -> Spec {
+        spec(
+            name,
+            Kind::Range {
+                sig: sig(net, None),
+                lim: Limits {
+                    min: None,
+                    max: Some(max_uv),
+                },
+            },
+        )
+    }
+
+    /// ADR-017 D8: a `range` from its opening to its close: inactive before
+    /// it opens, in and out by the value at `t` (rounded to µV like every
+    /// other value), `failed_so_far` from the window's extremes once a
+    /// value has been out, and the record's verdict once decided.
+    #[test]
+    fn expectations_of_a_range_follow_its_window() {
+        let mut r = range("r", "A", 1_200_000);
+        r.window.from = Time::from_us(100);
+        r.window.to = Some(Time::from_us(500));
+        let seen = expect_at(vec![r], &[50, 150, 210, 300, 360, 500, 600]);
+        let e = state_at(&seen, 50, "r");
+        assert!(
+            matches!(&e.state, ExpectState::Inactive { why } if why.contains("opens at")),
+            "{e:?}"
+        );
+        assert_eq!(e.kind, "range");
+        assert_eq!(e.signal, Some(sig("A", None)));
+        let e = state_at(&seen, 150, "r");
+        assert_eq!(
+            (e.state, e.value_uv, e.failed_so_far),
+            (ExpectState::In, Some(1_150_000), false)
+        );
+        let e = state_at(&seen, 210, "r");
+        assert_eq!((e.state, e.value_uv), (ExpectState::Out, Some(1_210_000)));
+        // Out at 300 us, and the peak (1.255 V at 255 us) is past.
+        let e = state_at(&seen, 300, "r");
+        assert_eq!((e.state, e.failed_so_far), (ExpectState::Out, true));
+        assert_eq!(e.hi, Some((1_255_000, Time::from_us(255))));
+        assert_eq!(e.lo, Some((1_100_000, Time::from_us(100))));
+        // In again, but it has already failed.
+        let e = state_at(&seen, 360, "r");
+        assert_eq!(
+            (e.state, e.value_uv, e.failed_so_far),
+            (ExpectState::In, Some(1_150_000), true)
+        );
+        // The window is closed but not decided at its own boundary: still
+        // applying (a closed interval).
+        assert_eq!(state_at(&seen, 500, "r").state, ExpectState::In);
+        assert_eq!(
+            state_at(&seen, 600, "r").state,
+            ExpectState::Decided(AssertOutcome::Fail)
+        );
+    }
+
+    /// ADR-017 D8: `after` with a delay, `until` and `while`.
+    #[test]
+    fn expectations_follow_after_until_and_while() {
+        let mut a = range("a", "A", 2_000_000);
+        a.window.after = Some((
+            Sel::Edge {
+                net: "D".into(),
+                level: 1,
+            },
+            Time::from_us(20),
+        ));
+        a.window.until = Some(Sel::Edge {
+            net: "E".into(),
+            level: 0,
+        });
+        let mut w = range("w", "A", 2_000_000);
+        w.window.while_level = Some(("D".into(), 1));
+        let seen = expect_at(vec![a, w], &[50, 110, 150, 300, 320, 600]);
+        let e = state_at(&seen, 50, "a");
+        assert!(
+            matches!(&e.state, ExpectState::Inactive { why } if why.contains("D rise")),
+            "{e:?}"
+        );
+        let e = state_at(&seen, 110, "a");
+        assert!(
+            matches!(&e.state, ExpectState::Inactive { why } if why.contains("0.12 ms")),
+            "{e:?}"
+        );
+        assert_eq!(state_at(&seen, 150, "a").state, ExpectState::In);
+        assert_eq!(state_at(&seen, 300, "a").state, ExpectState::In);
+        // E fell at 310 us: decided at the exchange after the close.
+        assert_eq!(
+            state_at(&seen, 320, "a").state,
+            ExpectState::Decided(AssertOutcome::Pass)
+        );
+        // While D is high (100-300 us, from 420 us).
+        let e = state_at(&seen, 50, "w");
+        assert!(
+            matches!(&e.state, ExpectState::Inactive { why } if why.contains("while D")),
+            "{e:?}"
+        );
+        assert_eq!(state_at(&seen, 150, "w").state, ExpectState::In);
+        assert!(matches!(
+            state_at(&seen, 300, "w").state,
+            ExpectState::Inactive { .. }
+        ));
+        assert_eq!(
+            state_at(&seen, 600, "w").state,
+            ExpectState::Decided(AssertOutcome::Pass)
+        );
+    }
+
+    fn settle(name: &str, hi: BandEdge) -> Spec {
+        spec(
+            name,
+            Kind::Settle {
+                sig: sig("A", None),
+                net: "D".into(),
+                level: 0,
+                within: Time::from_us(100),
+                lo: None,
+                hi: Some(hi),
+            },
+        )
+    }
+
+    /// ADR-017 D8: a `settle` instance (D falls at 300 us, A falls 1 mV/us
+    /// from 1.21 V, deadline 400 us) is settling before its deadline, then
+    /// in or out of its absolute band, with `failed_so_far` for a late
+    /// entry and for no entry, by the verdict's own rule.
+    #[test]
+    fn expectations_of_settle_before_and_after_the_deadline() {
+        let specs = vec![
+            settle("abs", BandEdge::Abs(1_150_000)),
+            settle("rel", BandEdge::Rel(950_000)),
+            settle("late", BandEdge::Abs(1_100_000)),
+            settle("never", BandEdge::Abs(900_000)),
+        ];
+        let seen = expect_at(specs, &[200, 350, 405, 415, 600]);
+        let e = state_at(&seen, 200, "abs");
+        assert!(matches!(e.state, ExpectState::Inactive { .. }), "{e:?}");
+        for n in ["abs", "rel", "late", "never"] {
+            let e = state_at(&seen, 350, n);
+            assert_eq!(
+                e.state,
+                ExpectState::Settling {
+                    deadline: Time::from_us(400)
+                },
+                "{n}"
+            );
+            assert_eq!(e.value_uv, Some(1_160_000), "{n}");
+        }
+        // Entered at 360 us: in, never failed.
+        let e = state_at(&seen, 405, "abs");
+        assert_eq!(
+            (e.state, e.failed_so_far, e.band_uv),
+            (ExpectState::In, false, Some((None, Some(1_150_000))))
+        );
+        // A relative band is fixed at the event: 95 % of 1.21 V.
+        let e = state_at(&seen, 405, "rel");
+        assert_eq!(
+            (e.state, e.failed_so_far, e.band_uv),
+            (ExpectState::In, false, Some((None, Some(1_149_500))))
+        );
+        // Not in the band by the deadline: out, failed so far.
+        let e = state_at(&seen, 405, "late");
+        assert_eq!((e.state, e.failed_so_far), (ExpectState::Out, true));
+        // In the band since 410 us, after the deadline: in, but failed.
+        let e = state_at(&seen, 415, "late");
+        assert_eq!((e.state, e.failed_so_far), (ExpectState::In, true));
+        let e = state_at(&seen, 415, "never");
+        assert_eq!((e.state, e.failed_so_far), (ExpectState::Out, true));
+        // D rose at 420 us: the instances ended; the verdicts at the end.
+        assert_eq!(
+            state_at(&seen, 600, "abs").state,
+            ExpectState::Decided(AssertOutcome::Pass)
+        );
+        assert_eq!(
+            state_at(&seen, 600, "late").state,
+            ExpectState::Decided(AssertOutcome::Fail)
+        );
+    }
+
+    /// ADR-017 D8: `at` gives its last instance; the record kinds give
+    /// `records`; `requires` above the run's rung and `not_evaluable` give
+    /// not evaluable; and reading expectations at every window changes no
+    /// record (a pure read).
+    #[test]
+    fn expectations_of_the_other_kinds_and_purity() {
+        let mut specs = all_specs();
+        let mut q = range("rung", "A", 2_000_000);
+        q.requires = Some("pi".into());
+        specs.push(q);
+        let mut n = range("na", "A", 2_000_000);
+        n.not_evaluable = Some("no model".into());
+        specs.push(n);
+        let seen = expect_at(specs.clone(), &[150, 450, 600]);
+        let e = state_at(&seen, 150, "at");
+        assert_eq!(
+            (e.state, e.last),
+            (
+                ExpectState::Instants,
+                Some((1_100_000, Time::from_us(100), true))
+            )
+        );
+        let e = state_at(&seen, 450, "at");
+        assert_eq!(e.last, Some((1_090_000, Time::from_us(420), true)));
+        assert_eq!(
+            state_at(&seen, 450, "level").last,
+            Some((1, Time::from_us(150), true))
+        );
+        for k in [
+            "timing", "cross", "count", "freq", "log", "present", "events",
+        ] {
+            assert_eq!(state_at(&seen, 150, k).state, ExpectState::Records, "{k}");
+        }
+        assert!(matches!(
+            state_at(&seen, 150, "rung").state,
+            ExpectState::NotEvaluable { why } if why.contains("requires the pi rung")
+        ));
+        assert_eq!(
+            state_at(&seen, 150, "na").state,
+            ExpectState::NotEvaluable {
+                why: "no model".into()
+            }
+        );
+        // At the run's end every one is decided, with its record's outcome.
+        let recs = run(specs.clone(), &[150, 450, 600], EDGES, LOGS);
+        for (name, e) in &seen.last().unwrap().1 {
+            assert_eq!(e.state, ExpectState::Decided(get(&recs, name).0), "{name}");
+        }
+        // The records with the observer are the records without it.
+        let mut n = 0;
+        let with = run_obs(specs, &[150, 450, 600], EDGES, LOGS, &mut |t, a, nets| {
+            n += a.expectations(t, nets).len();
+        });
+        assert_eq!(with, recs);
+        assert!(n > 0);
     }
 }

@@ -5,6 +5,10 @@
 #   ngspice-stall  H1/H2's watchdog and lattice-snap gate (a timing gate: nightly since H1)
 #   dms-home       E3's full gate (make test keeps dms-home-test)
 #   dms-vsense     E2's full gate (make test keeps dms-vsense-test)
+#   held-equiv     the held Renode drive against every eligible one-cell reference (ADR-003
+#                  Amendment 13, HG4; since O0b held step 1)
+#   inspect-api    the board inspector's gate, ADR-017 G4 (over its make test budget: approver
+#                  decision 3, until it is measured on the baseline host)
 # A nightly failure is a release blocker for the next milestone merge (D11), not a badge.
 name: nightly
 
@@ -36,6 +40,10 @@ jobs:
             target: dms-home
           - gate: dms-vsense
             target: dms-vsense
+          - gate: held-equiv
+            target: held-equiv
+          - gate: inspect-api
+            target: inspect-api
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/.cache/bb-target
       CARGO_TERM_COLOR: always

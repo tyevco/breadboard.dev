@@ -49,8 +49,12 @@ make test        # the exit gate alone
     their `load = "none"` twins (see [the E2 demo](./demo-e2)).
 13. **`dms-home-test`**: E3's one full step at 446 PPS on dial-me-spinner's
     detent sheet against the suite (see [the E3 demo](./demo-e3)).
-14. **`ec-reconnect`**: the one-cell references with the Renode engine
-    replacing its External Control connection every 2 000 messages.
+14. **`ec-reconnect`**: the one-cell references of the ADC and feedback
+    boards with the Renode engine replacing its External Control
+    connection every 2 000 messages, against their committed hashes: both
+    in Renode's held drive, in chunks of 1 000 and of 100 cells, and both
+    in the `RUN_FOR` drive (ADR-003 Amendment 13, gate HG3; the ADC
+    board's `RUN_FOR` leg since Amendment 15).
 15. **`packages`**: every package file, lockfile, project, bench and
     `board.bbm` against `spec/schema`, `bb pkg lint`, `bb pkg test`, current
     `bb.lock` files, and that nothing local-only is committed.
@@ -114,12 +118,36 @@ order they run in):
     the CLI reference, every `make test` step in this list and in the
     README.
 
+The held Renode drive (ADR-003 Amendment 13, outside the Phase 2 plan)
+added one step, which runs right after `ec-reconnect`:
+
+33. **`held-equiv-test`** (gate HG2): short one-cell runs of the spike,
+    feedback, the ADC board (with `--verify every`) and E1 in both Renode
+    drives (`--renode-drive held` and `run-for`): `nets.csv`, `nets.vcd`
+    and the whole `events.jsonl` identical, and each held `renode.log`
+    with no External Control warning or error and the same warnings as
+    the `RUN_FOR` run's. Also feedback held in the other engine order, the
+    spike on a 20 µs lattice, and a held run with an empty cache that
+    leaves exactly one JIT startup profile. Then the selection:
+    `--renode-drive auto` drives a one-cell run held, keeps the spike's
+    default run (10 ms grants) on `RUN_FOR`, and keeps W1 and W2 on
+    `RUN_FOR` with its reason, since they bind a brown-out input; on
+    these three an explicit `held` is refused before any output. Since
+    `auto` is `bb run`'s default (ADR-003 Amendment 15), five runs have
+    no `--renode-drive` at all: the one-cell runs of the spike, feedback
+    and E1 must be held, and the spike's default run and W1 must run on
+    `RUN_FOR`. Every Renode starts fresh (a held run never leases from
+    the pool).
+
 ## Pooled or fresh: `POOL=0`
 
 `make test` and the gate targets run on a **warm Renode pool** by default
 (ADR-004 Part B): each `bb run` leases a pre-warmed Renode process instead of
 starting one. A run that finds no idle process starts Renode fresh, and the
-outputs are the same either way (`make pool-equiv` checks this).
+outputs are the same either way (`make pool-equiv` checks this). A one-cell
+reference that runs in Renode's held drive, as `bb run`'s default (`auto`)
+drives one where it may, never leases: it starts Renode fresh, so its drive
+depends only on its arguments (ADR-003 Amendments 13 and 15).
 
 ```sh
 make test              # on a warm pool (POOL_SLOTS, default 5)
@@ -178,9 +206,33 @@ clippy, packages, `make test` without `cargo-test`), `cargo-test`
 
 `.github/workflows/nightly.yml` is the nightly tier: once a day on `main`
 (and by hand), one job each for `make test POOL=0` (the `fresh` job),
-`make ec-long`, `make ngspice-stall`, `make dms-home` and `make dms-vsense`.
-`make nightly` runs the same locally. A nightly failure blocks the next
-milestone merge.
+`make ec-long`, `make ngspice-stall`, `make dms-home`, `make dms-vsense`,
+`make held-equiv` (the held Renode drive against every eligible one-cell
+reference, ADR-003 Amendment 13) and `make inspect-api`. `make nightly`
+runs the same locally. A nightly failure blocks the next milestone merge.
+
+`make inspect-api` is the board inspector's gate (ADR-017): `bb run --gdb
+--inspect` on E1, over HTTP (see
+[Inspect the board at a breakpoint](./debugging#inspect-the-board-at-a-breakpoint)).
+With no debugger stop the inspector is passive: the committed ok-cold
+hashes, and every output file equal to the same run without `--inspect`,
+while a client reads the snapshot in a tight loop; at reset the layout's
+two views are served, only with the token. At two breakpoints, every
+value equals `nets.csv` at the circuit's time to the µV (the reference
+run's at the first, the run's own at the second), the halt, the PC and
+the pending CPU changes are checked against GDB and the run's `pin_edge`
+records, the colours against the assertions, every pad of the layout's
+front view is on its net of the `.kicad_pcb` with its net's value, each
+analog one against `nets.csv` as the labels are, and the same session
+without `--inspect` gives the same files. It took a median of 35.7 s on
+a 4-CPU host, over its `make test` budget of 30 s, so it runs in the nightly tier until it is measured on
+the baseline host (ADR-017, approver decision 3). Its local companion,
+`make inspect-test`, adds the page in headless Chromium (Playwright, not
+installed by `make setup`) with screenshots, the layout from the front
+and the back in both colour modes with its layer switches, a deliberately
+violated assertion, the wrong-order negative control, an attach halt and five
+repeats; `make stop-view-test` checks the CPU engine's stop view with
+Renode and GDB alone.
 
 `.github/workflows/docs.yml` builds this site and deploys it to GitHub Pages
 on a push to `main` that touches `site/`, `docs/`, `spec/` or `README.md`.

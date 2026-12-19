@@ -43,7 +43,7 @@
 #                                           except grants, run.json's load records,
 #                                           the TACQ refusal on the project path, and 10-run
 #                                           determinism (sag)
-#   scripts/dms_vsense.sh ref <bb> <out>    the one-cell references only (for golden-update)
+#   scripts/dms_vsense.sh ref <bb> <out>    the one-cell references only (for golden-update, run-for)
 #   scripts/dms_vsense.sh update <out>      write tests/golden/dms-vsense from <out>'s references
 #   scripts/dms_vsense.sh prepare <bb>      only make the project copies (cost-table)
 #   scripts/dms_vsense.sh run <bb> <out> <cases...>   only run the named cases at bb's defaults, no
@@ -261,10 +261,14 @@ do_test_scripted() { # <bb> <out>
   done
 }
 
+# The references' drive: empty (bb run's default, auto since ADR-003 Amendment 15: held where the run
+# may use it) except in the ref mode, which makes the goldens and runs them on the run-for drive
+# (ADR-003 decision 13, open point 4).
+REF_DRIVE=
 do_ref() { # <bb> <out> <cases...>
   local bb=$1 out=$2
   shift 2
-  run_many "$bb" "$out" "-ref" "--lookahead off --adc-push every" "$@"
+  run_many "$bb" "$out" "-ref" "--lookahead off --adc-push every${REF_DRIVE:+ $REF_DRIVE}" "$@"
 }
 
 do_gate() { # <bb> <out>
@@ -344,7 +348,7 @@ case $MODE in
   test) do_test "$BB" "$OUT" ;;
   test-scripted) do_test_scripted "$BB" "$OUT" ;;
   gate) do_gate "$BB" "$OUT" ;;
-  ref) prepare "$BB"; do_ref "$BB" "$OUT" "${CASES[@]}" ;;
+  ref) prepare "$BB"; REF_DRIVE="--renode-drive run-for"; do_ref "$BB" "$OUT" "${CASES[@]}" ;;
   run) shift 2; prepare "$BB"; run_many "$BB" "$OUT" "" "" "$@" ;;
   *) sed -n '2,44p' "$0"; exit 2 ;;
 esac

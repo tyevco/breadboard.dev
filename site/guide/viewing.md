@@ -6,6 +6,14 @@ this page says which ones and what to expect from them (Phase 2 E4,
 ADR-016). The second half of the page shows how to debug a run's firmware
 from VS Code.
 
+These viewers read a run's files after it ends. To see the board while
+the firmware is halted at a breakpoint, with every pin of the schematic
+labelled by its net's value and each board's layout where it has one
+(its `.kicad_pcb`, from the front and the back) with its pads and copper coloured by status
+or voltage, use the board inspector of a debug run
+instead (`bb run --gdb <port> --inspect <port>`, see
+[Inspect the board at a breakpoint](./debugging#inspect-the-board-at-a-breakpoint)).
+
 ## Which file to open
 
 | File | What it holds | Open it in |

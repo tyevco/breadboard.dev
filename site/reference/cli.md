@@ -41,7 +41,9 @@ usage: bb run --netlist <board.cir> --firmware <elf> --target <ref> --for <time>
               [--max-quantum 10ms] [--renode-quantum 10us] [--sample-rate 100kHz] [--seed 0]
               [--renode <path>] [--verify edges] [--no-verify] [--engine-order mcu-first]
               [--lookahead on|off] [--adc-push change|every]
-              [--renode-pool env|off] [--uart-log on|off] [--gdb <port> [--gdb-wait on|off]]
+              [--renode-pool env|off] [--renode-drive auto|held|run-for]
+              [--uart-log on|off]
+              [--gdb <port> [--gdb-wait on|off] [--inspect <port>]]
               [--ngspice-watchdog 200000,10000] [--ngspice-lattice-snap on|off]
               [--assert <file.toml> ...] [--image <instance>=<file.elf> ...]
               [--pi-oe pin-cnf|fixed] [--operating-point] [--limits]
@@ -91,10 +93,12 @@ There are two front ends:
 | `--lookahead on\|off` | CPU lookahead for boards with a feedback loop. On by default whenever the lookahead plugin is loaded. Changes only the grant records; `off` is the one-cell reference. |
 | `--lookahead-plugin auto\|always\|never` | Load Renode's lookahead plugin (default `auto`: boards with a feedback loop). The plugin is inert; a test knob. |
 | `--adc-push change\|every` | When an `adc_in` pin's value reaches the MCU's ADC: at the lattice points where it changes (default), or at every lattice point (the reference of the equivalence gate). A test knob. |
-| `--renode-pool env\|off` | `env` (default): lease a pre-warmed Renode from the pool in `$BB_RENODE_POOL` when one is idle, else start fresh. `off`: always fresh. Never changes the outputs. |
+| `--renode-pool env\|off` | `env` (default): lease a pre-warmed Renode from the pool in `$BB_RENODE_POOL` when one is idle, else start fresh. `off`: always fresh. A held run (`--renode-drive held`, or `auto`, the default, on an eligible one-cell run) and a `--gdb` run always start fresh. Never changes the outputs. |
+| `--renode-drive auto\|held\|run-for` | How Renode is advanced. `run-for`: one `RUN_FOR` per advance. `held`: for one-cell runs only (`--max-quantum` equal to `--renode-quantum`, or a feedback board with lookahead off; not with `--gdb` or a brown-out input), one `RUN_FOR` per chunk of cells with Renode held at every lattice point by External Control's time-elapsed callback; a held run never leases from the pool; refused before any output when the run may not use it. `auto` (default since ADR-003 Amendment 15): `held` when the run may use it, else `run-for`; on a one-cell run that `--gdb` or a brown-out input keeps on `run-for` it says why on stderr. Never changes the outputs (ADR-003 Amendment 13). A held run, `auto`'s included, fails if something other than `bb` resets the machine (a firmware reset or a watchdog), which `run-for` completes: use `--renode-drive run-for` there. |
 | `--uart-log on\|off` | `on` (default): on the nRF52840, every line the firmware writes to UARTE0/1 becomes an `info` log record at the time of its last byte. |
 | `--gdb <port>` | Debug the firmware with GDB: a GDB remote server on `127.0.0.1:<port>` (`0`: a free port, printed). Forces lookahead off and starts Renode fresh. A breakpoint, a step, a write or a peripheral read can change the results, and the first one marks the run; attaching, halting, reading and detaching do not. See [Debugging with GDB](../guide/debugging). |
 | `--gdb-wait on\|off` | `on` (default): the CPU waits at reset until a debugger attaches and continues. `off`: the run starts at once; attach at any time. |
+| `--inspect <port>` | With `--gdb`, on a project: while the run lasts, serve a read-only view of the board (ADR-017) at `http://127.0.0.1:<port>/<token>/` (`0`: a free port; the URL with its per-run token is printed on stderr). It draws the project's KiCad sheets with each pin labelled by its net's value at the circuit's last exchange, coloured by the run's assertions, and each board's layout where it has one (its `.kicad_pcb`, from the front and the back) with its pads and copper coloured the same way or by voltage, and shows the CPU's halt (reason, virtual time, PC and symbol) and its pin changes the circuit has not seen yet. Reads only: a run with `--inspect` gives the same outputs as without it, and `run.json` does not record it. Refused without `--gdb`, on a board file, with `--elaborate-only` or `--operating-point`, on `--gdb`'s own port, and when the node values it saves would exceed 2048 MB. Like every `--gdb` run, it runs on the `run-for` drive (`--renode-drive held` is refused; `auto`, the default, picks `run-for`). See [Inspect the board at a breakpoint](../guide/debugging#inspect-the-board-at-a-breakpoint). |
 
 The full help text (`bb --help`) explains each option in more detail.
 
@@ -194,7 +198,10 @@ usage: bb pool run [--slots N] [--max-runs K] [--rss-limit-mb M] [--renode <path
 A warm Renode pool (ADR-004 Part B): pre-warmed Renode processes that
 `bb run` (and the Renode engine tests) lease instead of starting Renode, when
 `BB_RENODE_POOL` names the pool's socket. A run that finds no idle process
-starts Renode fresh. Outputs are identical either way.
+starts Renode fresh, and so do a held run, which `auto` (`bb run`'s
+default since ADR-003 Amendment 15) picks for an eligible one-cell run,
+and a `--gdb` run (ADR-003 Amendment 13, ADR-008 D10). Outputs are
+identical either way.
 
 | Subcommand / option | Meaning |
 | --- | --- |

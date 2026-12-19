@@ -764,17 +764,22 @@ names any (each file's name and text, in order; ADR-010 Amendment 3);
 `packages` (each one's id, version, `source`: `path` for a local package,
 else its `registry+<url>` source, ADR-011; and tree) and `platforms` (the
 locked hashes); `deck_sha256`;
-`options` (every run option that can change results, the probes (since
-Phase 2 H6 without `adc_model`: `--adc-model` was removed with Renode's
-stock ADC, ADR-015 D9), and
+`options` (every run option that can change results, the Renode drive of a
+run in Renode's held drive, which changes none (ADR-003 Amendment 13), the
+probes (since Phase 2 H6 without `adc_model`: `--adc-model` was removed
+with Renode's stock ADC, ADR-015 D9), and
 `ngspice_watchdog`: `max_points_per_cell` and
 `max_points_without_progress`, the progress watchdog's limits, which decide
 whether a run completes or fails with `NoProgress`, ADR-015 D1;
 `ngspice_lattice_snap`: `"off"`, only for a run with
 `bb run --ngspice-lattice-snap off`, ngspice's step clamp before the
 lattice snap, kept to reproduce the SAADC stall (ADR-015 Amendment 4), and
-absent otherwise; with `--gdb` also `gdb` and `gdb_wait`); `debug`, `true` for a run with a
-debugger attached (`bb run --gdb`, ADR-008 D10 and Amendment 7) and
-absent otherwise: a debug run is never compared against a reference; and
-`versions`. `bb run` flags a view whose provenance is `estimated` or
+absent otherwise; `renode_drive`: `"held"`, only for a run in Renode's
+held drive (`bb run --renode-drive held`, or `auto`, the default since
+ADR-003 Amendment 15, on a run that may use it; ADR-003 Amendment 13),
+recorded so that a reference can be traced to the drive that made it, and
+absent otherwise; with `--gdb` also `gdb` and `gdb_wait`); `debug`, `true`
+for a run with a debugger attached (`bb run --gdb`, ADR-008 D10 and
+Amendment 7) and absent otherwise: a debug run is never compared against a
+reference; and `versions`. `bb run` flags a view whose provenance is `estimated` or
 `agent_generated` in its summary.

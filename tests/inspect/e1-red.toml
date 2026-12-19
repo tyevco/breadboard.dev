@@ -1,0 +1,15 @@
+# tests/inspect/e1-red.toml: a DELIBERATELY VIOLATED expectation for the board inspector's own
+# test (make inspect-test, ADR-017 G5). It is not a design rule: its limit is chosen below every
+# value +3V3 takes on E1 cold after power-up, so the run's +3V3 pins must be coloured red (out)
+# at every halt, and the run's 3V3-RED record must fail. Never pass it to a run whose verdicts
+# matter.
+schema = "bb-bench/1"
+
+# +3V3 at most 2.5 V: E1 cold holds +3V3 at about 2.93 V (min(3.3 V, VSYS - 44.167 mV) with VSYS
+# about 2.97 V), so this is out from the first solver point.
+[[assert]]
+name = "3V3-RED"
+kind = "range"
+net = "+3V3"
+max = "2.5V"
+msg = "a deliberately violated limit (the inspector's red check)"

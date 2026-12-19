@@ -1,0 +1,717 @@
+/* The board inspector's page (ADR-017 D12). Classes only: the CSP forbids
+   inline style, and the SVGs carry classes and presentation attributes. */
+
+:root {
+  --c-in: #1a7f37;
+  --c-out: #cf222e;
+  --c-none: #6e7781;
+  --c-text: #1f2328;
+  --c-muted: #59636e;
+  --c-line: #d1d9e0;
+  --c-panel: #f6f8fa;
+  --c-accent: #0969da;
+  --c-warn-bg: #fff8c5;
+  --c-warn-line: #d4a72c;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-size: 14px;
+  color: var(--c-text);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+}
+
+header {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--c-line);
+  background: #ffffff;
+}
+
+.line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.badge {
+  display: inline-block;
+  min-width: 76px;
+  padding: 2px 8px;
+  border-radius: 10px;
+  text-align: center;
+  font-weight: 600;
+  color: #ffffff;
+  background: var(--c-none);
+}
+
+.b-halted,
+.b-waiting {
+  background: var(--c-accent);
+}
+
+.b-running,
+.b-stepping {
+  background: var(--c-in);
+}
+
+.b-ended {
+  background: #24292f;
+}
+
+.cpu-line {
+  font-weight: 600;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.circuit-line {
+  margin-top: 4px;
+  color: var(--c-muted);
+}
+
+.note {
+  margin-top: 4px;
+  color: var(--c-accent);
+}
+
+.banner {
+  margin-top: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--c-warn-line);
+  border-radius: 6px;
+  background: var(--c-warn-bg);
+}
+
+[hidden] {
+  display: none !important;
+}
+
+main {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+
+nav {
+  width: 360px;
+  flex: none;
+  overflow-y: auto;
+  border-right: 1px solid var(--c-line);
+  background: var(--c-panel);
+  padding: 4px 10px 16px;
+}
+
+nav h2 {
+  font-size: 13px;
+  margin: 12px 0 4px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--c-muted);
+}
+
+.hint {
+  color: var(--c-muted);
+  font-size: 12px;
+  margin: 2px 0 4px;
+}
+
+.sheet-note {
+  margin-left: 12px;
+  font-size: 12px;
+  font-style: italic;
+}
+
+.sheet-problem {
+  padding: 16px;
+}
+
+.list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.list li {
+  padding: 3px 0;
+  border-bottom: 1px solid var(--c-line);
+}
+
+.board-name {
+  font-weight: 600;
+  margin: 6px 0 2px;
+}
+
+.tab {
+  display: block;
+  width: 100%;
+  text-align: left;
+  margin: 2px 0;
+  padding: 3px 6px;
+  border: 1px solid var(--c-line);
+  border-radius: 4px;
+  background: #ffffff;
+  cursor: pointer;
+  font: inherit;
+}
+
+.tab.on {
+  border-color: var(--c-accent);
+  background: #ddf4ff;
+}
+
+.exp-name {
+  font-weight: 600;
+}
+
+.exp.st-in .exp-name {
+  color: var(--c-in);
+}
+
+.exp.st-out .exp-name {
+  color: var(--c-out);
+}
+
+.search {
+  width: 100%;
+  padding: 4px 6px;
+  font: inherit;
+  border: 1px solid var(--c-line);
+  border-radius: 4px;
+}
+
+.net {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.net-name {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.goto {
+  font: inherit;
+  font-size: 11px;
+  padding: 0 4px;
+  border: 1px solid var(--c-line);
+  border-radius: 3px;
+  background: #ffffff;
+  cursor: pointer;
+}
+
+#view {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--c-line);
+}
+
+.toolbar button {
+  font: inherit;
+  min-width: 32px;
+  padding: 2px 8px;
+  border: 1px solid var(--c-line);
+  border-radius: 4px;
+  background: #ffffff;
+  cursor: pointer;
+}
+
+.sheet-title {
+  color: var(--c-muted);
+  margin-left: 8px;
+}
+
+.canvas {
+  flex: 1;
+  position: relative;
+  overflow: hidden;
+  background: #eef1f4;
+  cursor: grab;
+  touch-action: none;
+}
+
+.canvas > svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: #ffffff;
+}
+
+.table-wrap {
+  position: absolute;
+  inset: 0;
+  overflow: auto;
+  padding: 8px 12px;
+  background: #ffffff;
+  cursor: auto;
+}
+
+table.pins {
+  border-collapse: collapse;
+}
+
+table.pins th,
+table.pins td {
+  border: 1px solid var(--c-line);
+  padding: 2px 6px;
+  text-align: left;
+}
+
+/* The value slots (D9, D12): status colours, a halo so a label stays
+   readable over a wire. */
+text.pv {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 700;
+  paint-order: stroke;
+  stroke: #ffffff;
+  stroke-width: 0.3px;
+  stroke-linejoin: round;
+}
+
+text.pv.st-in {
+  fill: var(--c-in);
+}
+
+text.pv.st-out {
+  fill: var(--c-out);
+}
+
+text.pv.st-none {
+  fill: var(--c-none);
+}
+
+span.pv {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 700;
+}
+
+span.pv.st-in {
+  color: var(--c-in);
+}
+
+span.pv.st-out {
+  color: var(--c-out);
+}
+
+span.pv.st-none {
+  color: var(--c-none);
+}
+
+g.pin:hover text.pv {
+  text-decoration: underline;
+}
+
+.legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  padding: 4px 10px;
+  border-top: 1px solid var(--c-line);
+  font-size: 12px;
+  color: var(--c-muted);
+}
+
+.sw {
+  display: inline-block;
+  width: 16px;
+  height: 16px;
+  line-height: 16px;
+  border-radius: 3px;
+  text-align: center;
+  color: #ffffff;
+  font-weight: 700;
+}
+
+.sw.st-in {
+  background: var(--c-in);
+}
+
+.sw.st-out {
+  background: var(--c-out);
+}
+
+.sw.st-none {
+  background: var(--c-none);
+}
+
+.mk {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 700;
+  color: var(--c-text);
+}
+
+.tip {
+  position: fixed;
+  z-index: 10;
+  max-width: 360px;
+  padding: 6px 8px;
+  border: 1px solid var(--c-line);
+  border-radius: 6px;
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(31, 35, 40, 0.15);
+  white-space: pre-line;
+  font-size: 12px;
+  pointer-events: none;
+}
+
+/* The layout (ADR-017 Amendment 3). Status mode: the D12 colours for a net
+   or pin with a status, otherwise a neutral copper tone per side (front a
+   warm tan, back a cool grey-blue, inner layers a stone grey; never green
+   or red). Voltage mode: a 13-bin sequential blue ramp from light (0 V) to
+   dark (the scale's top), a hatch for a digital-only level, grey for no
+   value. Every paint is a class (st-*, vb-*, vd-*, vn) that the page sets;
+   value text keeps the normal ink. */
+
+:root {
+  --cu-front: #d2b48c;
+  --cu-back: #9fb2c8;
+  --cu-inner: #c3beb2;
+  --c-substrate: #f4f2ec;
+  --c-outline: #444c56;
+  --c-novalue: #b9bec4;
+}
+
+.st-in {
+  --paint: var(--c-in);
+}
+
+.st-out {
+  --paint: var(--c-out);
+}
+
+.st-none {
+  --paint: var(--cu-inner);
+}
+
+g.layer[data-layer="F.Cu"] .st-none {
+  --paint: var(--cu-front);
+}
+
+g.layer[data-layer="B.Cu"] .st-none {
+  --paint: var(--cu-back);
+}
+
+/* A via or a pad on more than one copper layer (data-span): the tone of
+   the nearest of its layers shown (data-on, set by the page). */
+svg.pcb [data-on="F.Cu"] .st-none {
+  --paint: var(--cu-front);
+}
+
+svg.pcb [data-on="B.Cu"] .st-none {
+  --paint: var(--cu-back);
+}
+
+.cu-f {
+  --paint: var(--cu-front);
+}
+
+.cu-b {
+  --paint: var(--cu-back);
+}
+
+.cu-i {
+  --paint: var(--cu-inner);
+}
+
+.vb-0 { --paint: #cce3fd; }
+.vb-1 { --paint: #b6d5f8; }
+.vb-2 { --paint: #9dc8f7; }
+.vb-3 { --paint: #84b9f3; }
+.vb-4 { --paint: #6aabf1; }
+.vb-5 { --paint: #519ced; }
+.vb-6 { --paint: #338ced; }
+.vb-7 { --paint: #257de0; }
+.vb-8 { --paint: #2370cd; }
+.vb-9 { --paint: #1b64be; }
+.vb-10 { --paint: #1757ac; }
+.vb-11 { --paint: #0f4a96; }
+.vb-12 { --paint: #0e3d7e; }
+
+.vn {
+  --paint: var(--c-novalue);
+}
+
+.canvas > svg.pcb {
+  background: var(--c-substrate);
+}
+
+svg.pcb .cu,
+svg.pcb .zone,
+svg.pcb .via {
+  fill: var(--paint, var(--cu-inner));
+  stroke: none;
+}
+
+svg.pcb .trk {
+  fill: none;
+  stroke: var(--paint, var(--cu-inner));
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* A digital-only level: the hatch patterns the page adds to each layout
+   (bb-hatch-0 light, bb-hatch-1 dark). */
+svg.pcb .cu.vd-0,
+svg.pcb .zone.vd-0,
+svg.pcb .via.vd-0 {
+  fill: url(#bb-hatch-0);
+}
+
+svg.pcb .cu.vd-1,
+svg.pcb .zone.vd-1,
+svg.pcb .via.vd-1 {
+  fill: url(#bb-hatch-1);
+}
+
+svg.pcb .trk.vd-0 {
+  stroke: url(#bb-hatch-0);
+}
+
+svg.pcb .trk.vd-1 {
+  stroke: url(#bb-hatch-1);
+}
+
+/* A copper graphic (a shape drawn on a copper layer, with its net): its
+   outline painted like a track, and its area like a zone unless the
+   drawing leaves it open (the renderer writes fill="none" on a shape the
+   file does not fill, and nothing on one it fills). */
+svg.pcb .cug {
+  fill: none;
+  stroke: var(--paint, var(--cu-inner));
+}
+
+svg.pcb .cug:not([fill="none"]) {
+  fill: var(--paint, var(--cu-inner));
+}
+
+svg.pcb .cug.vd-0 {
+  stroke: url(#bb-hatch-0);
+}
+
+svg.pcb .cug.vd-1 {
+  stroke: url(#bb-hatch-1);
+}
+
+svg.pcb .cug.vd-0:not([fill="none"]) {
+  fill: url(#bb-hatch-0);
+}
+
+svg.pcb .cug.vd-1:not([fill="none"]) {
+  fill: url(#bb-hatch-1);
+}
+
+/* A drill hole is drawn over its via or pad but never takes the pointer:
+   a hover or click there reaches the via or the pad's copper beneath. */
+svg.pcb .hole {
+  fill: #ffffff;
+  stroke: none;
+  pointer-events: none;
+}
+
+svg.pcb .outline {
+  fill: none;
+  stroke: var(--c-outline);
+}
+
+/* The Fab graphics: outlines, and the shapes the file fills keep the
+   renderer's fill (their fill attribute; the others take the group's
+   fill="none"). */
+svg.pcb .fab {
+  stroke: #8c959f;
+}
+
+svg.pcb .fab:not([fill]) {
+  fill: none;
+}
+
+svg.pcb text.ref {
+  fill: var(--c-muted);
+  stroke: none;
+}
+
+svg.pcb g.layer.off,
+svg.pcb [data-span].off {
+  display: none;
+}
+
+/* Values: in the normal ink with a halo, never in a series colour; shown
+   when the view is at most 20 mm across or with the values switch, on the
+   nearest copper layer shown (pv-layer, set by the page), and on the pads
+   on more than one layer whose span holds it (pv-near). */
+svg.pcb text.pv {
+  display: none;
+  fill: var(--c-text);
+  stroke: #ffffff;
+  stroke-width: 0.22em;
+}
+
+svg.pcb.pv-on g.layer.pv-layer text.pv,
+svg.pcb.pv-on g.pad.pv-near text.pv {
+  display: inline;
+}
+
+/* With the values shown, the Fab lines and the references (drawn after
+   the copper) fade, so that none crosses a value. */
+svg.pcb.pv-on g.layer[data-layer$=".Fab"],
+svg.pcb.pv-on g.layer[data-layer="refs"] {
+  opacity: 0.3;
+}
+
+/* Highlighting: the selected net's copper stays, the rest fades. */
+svg.pcb.hl-on .zone:not(.hl),
+svg.pcb.hl-on .trk:not(.hl),
+svg.pcb.hl-on .via:not(.hl),
+svg.pcb.hl-on .cug:not(.hl),
+svg.pcb.hl-on g.pad:not(.hl) {
+  opacity: 0.25;
+}
+
+svg.pcb g.pad.hl .cu {
+  stroke: var(--c-accent);
+  stroke-width: 0.06px;
+}
+
+svg.pcb g.pad,
+svg.pcb .trk,
+svg.pcb .zone,
+svg.pcb .via,
+svg.pcb .cug {
+  cursor: pointer;
+}
+
+/* The references, the Fab graphics and the outline never take the
+   pointer: a hover reaches the copper under them. */
+svg.pcb text.ref,
+svg.pcb .fab,
+svg.pcb .outline {
+  pointer-events: none;
+}
+
+/* The toolbar's layout controls. */
+.pcb-tools {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: 8px;
+}
+
+.seg {
+  display: inline-flex;
+}
+
+.toolbar .seg-b {
+  border-radius: 0;
+  margin-left: -1px;
+}
+
+.toolbar .seg-b:first-child {
+  border-radius: 4px 0 0 4px;
+  margin-left: 0;
+}
+
+.toolbar .seg-b:last-child {
+  border-radius: 0 4px 4px 0;
+}
+
+.toolbar .seg-b[aria-pressed="true"] {
+  border-color: var(--c-accent);
+  background: #ddf4ff;
+  position: relative;
+}
+
+.chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--c-muted);
+  white-space: nowrap;
+}
+
+.layers {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* The legends: the copper tones only on the layout, where they take the
+   place of the grey of no applying expectation; the ramp with its ticks at
+   0, the middle and the top. */
+body:not([data-view="layout"]) .pcb-only,
+body[data-view="layout"] .sheet-only {
+  display: none;
+}
+
+.sw.cu-f,
+.sw.cu-b,
+.sw.cu-i,
+.sw.v {
+  background: var(--paint);
+}
+
+.sw.vd-0 {
+  background: repeating-linear-gradient(45deg, #8c959f 0 2px, #eef1f4 2px 5px);
+}
+
+.sw.vd-1 {
+  background: repeating-linear-gradient(45deg, #24292f 0 2px, #6e7781 2px 5px);
+}
+
+.ramp {
+  display: inline-grid;
+  grid-template-columns: repeat(13, 16px);
+  column-gap: 0;
+  row-gap: 1px;
+  align-items: center;
+}
+
+.ramp .sw {
+  border-radius: 0;
+}
+
+.tick {
+  grid-row: 2;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--c-text);
+}
+
+.t-lo {
+  grid-column: 1;
+  justify-self: start;
+}
+
+.t-mid {
+  grid-column: 7;
+  justify-self: center;
+}
+
+.t-hi {
+  grid-column: 13;
+  justify-self: end;
+}
+
+.pcb-problem ul {
+  margin: 4px 0 12px;
+}

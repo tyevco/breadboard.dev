@@ -368,6 +368,22 @@ make gdb-test   # in make test: attach without a stop is identical, a breakpoint
 make gdb        # the M9 gate, about 5 min
 ```
 
+While GDB holds the CPU, `bb run --gdb <port> --inspect 0` shows the
+whole board in a browser (ADR-017): the project's KiCad sheets with every
+pin labelled by its net's voltage or level at the circuit's last exchange,
+green or red against the run's assertions (grey where none applies), each
+board's layout where it has one, from the front and the back, with its
+pads and copper green or red by the same assertions (their layer's copper
+tone where none applies) or coloured by voltage, and the halt's reason,
+virtual time, PC and symbol. `bb` prints the address (on `127.0.0.1`,
+with a per-run token); the inspector changes no output.
+See [Inspect the board at a breakpoint](https://tyevco.github.io/breadboard.dev/guide/debugging#inspect-the-board-at-a-breakpoint).
+
+```sh
+make inspect-api    # nightly tier: passive without a stop, and two breakpoints checked over HTTP
+make inspect-test   # local (Playwright and Chromium): the page at each stop, with screenshots
+```
+
 ## Systems: the main and base boards
 
 dial-me-spinner is two KiCad projects, the main board and the base board,
@@ -533,7 +549,18 @@ The run writes these files to `out/spike/`:
    `make ec-reconnect` (ADR-004 Amendment 8): the one-cell references of
    the ADC and feedback boards with the Renode engine replacing its
    External Control connection every 2 000 messages, against their
-   committed hashes.
+   committed hashes: both in Renode's held drive, in chunks of 1 000 and
+   of 100 cells, and both in the `RUN_FOR` drive (ADR-003 Amendment 13,
+   gate HG3; the ADC board's `RUN_FOR` leg since Amendment 15). `make
+   held-equiv-test` (gate HG2): short one-cell runs of the spike,
+   feedback, the ADC board and E1 in both Renode drives, byte for byte
+   and with the same Renode warnings, and the drive that `--renode-drive
+   auto` picks: held on a one-cell run, `RUN_FOR` on a run with longer
+   grants and on W1 and W2, which bind a brown-out input (on these three
+   an explicit `held` is refused). `auto` is `bb run`'s default (ADR-003
+   Amendment 15); with no `--renode-drive`, the one-cell runs of the
+   spike, feedback and E1 are held, and the spike's default run and W1
+   run on `RUN_FOR`.
 8. `make packages` (ADR-006): the package files and lockfiles against
    `spec/schema`, `bb pkg lint`, `bb pkg test` (each view's test vectors
    through the ngspice engine at two grant partitions) and the examples'
@@ -585,7 +612,22 @@ gate of the open-loop variant), `make lookahead-inert` and
 job, and `make adc-equiv` (the ADC gates) and `make plugin-scope` in
 another. The nightly tier (Phase 2 H6, ADR-015 D11: `make nightly`, the
 `nightly` workflow) runs `make test POOL=0`, `make ec-long`,
-`make ngspice-stall`, `make dms-home` and `make dms-vsense`.
+`make ngspice-stall`, `make dms-home`, `make dms-vsense`,
+`make held-equiv` (the held Renode drive against every eligible one-cell
+reference, ADR-003 Amendment 13) and `make inspect-api`.
+
+`make inspect-api` (ADR-017, the board inspector) runs `bb run --gdb
+--inspect` on E1. Without a debugger stop every output file equals the
+run without `--inspect` and the committed hashes, and at reset both views
+of the layout (the board's `.kicad_pcb` from the front and the back) are
+served, only with the token. At two breakpoints the served values equal
+`nets.csv` at the circuit's time to the µV (the reference run's at the
+first, the run's own at the second), every pad of the front view is on
+its net with its net's value, and the halt, the pending CPU changes and
+the colours are checked against GDB, the `pin_edge` records and the
+assertions. It took a median of 35.7 s on a 4-CPU host, over its `make
+test` budget of 30 s, so it runs in the nightly tier until it is
+measured on the baseline host (ADR-017, approver decision 3).
 
 ## Feedback example
 
@@ -822,9 +864,14 @@ startup-perf`: 0.69–0.74 s on an idle host, 0.58–0.66 s at load 1.2–1.4,
 copy saves more), and by 0.95–1.09 s against the commit before ADR-004
 (ADR-004 Part A, Amendments 6, 7 and 8). On
 a warm pool (`bb pool run -- <command>`), each run leases a pre-warmed
-Renode process instead of starting one, and startup falls to 0.08–0.39 s.
-`make test` and the gate targets run on a pool by default (`POOL=0` runs
-them fresh).
+Renode process instead of starting one, and startup falls to 0.08–0.39 s;
+a run in Renode's held drive, which `bb run`'s default `auto` picks for
+an eligible one-cell run, and a `--gdb` run start Renode fresh (ADR-003
+Amendments 13 and 15). `make test` and the gate targets run on a pool by
+default (`POOL=0` runs them fresh); a one-cell reference that runs held
+under the default starts fresh, and one that stays on `run-for` (pinned
+to `--renode-drive run-for`, as the golden writers, the measurements and
+`make pool-equiv` are, or on a brown-out board) still leases.
 
 On Breadboard's ADC model (ADR-005) the ADC board gains 10× over its
 one-cell run: the model reads ADC_IN only at its sample instants, so the
@@ -850,6 +897,43 @@ grants (`make partition`). A board with a feedback loop (an analog net read
 back by the MCU, `examples/feedback`) runs in one-cell grants unless the MCU
 sleeps: CPU lookahead (ADR-003 Part B, on by default) lifts the cap while it
 does, with byte-identical outputs.
+
+**Renode's held drive** (ADR-003 Amendment 13) cuts that fixed cost where
+the grants cannot be fewer: on a run whose every grant is one lattice
+cell, it keeps one `RUN_FOR` open across a chunk of 1 000 cells and holds
+Renode at every lattice point, instead of one `RUN_FOR` per cell. `bb run`
+drives such a run held by default (`--renode-drive auto`, ADR-003
+Amendment 15) unless it has `--gdb` or binds a brown-out input (every
+nRF52840 at `pi` fidelity does); `--renode-drive run-for` keeps the
+`RUN_FOR` drive, and the table above was measured on it. `make
+cost-table-held` (`make cost-table` runs it) measures the one-cell runs in
+both drives, `--renode-drive run-for` (A) against `held` (B), with the
+same protocol and an uncounted warm-up round, every Renode fresh. These
+figures are from a 4-CPU VM, not the development machine of the table
+above (held step 1, ADR-003 Amendment 14; N = 5, load 0.9–1.5), so compare
+within a row only. Every B run gave the same `nets.csv`, `nets.vcd` and
+whole `events.jsonl` as A.
+
+| One-cell run | Simulated | Grants | Simulation, `run-for` (A) | Simulation, held (B) | Total wall, A | Total wall, B |
+| --- | --- | --- | --- | --- | --- | --- |
+| spike, `--max-quantum 10us` | 500 ms | 50 000 | 13.90 s | **6.13 s** (2.27×) | 15.31 s | 7.73 s |
+| `examples/feedback --lookahead off` | 500 ms | 50 000 | 15.53 s | **6.63 s** (2.34×) | 17.30 s | 8.54 s |
+| `examples/feedback`, polling firmware, `--lookahead off` | 500 ms | 50 000 | 31.46 s | **18.18 s** (1.73×) | 33.37 s | 20.22 s |
+| `examples/adc --lookahead off --adc-push every` | 300 ms | 30 000 | 20.71 s | **12.30 s** (1.68×) | 22.57 s | 14.13 s |
+| `examples/nrf-feedback --lookahead off` | 500 ms | 50 000 | 20.33 s | **6.81 s** (2.99×) | 21.88 s | 8.60 s |
+| `examples/dial-me-spinner` E1 ok-cold, `--max-quantum 10us` | 120 ms | 12 000 | 9.52 s | **4.50 s** (2.12×) | 11.15 s | 6.17 s |
+| `examples/dial-me-spinner/e3` E3 step, `--lookahead off` | 45 ms | 4 500 | 14.91 s | **12.73 s** (1.17×) | 16.61 s | 14.34 s |
+
+The held drive saves Renode's per-grant cost, so it gains least where
+ngspice dominates (E3's step, with the whole detent sheet in the deck).
+Lookahead still wins where the firmware sleeps: `examples/feedback` at its
+defaults (117 grants, `RUN_FOR`) took 0.75 s of simulation against 6.83 s
+for its held one-cell run. Firmware that never sleeps inverts that: the
+polling firmware at its defaults (lookahead on, so not one-cell by its
+options, and `RUN_FOR` for all its 50 000 one-cell grants) took 28.46 s
+against 17.14 s with `--lookahead off`, which runs held. The gate form,
+`make held-perf`, requires the held drive at least 2.0× faster on the
+spike and 1.5× on E1 ok-cold (measured 2.51× and 2.20× on the same VM).
 
 **Edge times depend on the Renode quantum, not on the grant partition**
 (ADR-003 D2). Renode's quantum (`--renode-quantum`, default 10 µs) is a grid

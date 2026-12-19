@@ -6,7 +6,7 @@
 #          ngspice with their pull-downs, dms/mechanism@1, one-cell grants); its outputs must equal
 #          <base-tree>'s tests/golden/dms-home/typ hashes, so it is the committed run
 #   d4     the model change alone (ADR-014 D4): this tree's board.cir (the MOT nets digital-only, no
-#          pull-downs) at one-cell grants (--lookahead off)
+#          pull-downs) at one-cell grants (--lookahead off), on the run-for drive (ADR-003 decision 13)
 #   proto  D1-D4: the same board at bb's defaults (lookahead on, quiet grants with several producers)
 # proto must equal d4 except grant records (nets.csv, nets.vcd, non-grant records). The gate: the
 # protocol gain, median(d4 sim) / median(proto sim), at least G0_MIN (3); below it ADR-014 is
@@ -48,8 +48,10 @@ run_one() { # <round> <case>
     base) (cd "$BASE_TREE" && BB_FIRST_PARTY_PACKAGES=$BASE_TREE/packages env -u BB_RENODE_POOL "$BASE_BB" run \
             --netlist examples/dial-me-spinner/e3/board.cir $ARGS $PINS_BASE --out "$dir") \
             > "$dir.log" 2>&1 ;;
+    # One cell on the run-for drive, as G0 was calibrated (ADR-003 decision 13: a gain's one-cell
+    # side stays run-for; under bb's default, auto, it would run held).
     d4) (cd "$ROOT" && env -u BB_RENODE_POOL "$BB" run --netlist examples/dial-me-spinner/e3/board.cir $ARGS $PINS \
-          --lookahead off --out "$dir") > "$dir.log" 2>&1 ;;
+          --lookahead off --renode-drive run-for --out "$dir") > "$dir.log" 2>&1 ;;
     proto) (cd "$ROOT" && env -u BB_RENODE_POOL "$BB" run --netlist examples/dial-me-spinner/e3/board.cir $ARGS \
              $PINS --out "$dir") > "$dir.log" 2>&1 ;;
   esac || { echo "dms-home-g0: $c run $k failed:"; tail -5 "$dir.log"; exit 1; }

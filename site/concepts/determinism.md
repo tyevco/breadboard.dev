@@ -31,8 +31,10 @@ hashes rather than by inspection.
 
 How time is cut into grants changes only the `grant` records.
 `--max-quantum`, `--lookahead`, the engine registration order
-(`--engine-order`), the Renode pool and `--verify` must all leave `nets.csv`,
-`nets.vcd` and the non-grant records byte-identical. To compare two runs,
+(`--engine-order`), the Renode pool, the Renode drive (`--renode-drive`)
+and `--verify` must all leave `nets.csv`, `nets.vcd` and the non-grant
+records byte-identical (two drives of one partition leave the whole
+`events.jsonl` identical). To compare two runs,
 strip the grant records first:
 
 ```sh
@@ -57,7 +59,9 @@ for a project, the bench and its option set.
 | `make partition`, `feedback-open` | Every `--max-quantum` gives the committed one-cell reference hashes. |
 | `make feedback-order`, `adc-order` | The engines registered in the other order, byte-identical. |
 | `make pool-equiv` | Leased and fresh Renode give the same bytes. |
+| `make held-equiv-test`, `held-equiv` | Renode's two drives give the same bytes on one-cell runs, and the default (`auto`) drives one held where it may. |
 | `make dms-rail` | E1: one-cell references, both engine orders and 10-run determinism. |
 
 A new speed-up or a new board gets an equivalence gate against its one-cell
-reference before it is on by default.
+reference before it is on by default; a new board's one-cell reference also
+joins `make held-equiv` (ADR-003 Amendment 13).

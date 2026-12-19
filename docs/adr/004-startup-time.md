@@ -1178,5 +1178,8 @@ while the test still discarded `bb run`'s stderr. That is not this race
 (a missing profile does not fail `bb run`) and did not recur in 30 + 82
 further runs; a guess, not checked, is two processes picking the same
 External Control port (`free_port` is unique only within one process).
+*(2026-12-19: `free_port` is gone; External Control binds its own
+listener since ADR-015 D5, and ADR-008 Amendment 13 found this
+cross-process race on the GDB stub's port.)*
 
 The test's failure message now carries `bb run`'s stderr.

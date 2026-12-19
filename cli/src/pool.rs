@@ -39,7 +39,10 @@ usage: bb pool run [--slots N] [--max-runs K] [--rss-limit-mb M] [--renode <path
   A warm Renode pool (ADR-004 Part B): pre-warmed Renode processes that
   `bb run` (and the Renode engine tests) lease instead of starting Renode,
   when BB_RENODE_POOL names the pool's socket. A run that finds no idle
-  process starts Renode fresh. Outputs are identical either way.
+  process starts Renode fresh, and so do a held run, which auto (bb run's
+  default since ADR-003 Amendment 15) picks for an eligible one-cell run,
+  and a --gdb run (ADR-003 Amendment 13, ADR-008 D10). Outputs are
+  identical either way.
 
   run          run <command> with a pool, then stop it; exits with the
                command's status

@@ -20,6 +20,12 @@
 # board on Breadboard's ADC model against the stock one, retired in Phase 2
 # H6). Wall-clock
 # numbers never reach the simulation outputs.
+#
+# Two opt-in variants of the protocol (ADR-003 Amendment 13, gate HG7; the
+# defaults are unchanged): PERF_AB_WARMUP=1 runs one uncounted A and one
+# uncounted B first (A-0 and B-0, left out of results.tsv and of the
+# medians), and PERF_AB_ORDER=alternate runs B before A in every even round
+# (A B, B A, A B, ...), so that neither case always runs first.
 set -euo pipefail
 
 bb=$1 root=$2 n=$3 fa=$4 fb=$5 max_grants=$6 min_speedup=$7 max_slowdown=$8
@@ -30,7 +36,13 @@ rm -rf "$root"
 mkdir -p "$root"
 results=$root/results.tsv
 printf 'run\tcase\tgrants\ttotal_s\tstartup_s\tsim_s\tcpu_user_sys_s\tload1\n' > "$results"
+warmup=${PERF_AB_WARMUP:-0} order=${PERF_AB_ORDER:-ab}
+[[ $warmup == 0 || $warmup == 1 ]] || { echo "perf-ab: PERF_AB_WARMUP must be 0 or 1, not '$warmup'" >&2; exit 2; }
+[[ $order == ab || $order == alternate ]] || { echo "perf-ab: PERF_AB_ORDER must be ab or alternate, not '$order'" >&2; exit 2; }
 echo "perf-ab: A = [${fa}], B = [${fb}], N = $n, interleaved"
+if [[ $warmup == 1 || $order == alternate ]]; then
+  echo "perf-ab: opt-in protocol variants: PERF_AB_WARMUP=$warmup, PERF_AB_ORDER=$order"
+fi
 
 run_one() { # <k> <case> <flags>
   local k=$1 c=$2 flags=$3 dir=$root/$2-$1 load cpu
@@ -52,9 +64,19 @@ run_one() { # <k> <case> <flags>
   echo "perf-ab: run $k $c: $grants grants, sim $sim s, startup $startup s, total $total s, cpu $cpu s, load $load"
 }
 
+if [[ $warmup == 1 ]]; then
+  run_one 0 A "$fa" "$@"
+  run_one 0 B "$fb" "$@"
+  sed -i '/^0\t/d' "$results"
+fi
 for k in $(seq 1 "$n"); do
-  run_one "$k" A "$fa" "$@"
-  run_one "$k" B "$fb" "$@"
+  if [[ $order == alternate ]] && (( k % 2 == 0 )); then
+    run_one "$k" B "$fb" "$@"
+    run_one "$k" A "$fa" "$@"
+  else
+    run_one "$k" A "$fa" "$@"
+    run_one "$k" B "$fb" "$@"
+  fi
 done
 
 median() { # <case> <column>

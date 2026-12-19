@@ -22,6 +22,13 @@
   Amendment 4 (Phase 2 H2, 2026-11-16; a resolution note under the
   finding). Its Finding 3 (no quiet grant on E3's boards) resolved by
   ADR-014 (Phase 2 H5, 2026-11-16; a resolution note under the finding).
+  Amendment 8's internal stub port is chosen by the OS when Renode's
+  listener binds it (port 0, logged to bb), since a port bb chose and
+  released could be taken by another process first: the inferred cause
+  of two `make gdb` failures in CI, each a `bb run --gdb` that never
+  connected (2026-12-18 and 2026-12-19; Amendment 13). The gate's Ctrl-C
+  checks interrupt a fixed time after GDB's `continue`, not after GDB
+  starts, since a fast runner finished E1's run first (Amendment 13).
 - **Part of:** the Phase 1 plan (`docs/phase1-plan.md`): M1, M2, M6, M8, M9,
   and M10 for D9.
 - **Builds on:**
@@ -1928,8 +1935,10 @@ change uses only public Renode 1.17.0 API (`Machine.cs`, `GdbStub.cs`,
   `python`. The script creates a `SocketServerProvider` of its own on the
   internal port. It attaches an accept hook to the provider *before*
   `Start(port)`, so every connection the listener accepts passes through
-  the hook. The hook runs on the listener thread, before the connection's
-  reader starts, so no byte of a connection has been read when it decides:
+  the hook. *(2026-12-19: `Start(0)`, and the script logs the port the
+  OS gave it in its `ready` line, which the proxy reads; Amendment 13.)*
+  The hook runs on the listener thread, before the connection's reader
+  starts, so no byte of a connection has been read when it decides:
   - **The proxy's connection.** The proxy writes its local endpoint to
     `gdb-proxy` in the workdir (atomically) right after its connect
     returns. If the remote endpoint is a loopback address and equals that
@@ -2865,3 +2874,166 @@ start; the runs overlapped as noted.
 - `make pool-equiv` was not rerun: its E3 entries are `typ` and `step`,
   whose results and hashes are unchanged, and no pool, engine or platform
   code changed.
+
+### Amendment 13: the internal stub port chosen at Renode's bind, and the Ctrl-C checks' timing (2026-12-19)
+
+**Status:** Implemented on the branch of draft PR #2 (the held drive and
+the board inspector), after `make gdb` failed in CI on PR #1's head and on
+PR #2's. A bug fix in Amendment 8's handshake; the kernel, the grant
+protocol, `spec/` and every output are unchanged.
+
+**The finding.** The CI job `dms-rail` failed twice in `make gdb`, both
+times in the breakpoint session with three single-steps that the gate
+runs 20 times, 4 at a time: `spike-bpstep-1` on 97382b4 (2026-12-18; PR
+#1's head, documentation only, so the GDB code `main` has) and
+`spike-bpstep-4` on 2560b69 (2026-12-19; PR #2's head), each with `no GDB
+port: []`. The `bb run --gdb` printed nothing on stderr within the gate's
+120 s, so it never printed its listening line; each failure came about
+120 s after the gate's previous PASS line. Both were runs of the `push`
+event whose `pull_request` twins on the same commit passed (runs
+50193283178 and 50193286822 on 97382b4, 50465661798 and 50465665907 on
+2560b69). The CI job keeps no `renode.log`, so the cause below is
+inferred from the symptom; a reproduction shows that it gives exactly
+that symptom.
+
+**The cause.** The engine chose the stub's internal port with `free_port`:
+it bound `127.0.0.1:0`, read the port, closed the socket and wrote the
+port into the session script. That port was unique only within one `bb`
+process (an in-process set). Renode bound it a second or two later, when
+the script reached that line. In between, any other process's `bind(0)`
+could take it; the gate runs four `bb run --gdb` at a time, and each binds
+ports of its own (its External Control listener, its proxy's listener,
+Renode's stub). Then:
+
+- Renode 1.17.0's `SocketServerProvider.Start(<port>)` throws on a port in
+  use (`Unable to create '0.0.0.0:<port>' socket:[AddressAlreadyInUse]`;
+  checked against Renode 1.17.0 with a listener holding the port).
+  `gdb_stub.py` caught nothing, so its `python` line failed. The monitor
+  printed the error to `renode.log` and, as it does by default
+  (`break-script-on-exception`), stopped the session script there. The
+  script's last line, `emulation CreateExternalControlClient "bb"
+  <port>`, never ran.
+- `bb` was still in its first wait, for that External Control connection
+  (`EcListener::accept_from`, before the GDB proxy starts; `claim_stub`
+  was never reached). It waits up to the startup timeout (120 s) with
+  nothing on stderr. The gate gives up at its own 120 s, counted from a
+  little earlier, so it killed `bb` before `bb` printed that Renode did
+  not connect, with the `renode.log` tail that names the bind error.
+
+A deliberate reproduction showed that this mechanism gives exactly that
+symptom: a helper that read the port from `session.resc` and bound it
+first made the old `bb` print nothing for 40 s, and that run's
+`renode.log` ends with the bind error; there was no `gdb-stub.log`. The race dates from M9: Amendment 7's `StartGdbServer
+<port>` (14e95b5) took the port from `free_port`, and Amendment 8's
+handshake kept it. ADR-015 D5 (as built, Amendment 2) moved External
+Control off `free_port` and left the GDB stub on it.
+
+**The fix.**
+
+- `gdb_stub.py`'s listener binds port 0 (`terminal.Start(0)`), so the OS
+  picks the port when the listener binds and no other process can take it
+  in between. It logs `ready <port>` with the port it got
+  (`SocketServerProvider.Port`, checked against Renode 1.17.0). If `Start`
+  fails, it logs `error listener: <text>`; if anything else in the script
+  fails (its imports, the provider, the hook's registration), `error
+  script: <text>`. Either way the call returns normally, so the session
+  script goes on to `CreateExternalControlClient` and the proxy reads the
+  line. Checked in Renode 1.17.0: IronPython's `except Exception` catches
+  the CLR exception of a failed `Start`, and with a forced failure inside
+  the script the log reads `error script: ...` and the session script's
+  next line runs. Only a failure of the `exec(open(...))` itself (the file
+  unreadable, a syntax error) still stops the session script, as in the
+  finding.
+- `claim_stub` reads the port from the `ready` line before it connects.
+  An `error` line, or a `ready` line without a valid port, fails the run at
+  once with the hook's text. The script runs before the External Control
+  connection, and the proxy starts after it, so the line is already there.
+  If neither line is there within a 2 s grace (the hook could not write
+  its log: `log` swallows its own errors), the run fails at once, not at
+  the startup timeout.
+- `bb` passes Renode no port. The session script's line comes from one
+  function, `gdb::stub_call`, whose arguments a unit test matches against
+  the script's `def`. `free_port` and its set are gone; nothing else used
+  them.
+- The gates' intruder (`scripts/gdb_gate.py`, in `make gdb-test` and `make
+  gdb`) reads the port from `gdb-stub.log`'s `ready` line, and from
+  `session.resc` only for a `bb` before this amendment (so Amendment 8's
+  negative control against 14e95b5 still runs). When a run gives no port
+  in 120 s, the gate now reports that run's `gdb-stub.log` and the tail of
+  its `renode.log` before it kills `bb`. It looks for the workdir where the
+  engine makes it (`TMPDIR`, else `/tmp`).
+- Unchanged: the listener binds every interface (`IPAddress.Any`,
+  hard-coded in 1.17.0, as Amendment 8 recorded), the hook is attached
+  before it listens, and the stub goes only to the proxy's own connection;
+  every other connection is shut down unread and reported.
+- Not changed: the Renode-only test harnesses that open an External
+  Control *server* on a port they probe and release
+  (`engines/cpu-renode/tests/console.rs`, the `examples/*/bb_*_test.py`
+  model tests, `examples/adc/renode_adc_test.py`, `bb_wfw_test.py`) keep
+  the same pattern. They run outside `bb run`, several at a time: `make
+  nrf-power-model` (in `make test`) 7 and `make dms-wfw-test` 4. Moving
+  them to a listener the test holds (as ADR-015 D5 did for the engine) is
+  left open.
+
+**Gates.** `gdb::tests::stub_port_from_the_log` (`cargo test`): `ready
+<port>` gives the port, before it nothing, and an `error` line or a bad
+port fails; the call's arguments match the script's `def`; the script
+binds port 0, reads `Port` and logs a listener that did not start and a
+script that failed.
+`gdb::tests::stub_goes_to_the_proxy_only` is unchanged. `make gdb-test`
+(in `make test`) and `make gdb` run the intruder checks and the
+breakpoint sessions on the new handshake. The deliberate reproduction
+again, on the new `bb`: the helper sees the port only in the `ready`
+line, after Renode bound it, so its bind fails (`EADDRINUSE`) and `bb`
+prints its listening line after 2 s.
+
+**A second finding: the Ctrl-C checks' timing.** With the fix pushed
+(450aa24), the next CI run of `make gdb` passed every session of the
+port race and failed one other check: `e1: Ctrl-C, 700 single-steps,
+continue: the run finishes`. The gate sent GDB its SIGINT a fixed 5 s
+after GDB started (`Run.gdb(interrupt_after=5)`) and required `SIGINT`
+in GDB's log. On that runner E1's 120 ms took about 4.5 s after
+`continue`: its other single E1 `--gdb` sessions took 6.36 s and 6.43 s
+each, `bb`'s start included, where this VM takes 12.9 s. So the run had
+ended, GDB had exited normally, and no SIGINT was logged; the check
+itself took 6.6 s, `bb`'s start plus the 5 s wait. Sending the SIGINT 25
+s after GDB starts on this VM, past the end of the run here, gives the
+same result (`rc` 0, `exited normally`, no `SIGINT`). The check had
+passed before when the run outlasted the 5 s. The same fixed delay could
+also come before GDB had connected on a slow host: a SIGINT at 0.05 s
+gives `Quit` and no session. Unrelated to the port fix, which changes
+only the start, before GDB runs.
+
+The fix, in `scripts/gdb_gate.py`: with `interrupt_after`, `Run.gdb`
+puts `echo bb-gdb-gate: continue` just before the first `continue`,
+reads GDB's output as it comes (batch-mode GDB writes it at once; checked)
+and sends the SIGINT `interrupt_after` seconds after that line, not after
+GDB starts. E1's case interrupts 1.0 s after its `continue` (about 3.5 s
+before the end of the run on that runner, and 9 s on this VM), and the
+spike's two Ctrl-C cases 1.0 s after theirs (their 5 s runs took about
+3.3 s after `continue` on that runner). E1's case passed twice idle and
+twice with four busy loops on this VM's four CPUs (17.7-18.1 s and
+111-128 s).
+
+**Gate runs** (2026-12-19, on the 4-CPU VM of ADR-003 Amendment 15):
+
+- `make gdb` PASS on this change: 42 PASS lines in 305 s (the gate's own
+  287 s), among them the breakpoint session with three single-steps 20
+  times byte-identical and the internal-port race 5 times, the intruder
+  first on the port in 2 of 5 and refused each time (5 of 5 in Amendment
+  8's run, when the port was in `session.resc` before Renode bound it).
+  Two earlier revisions of the change passed it too (331 s and 313 s).
+- `make test` green (37 steps, 548 s, pooled; `gdb-test` 42.7 s), `make
+  inspect-api` and `make inspect-test` PASS (every inspector run has
+  `--gdb`), `make fmt-check`, `make clippy` and `make docs-sync` clean.
+- The reproduction: the old `bb` printed nothing within 40 s; the new
+  `bb`, three times across the revisions, printed its listening line after
+  2.0-2.5 s, the helper's bind of the logged port refused
+  (`EADDRINUSE`).
+- In Renode 1.17.0 directly: `bb_gdb_stub` logs `ready <port>`; with a
+  forced failure inside the script it logs `error script: Attempted to
+  divide by zero.` and the session script's next line runs.
+- With the Ctrl-C checks' timing (the second finding): `make gdb` PASS
+  (42 PASS lines, 280 s; the intruder first on the port in 4 of 5,
+  refused each time; the three Ctrl-C checks pass) and `make gdb-test`
+  PASS (44 s).

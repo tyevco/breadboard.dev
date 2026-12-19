@@ -270,6 +270,10 @@ struct Binding {
 /// engine without a trace is recorded at the boundary.
 type NetChanges = BTreeMap<String, Vec<(Time, PinSignal)>>;
 
+/// Edges `(j, i)` of the binding graph: an output of engine j drives a net
+/// engine i reads (registration indices).
+type Edges = BTreeSet<(usize, usize)>;
+
 /// A boundary record with its sort key `(t_fs, origin, class, index)`:
 /// origin is the registration index of the engine that produced it
 /// (`usize::MAX` for the kernel's `net_sample`s), class 0 for logs and 1 for
@@ -469,6 +473,18 @@ impl Scheduler {
     /// The advance order (ADR-003 D3), known after the first `run`.
     pub fn plan(&self) -> Option<&Plan> {
         self.plan.as_ref()
+    }
+
+    /// The plan the first `run` builds from the engines and bindings
+    /// registered so far (ADR-003 D3): a pure read, which changes nothing
+    /// and checks nothing (Init's checks stay in the first `run`). After the
+    /// first `run` it equals [`Scheduler::plan`]. A caller that must know
+    /// the plan before the first grant reads it here: `bb run` checks its
+    /// own cyclic classification with it before the run, because the choice
+    /// of Renode's drive depends on it (ADR-003 Amendment 13, "Selection").
+    pub fn plan_from_bindings(&self) -> Plan {
+        let (edges, _) = self.binding_graph();
+        plan_order(self.engines.len(), &edges, &self.lattice_bound())
     }
 
     /// Run until `now == t_end`. May be called again with a larger `t_end`.
@@ -771,10 +787,10 @@ impl Scheduler {
         self.lattice
     }
 
-    /// Build the plan from the binding graph (ADR-003 D3) and fix the loop
-    /// cap (D4).
-    fn build_plan(&mut self) -> Result<(), SchedError> {
-        let n = self.engines.len();
+    /// The binding graph: the edges `(j, i)` where an output of j drives a
+    /// net i reads, and the subset of them where i reads it through an
+    /// input that can end i's quiet promise (ADR-014 D1).
+    fn binding_graph(&self) -> (Edges, Edges) {
         let mut edges = BTreeSet::new();
         let mut ending = BTreeSet::new();
         for o in &self.outputs {
@@ -785,12 +801,24 @@ impl Scheduler {
                 }
             }
         }
-        let bound: Vec<bool> = self
-            .engines
+        (edges, ending)
+    }
+
+    /// Which engines declare a grant lattice (they come first inside a
+    /// feedback loop, ADR-003 D3).
+    fn lattice_bound(&self) -> Vec<bool> {
+        self.engines
             .iter()
             .map(|e| e.grant_lattice().is_some())
-            .collect();
-        let plan = plan_order(n, &edges, &bound);
+            .collect()
+    }
+
+    /// Build the plan from the binding graph (ADR-003 D3) and fix the loop
+    /// cap (D4).
+    fn build_plan(&mut self) -> Result<(), SchedError> {
+        let n = self.engines.len();
+        let (edges, ending) = self.binding_graph();
+        let plan = plan_order(n, &edges, &self.lattice_bound());
         let plan_pos = positions(&plan.order);
         self.driver = self
             .outputs
@@ -1327,6 +1355,7 @@ impl Scheduler {
             nets: &self.nets,
             prev_nets: &self.prev_nets,
             changes: &self.changes,
+            assertions: self.assertions.as_ref(),
         };
         for p in probes.iter_mut() {
             p.on_window(prev, now, &self.nets, &sampler)?;
@@ -1497,6 +1526,8 @@ struct WindowSampler<'a> {
     nets: &'a NetValues,
     prev_nets: &'a NetValues,
     changes: &'a NetChanges,
+    /// The run's evaluator, read-only (ADR-017 D6).
+    assertions: Option<&'a Assertions>,
 }
 
 impl WindowSampler<'_> {
@@ -1528,6 +1559,10 @@ impl NetSampler for WindowSampler<'_> {
         self.digital(net)
             .map(|ch| ch.iter().map(|(_, s)| *s).collect())
             .unwrap_or_default()
+    }
+
+    fn assertions(&self) -> Option<&Assertions> {
+        self.assertions
     }
 }
 
