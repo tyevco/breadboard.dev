@@ -44,7 +44,8 @@
 //   every pad on more than one layer stays, in the tone of the nearest of
 //   its layers shown and with its value on the nearest layer; an inner
 //   layer switched on shows its group alone); a hover highlights exactly
-//   the pad's net and fills the side panel, and a click holds it; the
+//   the pad's net and fills the side panel, and a click holds it (then the
+//   layout is left, with the net held, for the first sheet); the
 //   detail screenshots of U2 and D101 taken on the board that has them;
 // - the digital-only hatch, on a second page fed board.json and
 //   snapshot.json with two analog nets made digital-only (one at 0, one at
@@ -56,13 +57,22 @@
 // The sheets are checked on the page as it opens and the layout on a second
 // page of the same browser context, at the same time: two copies of the page
 // on the same halted snapshot, which share no state (the page keeps none in
-// storage). Only the comparison of the pads with their pins' labels waits for
-// the sheets, and each task's problems and screenshots are listed in the
-// order of a check that runs the sheets first. The hatch and mode pages open
+// storage). The layout's page takes the path of one page that checks the
+// sheets and then the layout: it shows the last sheet, enters the layout from
+// there and, after the click that holds a net, leaves the layout with the net
+// held for the first sheet (leaving clears the selection), waiting until that
+// sheet shows and has settled and the tasks queued on the way have run, so
+// that an error on the way, synchronous or not, is a problem. The pages' reads
+// run beside the sheets, and so do the checks made on them at once; each
+// layout view's checks of its pads, its copper items and the legend, made here
+// in node, wait for the sheets (a pad is compared with its pin's label on its
+// sheet), in their place in the layout's order. The problems and screenshots
+// are listed in the order of the one page's check: the sheets', the layout's,
+// the hatch's, the mode's, then the leaving's. The hatch and mode pages open
 // after the layout's page has closed (the server's MAX_HANDLERS). No step
 // waits a fixed time: a wheel resolves once the page's wheel handler (a
-// blocking one, it prevents the default) has run, and the pointer's leaving
-// is waited for by its effect (no highlight, no tooltip).
+// blocking one, it prevents the default) has run, and the pointer's leaving is
+// waited for by its effect (no highlight, no tooltip).
 //
 // It writes <dir>/<tag>.page.json ({ok, problems: [...], counts, pcb, hatch}) and,
 // with --screens, PNGs at deviceScaleFactor --dsf (default 2): the page as
@@ -163,6 +173,30 @@ function netExpected(name, nets, snap) {
   if (st) e.status = st.status;
   return e;
 }
+
+// Show a board's sheet `pg` (board.json's pages[] entry) by its tab, and wait
+// until the page shows it, labelled from the snapshot of `gen`, and has
+// settled. A page is chosen by its key (pages[].sheet); the drawing it shows
+// carries KiCad's page number.
+async function showSheetTab(page, board, pg, gen) {
+  await page.click(`button.tab[data-board="${board}"][data-sheet="${pg.sheet}"]`);
+  await page.waitForFunction(
+    ([pgn, g]) => {
+      const s = document.querySelector('#canvas svg');
+      return s && s.dataset.page === pgn && document.body.dataset.gen === g && document.body.dataset.settled === '1';
+    },
+    [pg.page, String(gen)],
+    { timeout: 15000 },
+  );
+}
+
+// Resolves once the page's tasks queued so far have run (a frame, then a timer
+// queued after theirs), so that an error they raise has reached the page's
+// listeners: for a page about to close.
+const tasksRun = (page) => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0))));
+
+// A check ended by an error, as a problem.
+const failed = (e) => `page check: ${e && e.stack ? e.stack.split('\n')[0] : e}`;
 
 // Wait until the page shows a board's layout from `side` in `mode`,
 // labelled from the snapshot of `gen`.
@@ -749,12 +783,20 @@ function expected(p, nets, snap) {
     // The sheets on this page and the layout on a second page of the same
     // context, at the same time (see the head of this file). Each task keeps
     // its problems and screenshots in its own lists, listed after both in the
-    // order of a check that runs the sheets first; the layout puts off the
-    // checks that read the sheets' labels (`later`) to its place in that order.
+    // order of a check that runs the sheets first and then the layout on the
+    // same page; the layout puts off the checks that read the sheets' labels
+    // (`later`) to its place in that order, and the leaving of the layout
+    // (`leave`) to the end, after the hatch's and the mode's checks.
     const sheetLog = [];
     const sheetShots = [];
     const layoutLog = [];
     const layoutShots = [];
+    const leaveLog = [];
+    // The first and the last sheet drawn: the sheets' check ends on the last,
+    // where the layout is entered from, and the layout is left for the first.
+    const drawnSheets = board.boards.filter((x) => x.drawn && x.pages.length);
+    const first = drawnSheets[0];
+    const last = drawnSheets[drawnSheets.length - 1];
     const sheetsTask = async (bad) => {
       for (const b of board.boards) {
         if (!b.drawn) {
@@ -762,17 +804,7 @@ function expected(p, nets, snap) {
           continue;
         }
         for (const pg of b.pages) {
-          // A page is chosen by its key (board.json's pages[].sheet); the
-          // drawing it shows carries KiCad's page number.
-          await page.click(`button.tab[data-board="${b.board}"][data-sheet="${pg.sheet}"]`);
-          await page.waitForFunction(
-            ([pgn, gen]) => {
-              const s = document.querySelector('#canvas svg');
-              return s && s.dataset.page === pgn && document.body.dataset.gen === gen && document.body.dataset.settled === '1';
-            },
-            [pg.page, String(snap.kernel.gen)],
-            { timeout: 15000 },
-          );
+          await showSheetTab(page, b.board, pg, snap.kernel.gen);
           counts.pages += 1;
           const got = await evalJson(page, () => {
             const out = [];
@@ -899,12 +931,17 @@ function expected(p, nets, snap) {
         if (!p.hidden && (slotSeen.get(p.id) || 0) !== 1) bad(`${p.id}: ${slotSeen.get(p.id) || 0} value slots on its sheets`);
       }
     };
-    const layoutTask = async (bad, later) => {
+    const layoutTask = async (bad, later, leave) => {
       const page = await ctx.newPage();
-      watch(page, bad);
+      // This page's problems are the layout's, and, once it leaves the
+      // layout, the leaving's.
+      let report = bad;
+      watch(page, (m) => report(m));
       try {
         await page.goto(url);
         await page.waitForSelector('body[data-settled="1"]', { timeout: 15000 });
+        // Entered from the last sheet, where the sheets' check ends.
+        if (last) await showSheetTab(page, last.board, last.pages[last.pages.length - 1], snap.kernel.gen);
         // The layout (ADR-017 Amendment 3).
         const statusLegend = await page.evaluate(() => {
           const bg = (q) => getComputedStyle(document.querySelector(q)).backgroundColor;
@@ -1248,6 +1285,21 @@ function expected(p, nets, snap) {
             if (!(h2.n === h1.n && h2.nets.join() === t.net)) bad(`${b.board} layout: a click on ${t.id} does not hold its net (${h2.n} items of ${h2.nets.join(', ')})`);
           }
         }
+        // Back to the first sheet, leaving the layout with the click's
+        // selection held (leaving clears it), and waiting until the sheet
+        // shows and has settled and the tasks queued on the way have run, so
+        // that an error on the way, synchronous or not, is a problem.
+        // Reported last, as when the leaving came after the hatch's and the
+        // mode's checks, an error that ends it too.
+        report = leave;
+        if (first) {
+          try {
+            await showSheetTab(page, first.board, first.pages[0], snap.kernel.gen);
+            await tasksRun(page);
+          } catch (e) {
+            leave(failed(e));
+          }
+        }
       } finally {
         // Its long-poll and connections go before the hatch's and the mode's
         // pages open (the server's MAX_HANDLERS).
@@ -1255,7 +1307,7 @@ function expected(p, nets, snap) {
       }
     };
     mainReport = (m) => sheetLog.push(m);
-    const [rs, rl] = await Promise.allSettled([sheetsTask((m) => sheetLog.push(m)), layoutTask((m) => layoutLog.push(m), (f) => layoutLog.push(f))]);
+    const [rs, rl] = await Promise.allSettled([sheetsTask((m) => sheetLog.push(m)), layoutTask((m) => layoutLog.push(m), (f) => layoutLog.push(f), (m) => leaveLog.push(m))]);
     mainReport = bad;
     // A problem, or a check put off, which reports through `bad`.
     const flush = (log) => log.forEach((x) => (typeof x === 'function' ? x(bad) : bad(x)));
@@ -1274,12 +1326,17 @@ function expected(p, nets, snap) {
       if (hatchOut) counts.hatched = hatchOut.hatched;
       if (await modeRace(ctx, url, hb, snap.kernel.gen)) counts.raced += 1;
     }
-    // Back to the first sheet.
-    const first = board.boards.find((x) => x.drawn && x.pages.length);
-    if (first) await page.click(`button.tab[data-board="${first.board}"][data-sheet="${first.pages[0].sheet}"]`);
+    // The layout's page back on the first sheet, from the layout with a net
+    // held: its problems, after the hatch's and the mode's.
+    flush(leaveLog);
+    // This page back on the first sheet too, from the last.
+    if (first) {
+      await showSheetTab(page, first.board, first.pages[0], snap.kernel.gen);
+      await tasksRun(page);
+    }
     await ctx.close();
   } catch (e) {
-    bad(`page check: ${e && e.stack ? e.stack.split('\n')[0] : e}`);
+    bad(failed(e));
   } finally {
     await browser.close();
   }

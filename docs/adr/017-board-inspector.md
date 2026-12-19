@@ -3264,16 +3264,26 @@ hashes. The SVG bytes are a pure function of the file and the parts.
 
   At W's stop, LED_DIN's pads are red.
 
-  A page check runs the sheets on the page as it opens and the layout
-  on a second page of the same browser context at the same time: two
-  copies of the page on the same halted snapshot, which share no state
-  (the page keeps none in storage). Only the comparison of the pads
-  with their pins' labels waits for the sheets, and the problems and
-  screenshots are listed in the order of a check that runs the sheets
-  first. The hatch's and the mode's pages open after the layout's page
-  has closed (the server's `MAX_HANDLERS`). No step waits a fixed time:
-  a wheel resolves once the page's wheel handler (a blocking one) has
-  run, and the pointer's leaving is waited for by its effect (no
+  A page check runs the sheets on the page as it opens and the layout on
+  a second page of the same browser context at the same time: two copies
+  of the page on the same halted snapshot, which share no state (the
+  page keeps none in storage). The layout's page takes the path of one
+  page that checks the sheets and then the layout: it enters the layout
+  from the last sheet and, after the click that holds a net, leaves the
+  layout with the net held for the first sheet (leaving clears the
+  selection), waiting until that sheet shows and has settled and the
+  tasks queued on the way have run, so that a console or page error on
+  the way, synchronous or not, fails the check. The pages' reads run
+  beside the sheets, and so do the checks made on them at once; each
+  layout view's checks of its pads, its copper items and the legend,
+  made in node, wait for the sheets (a pad is compared with its pin's
+  label on its sheet), in their place in the layout's order. The
+  problems and screenshots are listed in the order of the one page's
+  check: the sheets', the layout's, the hatch's, the mode's, then the
+  leaving's. The hatch's and the mode's pages open after the layout's
+  page has closed (the server's `MAX_HANDLERS`). No step waits a fixed
+  time: a wheel resolves once the page's wheel handler (a blocking one)
+  has run, and the pointer's leaving is waited for by its effect (no
   highlight, no tooltip).
 
 **Budgets.** `cargo-test` +2 s, `inspect-api` +2 s (the layout's read
@@ -3452,4 +3462,16 @@ guard (the mode check), a span's layer among the outer layers only (the
 inner-layer state, from both sides), a via over C32's pad 2 (the hit
 test, with the values switch and with In1.Cu on), the spans ignored,
 the hatch patterns not added, the values' layer fixed on F.Cu, and the
-values not fitted to their pads.
+values not fitted to their pads. Its review found one step lost: the
+layout's page closed without leaving the layout, so a console error on
+leaving it with a net held no longer failed the check (the one page
+had left it for the first sheet after the hatch's and the mode's
+checks). The layout's page now leaves it that way, entering it from
+the last sheet as the one page did (G5 above), and waits for the first
+sheet to show and settle and for the tasks queued on the way; its
+problems are listed last, as the one page's were. That control (an
+error logged on leaving the layout with a net held) gives the old
+check's one problem at S's first stop and fails `make inspect-test`'s
+three page checks alone; an error logged a task later, and an
+exception that leaves the sheet unshown, which the old check missed,
+now fail it too.
