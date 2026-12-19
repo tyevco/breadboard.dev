@@ -12,8 +12,9 @@
   lattice cell (research option O0b, `docs/research/o0b-results.md`); it
   revisits the rejected alternative "Held-sync Renode drive" for those
   runs only. Later amendments record its steps as implemented: Amendment
-  14 (2026-12-18), held step 1; Amendment 15 (2026-12-18), held step 3,
-  whose second commit makes `auto` `bb run`'s default behind HG8.
+  14 (2026-12-18), held step 1; Amendment 15 (2026-12-18, HG8 recorded
+  2026-12-19), held step 3, whose second commit makes `auto` `bb run`'s
+  default; HG8 measured a saving from that switch, so it is kept.
 - **Amends:** ADR-002 (D2 `t_safe`, D3 grant/order, D4 exchange, D6
   determinism, Amendments 2 and 3) and, with Amendment 13, ADR-010 (the
   `bb-test/0` run options of A5.1). Normative text changes:
@@ -115,6 +116,11 @@ and the O0b spike (`docs/research/o0b-results.md`).
     system's 2 (24 000), `pi-glue`'s 3 (27 200) and `pi-idd`'s 3 (60 000),
     171 200 cells in all, in place of W1's and W2's 12 references and
     60 000 cells. A narrower rule still needs its own amendment.)*
+    *(2026-12-19, after held step 3: HG8 ran on a 4-CPU VM, not the
+    baseline host, and measured both `make baseline` and `make nightly`
+    shorter with `auto` than on the standing-gate commit, so the switch to
+    `auto` is kept (Amendment 15, "HG8"). Its figures are to be measured
+    again on the baseline host.)*
 
 ## Context
 
@@ -3773,19 +3779,33 @@ baseline host (AGENTS.md, "Runtime baseline (H0)"):
 Every figure is to be measured again on the baseline host, under the
 lock, before step 3's HG8.
 
-### Amendment 15: held step 3 (the standing gate and the default `auto`) as implemented (2026-12-18)
+### Amendment 15: held step 3 (the standing gate and the default `auto`) as implemented (2026-12-18; HG8 and the decision 2026-12-19)
 
-**Status:** Proposed with held step 3b, implemented on the branch
-`p2/held-auto` (worktree `~/src/bb-held-auto`) against step 3a (`b7af5fb`,
-on `p2/held`). It records both commits of Amendment 13's step 3 (see its
-"Implementation plan"): step 3a, the standing gate with the default still
-`run-for`, and step 3b, the switch of `bb run`'s default to `auto`. Decision
-13 keeps the switch only if HG8 measures a saving from it alone: `make
-baseline` or `make nightly` shorter with `auto` than on step 3a, on one host
-under the lock. HG8 has not run yet (below, "Not run"). If it shows no
-saving, step 3b is not merged, the record of step 3a below moves to an
-amendment of its own, and HG2 and HG3 move to the nightly tier (Amendment
-13, "The default").
+**Status:** Accepted with held step 3 under decision 13, on the branch
+`p2/held` (worktree `~/src/bb-held`). It records both commits of Amendment
+13's step 3 (see its "Implementation plan"): step 3a (`b7af5fb`), the
+standing gate with the default still `run-for`, and step 3b (`e65a0bb`,
+made on the branch `p2/held-auto` in the worktree `~/src/bb-held-auto`),
+the switch of `bb run`'s default to `auto`. It also records HG4's
+precondition for step 3 and HG8, which decision 13 put between the two
+commits: the switch is kept only if `make baseline` or `make nightly` is
+shorter with `auto` than on step 3a, on one host under the lock. HG8 ran
+on 2026-12-18 and 2026-12-19 and measured both shorter (below, "HG8"), so
+the switch is kept: `p2/held` was fast-forwarded from step 3a to step 3b,
+and HG2 and HG3 stay in `make test`. HG8 ran on a 4-CPU VM, not on the
+baseline host, and a container restart split its session between its two
+pairs of nightlies; every figure here is to be measured again on the
+baseline host (below, "What remains for the baseline host").
+
+**HG4's precondition** (Amendment 13, "Gates": HG4 "green on two `make
+nightly` runs before step 3"). `make nightly` passed twice at `aeeaa39`,
+the commit step 3a starts from, on the same 4-CPU VM on 2026-12-18, in
+42 min 54 s and 43 min 56 s (its step times sum to 2 574.6 s and
+2 636.3 s), every step returning 0: `nightly-fresh` 822.7 and 779.6 s,
+`ec-long` 133.5 and 139.7 s, `ngspice-stall` 60.0 and 54.2 s, `dms-home`
+199.7 and 209.2 s, `dms-vsense` 872.9 and 926.8 s, `held-equiv` 448.1 and
+486.1 s (HG4, under its 10 minutes) and `inspect-api` 37.7 and 40.7 s
+(load 0.6-14, as recorded with step 3a).
 
 **Step 3a, the standing gate** (`b7af5fb`).
 
@@ -3839,7 +3859,7 @@ amendment of its own, and HG2 and HG3 move to the nightly tier (Amendment
   `make test` of 665 s (load 1.0 at its start); `make held-equiv` PASS in
   7 min 53 s after the shared scripts' change.
 
-**Step 3b, the default `auto`.**
+**Step 3b, the default `auto`** (`e65a0bb`).
 
 - **The CLI.** `bb run --renode-drive` defaults to `auto`
   (`cli/src/main.rs`: the parser's default, the usage, the module and
@@ -3983,10 +4003,165 @@ amendment of its own, and HG2 and HG3 move to the nightly tier (Amendment
   status` clean under `tests/`), so the pinned regeneration reproduces the
   goldens the `RUN_FOR` drive always made.
 
-**Not run.** HG8: `make baseline` and `make nightly` twice on each side of
-the switch, on one host under the lock (Amendment 13, "Gates"). `make
-pool-equiv` (57 min at R2), whose one-cell configurations gained the pin,
-and the other `*-update` targets than `golden-update`'s two, whose
-reference runs gained the same flag. The two checks that Amendment 14
-lists as not run (the E1-on-the-system cross-check and the JUnit reporter
-check) stay open.
+**HG8, the switch measured** (2026-12-18 19:50 UTC to 2026-12-19 06:23
+UTC; Amendment 13, "Gates").
+
+- **Host and setup.** A 4-CPU VM (4 CPUs, 15.7 GiB, an Intel Xeon
+  processor at 2.30 GHz, the worktrees on ext4), not the baseline host
+  (AGENTS.md, "Runtime baseline (H0)"). One driver held the host
+  measurement lock for the whole session (`scripts/measure_lock.sh`), so
+  every run, and the measurement targets inside `make nightly`, ran under
+  it. Step 3a ran in `~/src/bb-held` at `b7af5fb` and step 3b in
+  `~/src/bb-held-auto` at `e65a0bb`, each with its own target directory,
+  both clean before and after. `make baseline` ran pooled, as `make
+  check` does by default, and `make nightly` as it always runs (its
+  `nightly-fresh` with `POOL=0`). Before every run the driver waited
+  until no Renode and no `bb` process was left and the 1-minute load was
+  at most 0.5 (99-180 s after a run), and it sampled the load average
+  every 30 s for the whole session. Every run passed, and none was
+  repeated except the one the restart killed.
+- **The restart.** A container restart at about 22:53 UTC killed the
+  session during step 3a's second `make nightly`, in `nightly-fresh`'s
+  36th of 37 steps (`limits-test`), with no result. The session resumed
+  at 05:15 UTC on the same host class with another kernel build
+  (6.18.44-fc-v3140, against 6.18.44-fc-v2836 before), checked that
+  neither worktree needed a build (`make firmware bb` and `cargo test
+  --workspace --no-run` compiled no crate on either side), and ran that
+  nightly again, then step 3b's second. So the `make baseline` rounds and
+  the first pair of nightlies ran before the restart and the second pair
+  about 6.5 hours later, each pair back to back. HG8 asks for every
+  compared figure in one session on one host; the restart departs from
+  that between the two pairs only, so each pair below is a comparison of
+  its own.
+- **Other work on the host.** From about 20:39 to 22:45 UTC read-only
+  review agents of another track ran short Python checks on the host (no
+  builds). The window covers step 3b's second and third `make baseline`
+  rounds, step 3a's second and third, both nightlies of the first pair
+  and the first minute of the killed nightly. The load log cannot tell
+  their load from the runs' own; the 1-minute load during step 3a's
+  slowest round (median 5.07, mean 10.08, maximum 41.66) lies within the
+  range of the other counted rounds.
+
+**`make baseline` (`make check`, pooled).** Each side's own `make
+baseline BASELINE_N=1 BASELINE_WARMUP=0`: one uncounted warm-up on each
+side (3a, then 3b), then N = 3 rounds with the order alternating (3a 3b,
+3b 3a, 3a 3b). The load average before each run (1, 5 and 15 minutes):
+
+| Run | Step 3a (`run-for`) | Step 3b (`auto`) |
+| --- | --- | --- |
+| Warm-up (uncounted) | 588.5 s (0.04 1.33 3.73) | 602.1 s (0.50 3.74 5.24) |
+| Round 1 | 623.5 s (0.47 3.94 6.04) | 603.5 s (0.49 3.74 5.97) |
+| Round 2 | 664.4 s (0.50 4.07 6.51) | 609.9 s (0.47 3.86 6.20) |
+| Round 3 | 619.4 s (0.48 4.02 6.70) | 612.0 s (0.48 3.88 6.59) |
+| Median | **623.5 s** (10 min 24 s; spread 45.0 s) | **609.9 s** (10 min 10 s; spread 8.5 s) |
+
+Step 3b is 13.6 s (2.2 %) shorter by the medians, and shorter in every
+round (by 20.0, 54.5 and 7.4 s). The uncounted warm-ups went the other
+way, by 13.6 s; step 3a's was the session's first run, the only `make
+baseline` run that did not follow another run (a 1-minute load of 0.04
+before it). During the counted rounds the 1-minute load, mostly the
+runs' own, had medians of 4.8-5.4, means of 8.5-10.1 and maxima of 29-44.
+`fmt-check`, `clippy` and the up-to-date builds take 5.7-7.2 s of each
+run; the rest is `make test`. Its steps, medians of the three counted
+rounds, step 3a against step 3b:
+
+- the three steps whose one-cell references run held under `auto`:
+  `nrf-feedback` 21.6 s against 10.8 s, `device-smoke` 19.0 s against
+  12.6 s and `adc-kicad` 26.7 s against 21.1 s, 22.8 s shorter together,
+  and shorter in every round;
+- `multi-producer` 12.4 s against 10.3 s, `cargo-test` 202.2 s against
+  197.0 s;
+- HG2, `held-equiv-test`, 22.2 s against 26.9 s (+4.7 s: step 3b's set
+  has five more runs, 26 against 21); HG3, `ec-reconnect`, 41.9 s against
+  38.9 s;
+- `packages` 9.9 s against 11.6 s, `dms-vsense-test` 15.2 s against
+  16.6 s, `gdb-test` 49.3 s against 50.5 s;
+- every other step within 1 s. The step medians sum to 626.2 s against
+  602.0 s (-24.2 s).
+
+**`make nightly`**, twice on each side, as two pairs, each pair step 3a
+then step 3b, back to back. Every step of every run returned 0. The load
+average before each run (1, 5 and 15 minutes), and the 1-minute load
+inside it (median, mean, maximum):
+
+| Run (UTC) | Wall | Load before | Load inside |
+| --- | --- | --- | --- |
+| 3a, pair 1 (21:27-22:09) | 2 507.7 s | 0.50 4.20 6.81 | 7.37, 8.10, 36.65 |
+| 3b, pair 1 (22:12-22:41) | 1 748.8 s | 0.50 5.15 6.89 | 7.79, 9.25, 47.65 |
+| 3a, pair 2 (05:15-05:51) | 2 109.0 s | 0.15 2.77 3.32 | 8.02, 8.27, 36.98 |
+| 3b, pair 2 (05:53-06:20) | 1 617.4 s | 0.50 5.06 6.60 | 8.10, 8.47, 32.35 |
+
+Step 3b is 758.9 s (30.3 %) shorter in the first pair and 491.6 s
+(23.3 %) in the second. The medians of the two runs are 2 308.3 s (38 min
+28 s; spread 398.7 s) for step 3a and 1 683.1 s (28 min 3 s; spread
+131.4 s) for step 3b, 625.2 s (27.1 %) apart, and every step 3b run is
+shorter than every step 3a run, by at least 360.2 s (17.1 %; step 3b's
+first against step 3a's second). The steps, step 3a against step 3b:
+
+| Step | Pair 1 | Pair 2 |
+| --- | --- | --- |
+| `nightly-fresh` | 762.9 s, 710.9 s (-52.0 s) | 688.9 s, 630.5 s (-58.4 s) |
+| `ec-long` | 126.3 s, 72.3 s (-54.0 s) | 95.2 s, 70.1 s (-25.1 s) |
+| `ngspice-stall` | 55.2 s, 48.3 s (-6.9 s) | 47.5 s, 47.8 s (+0.3 s) |
+| `dms-home` | 218.6 s, 114.2 s (-104.4 s) | 159.0 s, 110.5 s (-48.5 s) |
+| `dms-vsense` | 825.3 s, 406.6 s (-418.7 s) | 711.2 s, 372.8 s (-338.4 s) |
+| `held-equiv` | 481.2 s, 369.8 s (-111.4 s) | 376.9 s, 361.0 s (-15.9 s) |
+| `inspect-api` | 38.1 s, 26.6 s (-11.5 s) | 30.3 s, 24.6 s (-5.7 s) |
+
+Inside `nightly-fresh` (`make test POOL=0`), whose step times sum to
+762.7 s against 710.8 s and 688.9 s against 630.1 s: `adc-kicad` -11.3 s
+and -9.6 s, `nrf-feedback` -9.1 s and -10.9 s, `device-smoke` -7.9 s and
+-6.1 s; HG2 22.7 s against 25.3 s and 21.4 s against 23.1 s; HG3 37.1 s
+against 34.6 s and 33.9 s against 31.4 s. `make dms-home` saved more than
+Amendment 13 expected ("Budget"), although its `typ` reference, its
+longest job, stays `run-for`: its `step`, `worst` and `park` references
+now run held. `make held-equiv` (HG4) took 361.0-481.2 s, under its 10
+minutes. The killed run (step 3a's second nightly, first try, started at
+22:43:51 UTC at a load of 0.47 5.13 7.18) took 608.2 s for the 35 steps
+of `nightly-fresh` it finished, which took 754.2 s and 681.5 s in step
+3a's two complete nightlies and 703.5 s and 623.2 s in step 3b's; it ran
+almost entirely after the review agents had stopped. The variance between
+runs on this VM is large, so these runs cannot tell whether the review
+agents or the restart made the first pair slower than the second. Each
+pair shows step 3b shorter either way.
+
+**The decision.** Decision 13 keeps the switch if at least one of the two
+tiers is shorter with `auto`. Both are. `make nightly` is clearly
+shorter: by 23-30 % in each pair, and every run with `auto` is shorter
+than every run without it. `make baseline` is only slightly shorter:
+13.6 s by the medians and in every round, but inside step 3a's 45.0 s
+spread, with the uncounted warm-ups 13.6 s the other way, and below the
+20-30 s that Amendment 13 estimated ("Budget"). The three `make test`
+steps whose references switched to held support it (22.8 s together, in
+every round and in both pairs' `nightly-fresh`). The decision therefore
+rests on the nightly tier, whose saving is mostly `make dms-vsense`'s
+references (338-419 s), `make dms-home` (49-104 s), `nightly-fresh`
+(52-58 s) and `make ec-long` (25-54 s). Step 3b is kept: `p2/held` was
+fast-forwarded from `b7af5fb` to `e65a0bb` (`git merge --ff-only
+p2/held-auto`), `bb run`'s default drive is `auto`, and HG2 and HG3 stay
+in `make test`, in the PR tier, as decision 13 point 8 has them.
+
+**What remains for the baseline host.** Every figure of this amendment and
+of Amendment 14 is a 4-CPU VM figure. On the baseline host (24 CPUs, an
+idle ext4 worktree, under the lock), the following are still to be
+measured:
+
+- HG8 itself, `make baseline` (N = 3) and `make nightly` twice on each
+  side of the switch, with `make baseline` against the technical exit's
+  478 s and the PR-tier target of 710 s (AGENTS.md, "Gate budgets"). On
+  this VM both sides' medians (623.5 s and 609.9 s) are under 710 s, but
+  that target is the baseline host's, and the comparison with 478 s
+  cannot be made from these runs.
+- The `make test` addition of step 3 (HG2 and HG3: step 3a's +21.5 s and
+  step 3b's +2.9 s, against the O0b 3 row's +50 s) and the switch's saving
+  on `make test`.
+- HG4's 10-minute bound on `make held-equiv`, and Amendment 14's figures
+  (HG1's `cargo-test` addition, `make held-perf`, `make
+  cost-table-held`).
+- AGENTS.md's O0b 3 row, which records these figures with their host.
+
+**Not run.** `make pool-equiv` (57 min at R2), whose one-cell
+configurations gained the pin, and the other `*-update` targets than
+`golden-update`'s two, whose reference runs gained the same flag. The two
+checks that Amendment 14 lists as not run (the E1-on-the-system
+cross-check and the JUnit reporter check) stay open.
