@@ -19,17 +19,18 @@
 #         default run (10 ms grants) under auto is run-for (no held summary, no auto line) and gives
 #         its golden, and held is refused there; W1 and W2 (both bind #bor), 2 ms each: auto picks
 #         run-for with its stderr reason and no run.json renode_drive key, and held is refused
-#         before any output; and since held step 3b (ADR-003 Amendment 15) the same selection with
-#         no --renode-drive, bb run's default: the spike's, feedback's and E1 ok-cold's one-cell
+#         before any output; and since held step 3b (ADR-003 Amendment 15) five of these runs again
+#         with no --renode-drive, bb run's default: the spike's, feedback's and E1 ok-cold's one-cell
 #         runs held and equal to their twins, the spike's default run run-for with its golden,
 #         and W1 run-for with auto's reason;
 #   ec    gate HG3 (held step 3): make ec-reconnect, a make test step (budget +20 s net): the
 #         one-cell references of examples/adc (--adc-push every) and examples/feedback with the
 #         Renode engine replacing its External Control connection every EC_MESSAGES (default
-#         2000) messages: adc and feedback held at K = 1000 and K = 100, and feedback run-for (the
-#         RUN_FOR reconnect path), each against every line of its committed hashes (the whole
-#         events.jsonl included), at least one reconnect and, held, registrations = reconnects + 1,
-#         one t = 0 hold, and the engine's reconnect count equal to the summary's.
+#         2000) messages: adc and feedback held at K = 1000 and K = 100, and both run-for (the
+#         RUN_FOR reconnect path, with the GPIO inputs and the ADC host port's timed inputs), each
+#         against every line of its committed hashes (the whole events.jsonl included), at least
+#         one reconnect and, held, registrations = reconnects + 1, one t = 0 hold, and the engine's
+#         reconnect count equal to the summary's.
 #
 # The full set, make held-equiv: every committed one-cell reference that may run held (one cell, no
 # --gdb, no #bor, no fault) runs with --renode-drive held, and scripts/check_held_equiv.py checks it:
@@ -77,7 +78,7 @@
 #   HELD_EQUIV_WORK  the full set's project copies (default $BB_SCRATCH/bb-held-equiv)
 #   EC_MESSAGES      the ec set's reconnect interval (default 2000, BB_RENODE_EC_MESSAGES)
 set -euo pipefail
-[[ $# -eq 2 || $# -eq 3 ]] || { sed -n '2,75p' "$0"; exit 2; }
+[[ $# -eq 2 || $# -eq 3 ]] || { sed -n '2,79p' "$0"; exit 2; }
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BB=$(realpath "$1")
 OUT=$(realpath -m "$2")
@@ -343,8 +344,9 @@ test_cases() {
   echo "w1-held|refuse|0|-|-|expect=#bor|-|$w1"
   echo "w2-auto|auto|200|-|-|autoline|-|$w2"
   echo "w2-held|refuse|0|-|-|expect=#bor|-|$w2"
-  # The same selection with no --renode-drive at all: bb run's default, auto since held step 3b
-  # (ADR-003 Amendment 15).
+  # Five of these runs again with no --renode-drive at all: bb run's default, auto since held step 3b
+  # (ADR-003 Amendment 15). One run per outcome of the default and the three one-cell boards; W1
+  # stands for the brown-out outcome (W2 has no run here).
   echo "spike-nodrive|default-held|6000|-|spike-runfor|-|-|$s60 $CELL"
   echo "feedback-nodrive|default-held|11000|-|feedback-runfor|-|-|$fb $OFF"
   echo "e1-ok-cold-nodrive|default-held|8000|-|e1-ok-cold-runfor|-|-|$e1"
@@ -353,13 +355,18 @@ test_cases() {
 }
 
 # The ec set (HG3, make ec-reconnect, in make test): the adc and feedback one-cell references with a
-# reconnect every EC_MESSAGES messages, against their committed hashes (every line).
+# reconnect every EC_MESSAGES messages, against their committed hashes (every line), in both drives.
+# The run-for legs keep ADR-004 Amendment 8's gate on the RUN_FOR drive for both boards: a run whose
+# grants are longer than one cell (lookahead on, the gain gates' one-cell sides, --gdb, a brown-out
+# board) still reconnects between RUN_FORs, and the ADC board's host port takes timed inputs across
+# that reconnect (ADR-003 Amendment 15, after the review).
 ec_cases() {
   local e="BB_RENODE_EC_MESSAGES=$EC_MESSAGES" k
   for k in 1000 100; do
     echo "adc-k$k|held|30000|$G/adc/outputs.sha256|-|reconnect|$e BB_RENODE_HELD_CHUNK=$k|$ADC $OFF --adc-push every"
     echo "feedback-k$k|held|50000|$G/feedback/outputs.sha256|-|reconnect|$e BB_RENODE_HELD_CHUNK=$k|$FB $OFF"
   done
+  echo "adc-runfor|run-for|30000|$G/adc/outputs.sha256|-|reconnect|$e|$ADC $OFF --adc-push every"
   echo "feedback-runfor|run-for|50000|$G/feedback/outputs.sha256|-|reconnect|$e|$FB $OFF"
 }
 

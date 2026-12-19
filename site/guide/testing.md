@@ -52,8 +52,9 @@ make test        # the exit gate alone
 14. **`ec-reconnect`**: the one-cell references of the ADC and feedback
     boards with the Renode engine replacing its External Control
     connection every 2 000 messages, against their committed hashes: both
-    in Renode's held drive, in chunks of 1 000 and of 100 cells, and
-    feedback in the `RUN_FOR` drive (ADR-003 Amendment 13, gate HG3).
+    in Renode's held drive, in chunks of 1 000 and of 100 cells, and both
+    in the `RUN_FOR` drive (ADR-003 Amendment 13, gate HG3; the ADC
+    board's `RUN_FOR` leg since Amendment 15).
 15. **`packages`**: every package file, lockfile, project, bench and
     `board.bbm` against `spec/schema`, `bb pkg lint`, `bb pkg test`, current
     `bb.lock` files, and that nothing local-only is committed.
@@ -131,10 +132,12 @@ added one step, which runs right after `ec-reconnect`:
     `--renode-drive auto` drives a one-cell run held, keeps the spike's
     default run (10 ms grants) on `RUN_FOR`, and keeps W1 and W2 on
     `RUN_FOR` with its reason, since they bind a brown-out input; on
-    these three an explicit `held` is refused before any output. The
-    same selection holds with no `--renode-drive` at all, since `auto` is
-    `bb run`'s default (ADR-003 Amendment 15). Every Renode starts fresh
-    (a held run never leases from the pool).
+    these three an explicit `held` is refused before any output. Since
+    `auto` is `bb run`'s default (ADR-003 Amendment 15), five runs have
+    no `--renode-drive` at all: the one-cell runs of the spike, feedback
+    and E1 must be held, and the spike's default run and W1 must run on
+    `RUN_FOR`. Every Renode starts fresh (a held run never leases from
+    the pool).
 
 ## Pooled or fresh: `POOL=0`
 

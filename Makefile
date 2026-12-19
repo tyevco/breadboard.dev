@@ -672,13 +672,15 @@ pooled-adc-equiv: firmware bb
 # committed hashes, every line (the whole events.jsonl). Since O0b held step 3
 # (ADR-003 Amendment 13, gate HG3) its legs are adc and feedback in the held
 # drive at K = 1000 and K = 100 (the held drive reconnects at chunk starts),
-# each with registrations = reconnects + 1 and one t = 0 hold, and feedback
-# run-for (the RUN_FOR reconnect path), five fresh Renodes, 4 at a time
-# (scripts/held_equiv.sh's ec set, checked by scripts/check_held_equiv.py).
-# Budget: +20 s net of the legs' own held saving against the two run-for legs
-# it had before. ec-long: the ADC board's one-cell reference over
-# $(EC_LONG_FOR) (it used to crash after 81 746 grants) must finish and equal
-# the lookahead run except grant records (scripts/ec_long.sh, about 2.5 min).
+# each with registrations = reconnects + 1 and one t = 0 hold, and both
+# run-for (the RUN_FOR reconnect path; the adc leg since the step's review,
+# ADR-003 Amendment 15), six fresh Renodes, 4 at a time (scripts/held_equiv.sh's
+# ec set, checked by scripts/check_held_equiv.py). Budget: +20 s net of the
+# legs' own held saving against the two run-for legs it had before. ec-long:
+# the ADC board's one-cell reference over $(EC_LONG_FOR) (it used to crash
+# after 81 746 grants) must finish and equal the lookahead run except grant
+# records (scripts/ec_long.sh, about 2.5 min); since held step 3b it runs held
+# under the default auto (ADR-003 Amendment 15).
 EC_OUT      ?= out/ec-reconnect
 EC_MESSAGES ?= 2000
 EC_LONG_FOR ?= 1500ms
@@ -766,7 +768,7 @@ held-equiv: firmware bb
 # options.renode_drive "held"; a board file writes no run.json, ADR-003 Amendment 14), the spike's
 # default run under auto is run-for and gives its golden and held is refused there, and W1 and W2
 # (#bor) run-for under auto with its reason and no run.json key, held refused before any output;
-# since held step 3b (ADR-003 Amendment 15) the same selection with no --renode-drive, bb run's
+# since held step 3b (ADR-003 Amendment 15) five of these runs again with no --renode-drive, bb run's
 # default: the spike's, feedback's and E1 ok-cold's one-cell runs held, the spike's default run and
 # W1 run-for. 26 runs, every Renode fresh, 4 at a time (scripts/held_equiv.sh's test set,
 # scripts/check_held_equiv.py).
