@@ -50,6 +50,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 # bb's Renode workdirs, where the engine makes them (Rust's std::env::temp_dir).
 TMP = os.environ.get("TMPDIR") or "/tmp"
+# The line GDB echoes just before the `continue` that a Ctrl-C case interrupts.
+CONTINUE_MARK = "bb-gdb-gate: continue"
 FAILS = []
 
 
@@ -210,13 +212,37 @@ class Run:
         self.got_port.set()
 
     def gdb(self, lines, name="gdb", interrupt_after=None, timeout=600):
+        """Run GDB in batch mode on `lines`. With `interrupt_after`, GDB gets
+        SIGINT that many seconds after it runs its first `continue` (an
+        `echo` marker just before it, read from GDB's output as it comes),
+        not after GDB starts: a fixed delay from GDB's start let a fast host
+        finish E1's 120 ms before the interrupt, and on a slow one could
+        come before GDB had connected (ADR-008 Amendment 13)."""
+        if interrupt_after is not None:
+            i = next(k for k, line in enumerate(lines) if line.split()[0] == "continue")
+            lines = [*lines[:i], f"echo {CONTINUE_MARK}\\n", *lines[i:]]
         script = Path(f"{self.out}.{name}.gdb")
         script.write_text("\n".join(["set pagination off", "set confirm off", "set remotetimeout 60",
                                      f"target remote :{self.port}", *lines]) + "\n")
         log = open(f"{self.out}.{name}.log", "w")
-        g = subprocess.Popen([self.a.gdb, "-nx", "-batch", "-x", str(script), str(self.board.elf)],
-                             stdout=log, stderr=subprocess.STDOUT)
-        if interrupt_after is not None:
+        cmd = [self.a.gdb, "-nx", "-batch", "-x", str(script), str(self.board.elf)]
+        tee = None
+        if interrupt_after is None:
+            g = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT)
+        else:
+            g = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            continued = threading.Event()
+
+            def copy():
+                for line in g.stdout:
+                    log.write(line)
+                    if line.strip() == CONTINUE_MARK:
+                        continued.set()
+                continued.set()
+
+            tee = threading.Thread(target=copy, daemon=True)
+            tee.start()
+            continued.wait(timeout)
             time.sleep(interrupt_after)
             g.send_signal(signal.SIGINT)
         try:
@@ -224,6 +250,8 @@ class Run:
         except subprocess.TimeoutExpired:
             g.kill()
             g.wait()
+        if tee is not None:
+            tee.join(60)
         log.close()
         return Path(f"{self.out}.{name}.log").read_text()
 
@@ -513,7 +541,7 @@ def gate(a, bs):
     # Ctrl-C, then detach or continue.
     for then in ("detach", "continue"):
         r = Run(a, sp, o / f"spike-intr-{then}", dur="5s")
-        glog = r.gdb(["continue", 'printf "INTR pc=%#x\\n", $pc', then], interrupt_after=1.5)
+        glog = r.gdb(["continue", 'printf "INTR pc=%#x\\n", $pc', then], interrupt_after=1.0)
         r.finish()
         check(r.rc == 0 and "SIGINT" in glog and same(r.h, base5.h) and not marks(r.out),
               f"spike: Ctrl-C then {then}: the run finishes, identical to the run without GDB, no mark")
@@ -603,7 +631,7 @@ def gate(a, bs):
           f"e1: the breakpoint session {a.e1_reps} times byte-identical")
     r = Run(a, e1, o / "e1-intr")
     glog = r.gdb(["continue", 'printf "INTR pc=%#x\\n", $pc', "stepi 700", 'printf "STEP pc=%#x\\n", $pc',
-                  "continue"], interrupt_after=5)
+                  "continue"], interrupt_after=1.0)
     r.finish()
     check(r.rc == 0 and "SIGINT" in glog and "STEP pc" in glog and "exited normally" in glog,
           "e1: Ctrl-C, 700 single-steps, continue: the run finishes")

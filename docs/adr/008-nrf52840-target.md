@@ -26,7 +26,9 @@
   listener binds it (port 0, logged to bb), since a port bb chose and
   released could be taken by another process first: the inferred cause
   of two `make gdb` failures in CI, each a `bb run --gdb` that never
-  connected (2026-12-18 and 2026-12-19; Amendment 13).
+  connected (2026-12-18 and 2026-12-19; Amendment 13). The gate's Ctrl-C
+  checks interrupt a fixed time after GDB's `continue`, not after GDB
+  starts, since a fast runner finished E1's run first (Amendment 13).
 - **Part of:** the Phase 1 plan (`docs/phase1-plan.md`): M1, M2, M6, M8, M9,
   and M10 for D9.
 - **Builds on:**
@@ -2873,7 +2875,7 @@ start; the runs overlapped as noted.
   whose results and hashes are unchanged, and no pool, engine or platform
   code changed.
 
-### Amendment 13: the internal stub port chosen at Renode's bind (2026-12-19)
+### Amendment 13: the internal stub port chosen at Renode's bind, and the Ctrl-C checks' timing (2026-12-19)
 
 **Status:** Implemented on the branch of draft PR #2 (the held drive and
 the board inspector), after `make gdb` failed in CI on PR #1's head and on
@@ -2985,6 +2987,34 @@ again, on the new `bb`: the helper sees the port only in the `ready`
 line, after Renode bound it, so its bind fails (`EADDRINUSE`) and `bb`
 prints its listening line after 2 s.
 
+**A second finding: the Ctrl-C checks' timing.** With the fix pushed
+(450aa24), the next CI run of `make gdb` passed every session of the
+port race and failed one other check: `e1: Ctrl-C, 700 single-steps,
+continue: the run finishes`. The gate sent GDB its SIGINT a fixed 5 s
+after GDB started (`Run.gdb(interrupt_after=5)`) and required `SIGINT`
+in GDB's log. On that runner E1's 120 ms took about 4.5 s after
+`continue`: its other single E1 `--gdb` sessions took 6.36 s and 6.43 s
+each, `bb`'s start included, where this VM takes 12.9 s. So the run had
+ended, GDB had exited normally, and no SIGINT was logged; the check
+itself took 6.6 s, `bb`'s start plus the 5 s wait. Sending the SIGINT 25
+s after GDB starts on this VM, past the end of the run here, gives the
+same result (`rc` 0, `exited normally`, no `SIGINT`). The check had
+passed before when the run outlasted the 5 s. The same fixed delay could
+also come before GDB had connected on a slow host: a SIGINT at 0.05 s
+gives `Quit` and no session. Unrelated to the port fix, which changes
+only the start, before GDB runs.
+
+The fix, in `scripts/gdb_gate.py`: with `interrupt_after`, `Run.gdb`
+puts `echo bb-gdb-gate: continue` just before the first `continue`,
+reads GDB's output as it comes (batch-mode GDB writes it at once; checked)
+and sends the SIGINT `interrupt_after` seconds after that line, not after
+GDB starts. E1's case interrupts 1.0 s after its `continue` (about 3.5 s
+before the end of the run on that runner, and 9 s on this VM), and the
+spike's two Ctrl-C cases 1.0 s after theirs (their 5 s runs took about
+3.3 s after `continue` on that runner). E1's case passed twice idle and
+twice with four busy loops on this VM's four CPUs (17.7-18.1 s and
+111-128 s).
+
 **Gate runs** (2026-12-19, on the 4-CPU VM of ADR-003 Amendment 15):
 
 - `make gdb` PASS on this change: 42 PASS lines in 305 s (the gate's own
@@ -3003,3 +3033,7 @@ prints its listening line after 2 s.
 - In Renode 1.17.0 directly: `bb_gdb_stub` logs `ready <port>`; with a
   forced failure inside the script it logs `error script: Attempted to
   divide by zero.` and the session script's next line runs.
+- With the Ctrl-C checks' timing (the second finding): `make gdb` PASS
+  (42 PASS lines, 280 s; the intruder first on the port in 4 of 5,
+  refused each time; the three Ctrl-C checks pass) and `make gdb-test`
+  PASS (44 s).
