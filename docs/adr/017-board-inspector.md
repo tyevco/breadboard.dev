@@ -3475,3 +3475,24 @@ check's one problem at S's first stop and fails `make inspect-test`'s
 three page checks alone; an error logged a task later, and an
 exception that leaves the sheet unshown, which the old check missed,
 now fail it too.
+
+**Re-measured (2026-12-19)**, after the review fixes, on the same 4-CPU
+VM, idle, under the measurement lock, against the same export of
+7c45d81, N = 3 interleaved, medians:
+
+- **`cargo-test`: +0.72 s** (budget +2 s) at cdb6782, 1.59 s against
+  2.31 s; no Rust file changed after it.
+- **`inspect-api`: no measurable change** (budget +2 s) at cdb6782,
+  32.4 s against 31.9 s; `scripts/inspect_test.py` did not change
+  after it.
+- **`inspect-test`: +8.2 s** (budget +20 s) at c9bedd0, 88.0 s against
+  96.2 s (83.8, 88.0, 97.3 s against 96.2, 90.7, 100.8 s; the load 0.7
+  before the first run and 6-8 from the runs themselves); 7.7 s of it in
+  the S, W, T phase (31.2 s against 38.9 s). At cdb6782, with the
+  review rounds' checks and before the page check's time above, the
+  same A/B gave 86.5 s against 112.8 s, +26.3 s: 31 % over the budget,
+  a review finding, which the page check's time resolves with the same
+  checks.
+
+These replace the figures measured on 2026-12-18 above, which were
+taken before the review rounds.
