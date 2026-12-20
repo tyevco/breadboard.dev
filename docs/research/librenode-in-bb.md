@@ -13,12 +13,12 @@ Every number comes from a raw file named beside it, or from the command given. `
    - `make ec-long`'s two runs, the failure-path runs, the memory runs, the implement stage's six smoke cases, and the event streams of `make inproc-test`.
 3. **Gates in process** (section 4.3). 33 of `make test`'s 36 steps without `cargo-test` pass in process. The three failures are by design: no External Control reconnect in process (`ec-reconnect`), no JIT startup profile (`held-equiv-test`'s `spike-jit`), and `--gdb` refused (`gdb-test`). Of the targeted gates, `partition`, `feedback-open`, `lookahead-inert`, `lookahead-equiv`, `adc-equiv`, `dms-rail` and `dms-vsense` pass. `make dms-home` fails only E3 typ's peak-RSS budget, which counts Renode once Renode is in bb's process. `make held-equiv` fails only `e3-step-ec`'s reconnect check, and `make ec-long` only its reconnect check. `make inspect-api` needs `--gdb`, which is refused.
 4. **TCP and 1.17.0 are unchanged where checked** (section 4.2). `make test` passes 37 of 37 at the final head on 1.17.0 (with the 1.17.0 goldens) and on 1.17.1 over TCP. On 1.17.0, E1 ok-cold at the defaults and held gives every output file byte for byte as the 1.17.1 trial's bb does. An in-process request on 1.17.0 is refused before any output.
-5. **Three transport bugs were found and fixed; none changed outputs** (section 4.4): a race in the router's error report (a unit test failed 7 of 400 runs), a race in the start-failure path (read, not run), and an empty error text when a session fails in process.
-6. **Cost** (section 5; under the lock, Renode fresh on both sides):
-   - **Held one-cell references:** in process faster on all seven rows, in 10 of 10 rounds each, by 1.13x (spike) to 1.54x (adc). The held spike cell is 128.9 µs in process against 145.9 µs over TCP.
-   - **`run-for` one-cell references:** in process faster by 1.19x to 1.41x; six of seven rows resolved (nrf-feedback 4 of 5).
-   - **bb's defaults:** only adc is resolved (1.17x faster in process). Engine startup is slower in process in 115 of 130 rounds, by a median 0.40 s, so a short run at the defaults takes longer in process.
-   - **Against the benchmark** (inference): bb's held spike cell saves 27.6 µs in process, where the bare benchmark saved 76.7 µs.
+5. **Five transport bugs were found and fixed; none changed outputs** (sections 3.3 and 4.4). Three were found after the first commit: a race in the router's error report (a unit test failed 7 of 400 runs), a race in the start-failure path (read, not run), and an empty error text when a session fails in process. Two were found and fixed before it: bb's signal actions saved too late, and a start race (section 3.3).
+6. **Cost** (section 5; under the lock, Renode fresh on both sides). The ratios below are paired medians (in process / TCP per round), inverted:
+   - **Held one-cell references:** in process faster on all seven rows, in 10 of 10 rounds each, by 1.19x (feedback and the polling firmware, paired 0.839 and 0.841) to 1.47x (adc, paired 0.682). Per session, by ratios of medians, 1.20-1.45x (A1) and 1.17-1.57x (A2). The held spike cell is 131.8 and 114.4 µs in process against 167.4 and 141.4 µs over TCP (A1, A2). The ratios of the medians pooled over both sessions (section 5.2's table) mix two sessions of different level and are not the headline.
+   - **`run-for` one-cell references:** in process faster on six of seven rows in 5 of 5 rounds, by 1.19x (E3 step, paired 0.840) to 1.38x (adc, paired 0.727); nrf-feedback 4 of 5 (paired 0.890). Ratios of medians 1.19x-1.41x (one session).
+   - **bb's defaults:** only adc is resolved (1.18x faster in process, paired 0.851). Engine startup is slower in process in 115 of 130 rounds, by a median 0.40 s, so a short run at the defaults takes longer in process.
+   - **Against the benchmark** (inference): bb's held spike cell saves 27.6 µs in process (paired median), 36 % of the 76.7 µs that the bare benchmark saved, so the in-process transport inside bb costs about 49 µs per cell more than the benchmark's.
 7. **Memory** (sections 4.7, 5.6). bb's own peak RSS now holds Renode: 386-617 MiB across the timing pairs (medians per pair), against 17-43 MiB for bb over TCP. Against bb plus its Renode child over TCP it is lower in 22 of 26 pairs. On E3 typ it exceeds `make dms-home-rss`'s budget of 403 627 kB, which counts bb alone.
 8. **What an adoption would still need** is in section 6: facts, not a verdict.
 
@@ -29,7 +29,7 @@ Every number comes from a raw file named beside it, or from the command given. `
 - **Host.** The measurement's and the 1.17.1 trial's host: 4 vCPUs (`nproc`), Intel Xeon at 2.30 GHz (`/proc/cpuinfo`), 16 087 MB (`free -m`), Linux 6.18.44-fc-v3140 (`uname -r`). It is not AGENTS.md's 24-CPU baseline host.
 - **Worktree.** `/root/src/bb-librenode` on `p2/librenode`, made from `/root/src/bb-r1171t` with `WORKTREE_BASE=092caf3 WORKTREE_BRANCH=p2/librenode make worktree TRACK=librenode`. 092caf3 was `p2/r1171-trial`'s head. `git branch --unset-upstream` answered that no upstream was set; `git config --get branch.p2/librenode.remote` prints nothing. `git worktree list` now has 9 entries.
 - **`local.mk`.** `CARGO_TARGET_DIR=/root/.cache/bb-target-wt-librenode` and `BB_SCRATCH=/root/.cache/bb-wt-librenode`. No `DMS_REPO`: there is no dial-me-spinner checkout on this host.
-- **bb.** Release builds of `/root/.cache/bb-target-wt-librenode/release/bb`: sha256 `5de5010ed91a6a22…` at 86210cd (the final gates and every timing session), `c8a3c7005bdff264…` at 4922c3d (the first gates), `7d4805dfe04d774f…` at cdb950a (the code review's probes). Each gate's `meta.txt` records the hash before and after the run, and each timing session's `meta.txt` records the full hash before and after; they never changed within a run or a session. The 1.17.1 trial's bb, `/root/.cache/bb-target-wt-r1171t/release/bb`, sha256 `d21d9dae9d72a64e…`, is the TCP reference binary of section 4.2.
+- **bb.** Release builds of `/root/.cache/bb-target-wt-librenode/release/bb`: sha256 `5de5010ed91a6a22…` at 86210cd (the final gates and every timing session), `c8a3c7005bdff264…` at 4922c3d (the first gates), `7d4805dfe04d774f…` at cdb950a (the code review's probes). Each gate run through `run_gate.sh` records the hash before and after the run in its `meta.txt`, and each timing session's `meta.txt` records the full hash before and after; none changed within a run or a session. The `make inproc-test` runs (`final-inproc-test/meta.txt`, `fixes/inproc-test/meta.txt`) record no bb hash, and the logs `g5.log`, `g5v2.log`, `g5sig.log` and `g6.log` record it at their start only. The 1.17.1 trial's bb, `/root/.cache/bb-target-wt-r1171t/release/bb`, sha256 `d21d9dae9d72a64e…`, is the TCP reference binary of section 4.2.
 
 | Commit | What | Files |
 |---|---|---|
@@ -38,7 +38,7 @@ Every number comes from a raw file named beside it, or from the command given. `
 | cdb950a | the tests remove the workdirs their children keep | 1 |
 | 4922c3d | the code review's five findings (section 3.4) | 4, +103/-17 |
 | 86210cd | a session that fails in process says why (section 4.4) | 2, +83/-5 |
-| this report's | this file and the status line in [unified-engine.md](unified-engine.md) | 2 |
+| 331e8c3, then the verification fixes | this file and the status line in [unified-engine.md](unified-engine.md) | 2 |
 
 (`git show --stat` of each commit.)
 
@@ -57,7 +57,7 @@ Which transport and which Renode ran was checked, not assumed:
 - **Gates.** `$S/gates/bin/run_gate.sh` writes each gate's `meta.txt`: the variables, the launcher and its resolved path, the `Renode.deps.json` key, the git HEAD, bb's hash and the load. It refuses to start while the measurement lock is held (`flock -n`, read in the script). A sampler (`bin/sampler.py`) records every Renode process's `/proc/<pid>/exe` and, for every bb process, its subcommand and whether it maps `librenode.so`. `meta.txt` summarises it. For example:
   - `f1-maketest-1170-oldgold`: 187 Renode processes, all the 1.17.0 binary; 188 bb processes, none mapping librenode.
   - `f2-maketest-1171`: 186 Renode processes, all 1.17.1; no bb mapped librenode.
-  - `h3a-steps-inproc`, the in-process step loop: 38 Renode processes, all 1.17.1, every one from a Renode-only Python model test (15 in `adc-model`, 14 `nrf-power-model`, 6 `nrf-pwm-model`, 3 `nrf-saadc-model`; `steps/*.summary`). 130 bb processes mapped librenode: 129 classed as `bb run` by the sampler and 1 as `bb test`.
+  - `h3a-steps-inproc`, the in-process step loop: 38 Renode processes, all 1.17.1, every one from a Renode-only Python model test (15 in `adc-model`, 14 `nrf-power-model`, 6 `nrf-pwm-model`, 3 `nrf-saadc-model`; `steps/*.summary`). 130 bb processes mapped librenode: 129 classed as `bb run` by the sampler and 1 as `bb test`. `bb test` runs each case as a child `bb run` of its own executable (read: `cli/src/test_cmd.rs`, `run_test` and the case's arguments, which start with `run`). The sampler fixes a process's subcommand when it first sees the pid and keeps it while the executable path is unchanged (read: `bin/sampler.py:33-41`), so the one process classed as `bb test` was most likely a child sampled between fork and exec (inference).
   - Every targeted in-process gate (`h3b-*`): 0 Renode processes, and every sampled `bb run` mapped librenode except 2 of `make held-equiv`'s 126. Its 7 refused cases end before any engine starts (inference: the 2 are among them).
 - **Timing.** The sampler (`$S/timing/bin/sampler.py`) logged 42 Renode processes in each of sessions A1, A2 and B and 30 in C, all the 1.17.1 binary, each the child of a bb that mapped no librenode. It logged as many in-process bb processes, each mapping the 1.17.1 `librenode.so` (`$S/timing/<session>/procs.txt`, counted with `awk`). Every in-process run's log has `started fresh in process through librenode (pid P, bb's own)`, and no TCP run's log has it (`analyse.py`).
 - **The transport's own record.** An in-process run prints one stderr line at engine start: `U1: Renode transport inproc: librenode <path> in this process (the librenode trial; no External Control reconnect, no JIT startup profile, no pool lease)`. Its summary line reads `bb run: renode: started fresh in process through librenode (pid N, bb's own)`. A TCP run prints neither (`$S/gates/g5v2.log`). No `run.json` key records the transport (section 3.2, finding 7).
@@ -67,17 +67,17 @@ Which transport and which Renode ran was checked, not assumed:
 
 | Part | What changed | On TCP and 1.17.0 |
 |---|---|---|
-| Selection (`cli/src/main.rs`) | `--renode-transport tcp\|inproc`, not in the usage; without the option, `BB_RENODE_TRANSPORT`, read with `var_os` on every `bb run`; a bad value is refused. Only the CLI reads the variable | Default `tcp`. The variable is read on every run, 1.17.0 included: a value other than `tcp` or `inproc` fails the run |
-| Prechecks (CLI, after the drive is selected, before the `--out` directory is made) | Refused: a Renode older than 1.17.1 or of unknown version (by `Renode.deps.json`), no `librenode.so` in the install, a second runtime in the process, `--gdb` (so `--inspect`). A pool in `BB_RENODE_POOL` is ignored with a note | Not reached |
+| Selection (`cli/src/main.rs`) | `--renode-transport tcp\|inproc`, not in the usage; without the option, `BB_RENODE_TRANSPORT`, read with `var_os` on every `bb run`; the option overrides the variable. Only the CLI reads the variable | Default `tcp`. The variable is read on every run without the option, 1.17.0 included: a non-empty value other than `tcp` or `inproc` (non-UTF-8 included) fails the run; an empty value counts as unset (read: `parse_args_env`; unit test `renode_transport_option_and_variable`) |
+| Prechecks | Refused: `--gdb` (so `--inspect`) at argument parsing; after the drive is selected and before the `--out` directory is made, a Renode older than 1.17.1 or of unknown version (by `Renode.deps.json`), no `librenode.so` in the install and a second runtime in the process; a relative `TMPDIR` only at the engine's start (`lib.rs`, `inproc_preconditions`), after `--out` exists. A pool in `BB_RENODE_POOL` is ignored with a note (read) | Not reached |
 | Loading (`engines/cpu-renode/src/inproc.rs`, new) | `libloading` at run time: `libstdc++.so.6` with `RTLD_GLOBAL`, then `librenode.so` by absolute path; the DNNE failure callback; `try_preload_runtime`. No link-time dependency and no `build.rs` | A TCP run maps neither library (the samplers above) |
 | The host thread T0 (`inproc.rs`) | One thread, `bb-renode-host`, 16 MiB stack, makes every librenode call that is not an answer to a Renode request raised on another thread: `renode_init`, the session's `include`, the endpoint's open, every client request (`RUN_FOR` included), close and quit | |
-| The router (`inproc.rs`) | Routes at send time: an answer goes to the inbox of the open Renode request it answers; a client request goes to T0. Ids are kept by the transport (`0x8000 \| n` for Renode's requests). Two Renode requests open on two threads, or a request it cannot place, break the run ("Broken") instead of reordering it. Every `extern "C"` callback body runs under `catch_unwind` | |
+| The router (`inproc.rs`) | Routes at send time: an answer goes to the inbox of the open Renode request it answers; a client request goes to T0. Ids are kept by the transport (`0x8000 \| n` for Renode's requests). Two Renode requests open on two threads, or a request it cannot place, break the run ("Broken") instead of reordering it. Each callback's Rust work runs under `catch_unwind`; `on_request`'s null-context park, its argument copy and its park after a caught panic are outside it (read: `inproc.rs`, `on_request`) | |
 | `protocol.rs` | `enum Stream { Tcp(TcpStream), Inproc(Wire) }` under `Client::send` and `recv`; `Client::inproc` sends its own `CHECK_VERSION`; no message limit in process | The `Tcp` arms are the former bodies (the code review read them line by line) |
-| `lib.rs` | `RenodeConfig::transport` (every constructor sets `Tcp`); `Host::InProc`; no listener in process; the in-process plugin loader raises where the TCP one calls `Environment.Exit(3)`; no reconnect; a `Drop` arm that quits an idle Renode or leaves a busy one stopped with its workdir kept | The TCP loader text is unchanged (unit test) |
+| `lib.rs` | `RenodeConfig::transport` (every constructor sets `Tcp`); `Host::InProc`; no listener in process; the in-process plugin loader raises where the TCP one calls `Environment.Exit(3)`; no reconnect; a `Drop` arm that quits an idle Renode or leaves a busy one stopped with its workdir kept | The TCP loader text is unchanged (`git diff 092caf3 86210cd`: `plugin_loader_py`'s body untouched); a unit test pins the in-process text to the TCP text with exactly three edits |
 | ngspice (`engines/analog-ngspice/src/lib.rs`) | `init_library()`, called before Renode starts in process | TCP never calls it, so its order is unchanged |
-| Process-wide effects | The cwd is set to the workdir around `renode_init` and back; fd 1 goes into `renode.log` around `renode_init`; bb's SIGINT, SIGTERM, SIGHUP, SIGQUIT and SIGPIPE actions are saved before .NET loads and restored after `renode_init` and after the session; CoreCLR's fault handlers are checked after ngspice starts; `DOTNET_TieredPGO=0` is set in bb's environment | |
+| Process-wide effects | The cwd is set to the workdir around `renode_init` and back, so after `renode_init` the session and the run execute with bb's working directory, where a TCP Renode runs with the Renode root's (`Monitor.SetBasePath`, read); bb passes Renode absolute paths only (`inproc.rs` docs); fd 1 goes into `renode.log` around `renode_init`; bb's SIGINT, SIGTERM, SIGHUP, SIGQUIT and SIGPIPE actions are saved before .NET loads and restored after `renode_init` and after the session; CoreCLR's fault handlers are checked after ngspice starts; `DOTNET_TieredPGO=0` is set in bb's environment | |
 | Not in process | `--gdb` and `--inspect` (refused), a pool lease (ignored), the External Control reconnect (`BB_RENODE_EC_MESSAGES` ignored with a note), the JIT startup profile, the `ec_hook` test knob, a relative `TMPDIR` | |
-| Tests | Router unit tests against a fake librenode (`inproc/tests.rs`, in `cargo test`); 17 `#[ignore]` engine tests in `tests/inproc.rs`, each run in a child process (`make inproc-test`, a new target in no tier); CLI parse tests | `make test` and its tiers unchanged |
+| Tests | Router unit tests against a fake librenode (`inproc/tests.rs`, in `cargo test`); 17 engine tests in `tests/inproc.rs`, each a parent `#[ignore]` test that re-runs its `#[ignore]` `child_` test in a child process (34 test functions; `make inproc-test`, a new target in no tier); CLI parse tests | `make test` and its tiers unchanged |
 
 Sizes at 86210cd (`wc -l`): `inproc.rs` 1 392 lines, `inproc/tests.rs` 539, `tests/inproc.rs` 1 120.
 
@@ -85,7 +85,7 @@ Sizes at 86210cd (`wc -l`): `inproc.rs` 1 392 lines, `inproc/tests.rs` 539, `tes
 
 ### 3.1 Design
 
-From `$S/design/design.md` (68 486 bytes, 11 sections; its Renode citations are to 1.17.1's sources under `$R/src`):
+From `$S/design/design.md` (68 486 bytes, 12 sections, 0-11; its Renode citations are to 1.17.1's sources under `$R/src`):
 
 - **The cut is under `Client`'s framing,** at its private `send(id, payload)` and `recv()`. Every request, answer, hold and GPIO event then uses the same code on both transports. A librenode message is the envelope's payload alone, with no id and no size (read: `MessagePayload.cs:90-111`, `InProcessExternalControl.cs:23-26`), so the transport keeps the ids.
 - **A host thread, T0, owns librenode.** Read: `renode_external_control_request` runs a request on the calling thread; `RUN_FOR` runs the master time source's loop on the calling thread; the loop's sync phase sends the hold to the handler on that thread. The held drive returns from `advance_to` while Renode is held inside an open `RUN_FOR`, so that `RUN_FOR` must stay open on a thread other than the engine's. T0 mirrors Renode's default-handler thread over TCP, which executes bb's requests and serves bb's nested requests inside a hold. `GPIOPort.SetInput` decides from exactly that (paused, or on the sync-phase thread) whether an input applies at once (read: `GPIOPort.cs:131-162`), so inputs apply at the same instants on both transports (inference beyond that function).
@@ -102,7 +102,7 @@ From `$S/design/design.md` (68 486 bytes, 11 sections; its Renode citations are 
 | Call librenode from the engine thread | The held drive returns from `advance_to` with `RUN_FOR` open (design 1.3) |
 | Link against librenode (`-lrenode`, an rpath, a `build.rs`) | bb must build and run without 1.17.1; a TCP run must not map .NET (design 2.2) |
 | `version::resolve` for the version | It takes an unknown Renode as 1.17.0 with a warning; in process an unknown version must refuse (design 2.2) |
-| Renode's `logFile` backend for `renode.log` | Its line has two spaces after the timestamp, which `check_held_equiv.py`'s `STAMP` does not strip (read: `FileBackend.cs:42`, `check_held_equiv.py:83`) |
+| Renode's `logFile` backend for `renode.log` | Its line has two spaces after the timestamp, which `check_held_equiv.py`'s `STAMP` does not strip (read: `FileBackend.cs:42` with `LogEntry.cs:77-79`, whose timestamp strings end in a space; `check_held_equiv.py:83`) |
 | A native log handler replacing Renode's console backend | In the design; dropped after review finding 10: with fd 1 redirected only around `renode_init`, the kept console backend writes TCP's plain lines into `renode.log` |
 | A reconnect by reopening the endpoint | It drops GPIO events (above) |
 | A JIT startup profile in process | Gathering needs a graceful shutdown of a separate process; a key made for the apphost may not match the in-process host (inference) |
@@ -119,7 +119,7 @@ From `$S/design/design.md` (68 486 bytes, 11 sections; its Renode citations are 
 
 ### 3.2 The design review
 
-The review raised 15 findings (3 major, 12 minor). The implement stage checked each against the code and the sources and rejected none (`$S/implement/findings-decisions.md`).
+The review raised 15 findings. The severities below are the design review's own account, which is not kept under `$S`: `$S/implement/findings-decisions.md` records only finding 1's (major). The implement stage checked each finding against the code and the sources and rejected none (that file).
 
 | # | Severity | Finding | What happened |
 |---|---|---|---|
@@ -130,14 +130,14 @@ The review raised 15 findings (3 major, 12 minor). The implement stage checked e
 | 5 | minor | `ec-long` exits at its reconnect check before its other checks | Its other checks were run by hand and pass (section 4.3) |
 | 6 | minor | TCP adc runs reconnect once; registrations and the reconnect line differ | Gate 4 compares the summaries without them (section 4.5); the timing kept the reconnect in TCP's adc rows (section 5.1) |
 | 7 | minor | A `run.json` key would make `test.json` differ | Applied: no key |
-| 8 | minor | Refusals in engine start would leave `--out` with `deck.cir` | Applied: the prechecks run before the directory is made (section 4.2) |
+| 8 | minor | Refusals in engine start would leave `--out` with `deck.cir` | Applied in part: the Renode version, librenode's presence and a second runtime are refused before the directory is made (section 4.2), and `--gdb` at argument parsing; a relative `TMPDIR` is still refused only at engine start, after `--out` exists (read: `cli/src/main.rs`, `lib.rs` `inproc_preconditions`) |
 | 9 | minor | A shared receiver makes the frame's taker thread-timing dependent | Applied: routing at send time, with unit tests |
 | 10 | minor | The custom log handler is unnecessary once fd 1 is redirected around `renode_init` | Applied: console backend kept; Renode's `Console.Error` goes to bb's stderr in process |
 | 11 | minor | TCP plays back a JIT startup profile and in process does not, which may also touch simulation time | Not applied in the timing: TCP ran with its profile (section 5.1) |
 | 12 | minor | A start failure with T0 busy would delete files T0 still reads | Applied: the workdir is kept then |
 | 13 | minor | Monitor captures its starting directory at construction | Applied: the cwd is the workdir during `renode_init`, as over TCP |
 | 14 | minor | `make test` pre-warms a pool; `make dms-home`'s typ RSS check fails in process | Applied: in-process targets ran with `POOL=0`; the RSS failure is seen (section 4.3) |
-| 15 | minor | FFI hazards: (a) a panic across `extern "C"`, (b) the context's lifetime, (c) T0's stack, (d) `renode_pid()` returning bb's pid, (e) tests under a pool | (a), (b), (c) and (e) applied. (d) partly: `renode_pid()` keeps its type and returns bb's own pid in process, documented as "never signal it" |
+| 15 | minor | FFI hazards: (a) a panic across `extern "C"`, (b) the context's lifetime, (c) T0's stack, (d) `renode_pid()` returning bb's pid, (e) tests under a pool | (a), (b), (c) and (e) applied; for (a), `on_request`'s argument copy and its park after a caught panic run outside `catch_unwind` (read). (d) partly: `renode_pid()` keeps its type and returns bb's own pid in process, documented as "never signal it" |
 
 ### 3.3 The implementation
 
@@ -166,10 +166,10 @@ The code review's probes (N = 1 each, untimed; `$S/review/*.meta.txt`; that dire
 
 ### 4.1 How they ran
 
-- **One at a time, N = 1, not under the lock,** through `$S/gates/bin/run_gate.sh`, each into its own directory with `meta.txt`, `run.log` and `procs.txt` (section 2.2). `$S/gates/gate-index.txt` lists them. Gates never ran while a timing session held the lock: the last gate, `make inproc-test` at 86210cd, ended at 14:25:03 UTC (`final-inproc-test/meta.txt`, in epoch seconds), and the first timing session started at 14:45:44.
-- **Two heads.** The gates ran first at 4922c3d (directories `g*`), then again at 86210cd after the fix of section 4.4 (directories `f*` and `h*`). This section quotes 86210cd and names 4922c3d where it differs.
-- **In process, `make test`'s steps ran as a loop** (`bin/steps_body.sh`): every `TEST_STEPS` step but `cargo-test`, each through `scripts/step_time.sh`, carrying on after a failure, with `POOL=0`. `cargo-test` is left out because only `bb run` reads `BB_RENODE_TRANSPORT`, so every cargo test runs over TCP; it ran in the TCP gates.
-- **These times are not measurements.** Several gates ran at a 1-minute load of 4-10 left by the gate before (`meta.txt`).
+- **One at a time, N = 1, not under the lock,** most through `$S/gates/bin/run_gate.sh`, each into its own directory with `meta.txt`, `run.log` and `procs.txt` (section 2.2). `$S/gates/gate-index.txt` lists most of them. Its `f1-maketest-1170-oldgold` line has no rc or wall, and it has no line for `f1b-e1-okcold`, `f1c-inproc-refused-1170`, `f2-maketest-1171` or `final-inproc-test`, nor for the runs logged in `g5.log`, `g5v2.log`, `g5sig.log` and `g6.log`: the walls and results of f1, f2, f1b and f1c are in their `meta.txt` (f1b's in each subdirectory) and in `final12.log`, those of `final-inproc-test` in its `meta.txt`, which, like `fixes/inproc-test/meta.txt`, records no bb hash and has no `procs.txt` beside it. Gates never ran while a timing session held the lock: the last gate, `make inproc-test` at 86210cd, ended at 14:25:03 UTC (`final-inproc-test/meta.txt`, in epoch seconds), and the first timing session started at 14:45:44.
+- **Two heads.** The gates ran first at 4922c3d (`g5.log` and the directories `g1*` to `g4*`), then again at 86210cd after the fix of section 4.4 (the directories `f*` and `h*`, and `g5v2.log`, `g5sig.log` and `g6.log` with `g6-*`; each log's first line and `gate-index.txt` give the head). This section quotes 86210cd and names 4922c3d where it differs.
+- **In process, `make test`'s steps ran as a loop** (`bin/steps_body.sh`): every `TEST_STEPS` step but `cargo-test`, each through `scripts/step_time.sh`, carrying on after a failure, with `POOL=0`. `cargo-test` is left out of the in-process loop. The engine's own tests build `RenodeConfig` with `Transport::Tcp`, but the CLI's integration tests that spawn `bb run` (`cli/tests/jit_profile.rs`, `orphans.rs`, `pool.rs` and `renode_drive.rs`, among others) inherit the environment, and none removes `BB_RENODE_TRANSPORT` (read), so with it set they would run in process. Only `renode_drive.rs`'s three ignored tests ran in process, as the first line of `make held-equiv` (section 4.3); `jit_profile.rs` and `orphans.rs` assume a JIT profile and a Renode child and were not run in process. `cargo-test` ran over TCP in the TCP gates.
+- **These times are not measurements.** Several gates ran at a 1-minute load of 4-10.6 left by the gate before (`meta.txt`, `gate-index.txt`).
 
 ### 4.2 Controls: 1.17.0, and 1.17.1 over TCP
 
@@ -192,7 +192,7 @@ The code review's probes (N = 1 each, untimed; `$S/review/*.meta.txt`; that dire
 
 **`make inproc-test`** at 86210cd: 17 tests, each with its child process, 34 of 34 pass in 83.4 s (`$S/gates/final-inproc-test/`). What they show:
 - `refuses_1170`, `refuses_missing_lib`: refused before anything is loaded (neither librenode nor CoreCLR mapped) or written (no workdir).
-- `spike_run_for_equals_tcp`, `spike_held_k1000_equals_tcp`, `spike_held_k1_equals_tcp`, `exti_inputs_held_equals_tcp` (sub-cell inputs at chunk and cell boundaries, a cross-check every cell), `nrf_ppi_held_equals_tcp` (a PPI task, GPIO events of nested requests): the whole event stream, grant records included, equal to the TCP run's. In process the held runs have one registration and no reconnect.
+- `spike_run_for_equals_tcp`, `spike_held_k1000_equals_tcp`, `spike_held_k1_equals_tcp`, `exti_inputs_held_equals_tcp` (sub-cell inputs at chunk and cell boundaries, a cross-check every cell), `nrf_ppi_held_equals_tcp` (a PPI task; meant to exercise GPIO events sent nested in requests, which the test does not trace): the whole event stream, grant records included, equal to the TCP run's. In process the held runs have one registration and no reconnect.
 - `ec_messages_ignored`: over 100 ms (10 000 cells) the test requires at least 4 TCP reconnects and none in process, and equal streams (read: `tests/inproc.rs:784-786`; the implement stage's account gives 5 TCP reconnects, a figure its run log does not print).
 - `second_engine_refused`, `clean_exit` (no workdir and no `/tmp/renode-<pid>` left), `drop_with_chunk_in_flight` (section 3.4, F4).
 - `bad_answer_invalid_command`, `bad_answer_error`: Renode releases the hold and logs the line `check_held_equiv.py` plants. `bad_answer_wrong_id`, `bad_answer_twice`: the transport breaks the run.
@@ -221,7 +221,7 @@ Earlier runs: 32 of 32 in 84.1 s with the code review's fixes, before they were 
 | `make adc-equiv` | PASS | 20.7 s | 5.38 | |
 | `make dms-rail` | PASS | 101.1 s | 4.03 | 10-run determinism; the `PIN_CNF` audit's negative controls |
 | `make dms-vsense` | PASS | 481.4 s | 7.18 | |
-| `make dms-home` | FAIL: only `typ: bb's peak RSS 507740 kB > 403627 kB` | 133.1 s | 4.99 | every other check passes: H0-H5 on typ, worst, park and step; each reference equal to its golden; typ 433 grants against 270 000 one-cell; 7.2x less simulation than the reference beside the gate's jobs (10.62 s against 79.43 s at 4922c3d, 7.5x); the three negative controls fail exactly their checks; 10-run determinism |
+| `make dms-home` | FAIL: only `typ: bb's peak RSS 507740 kB > 403627 kB` | 133.1 s | 4.99 | every other check passes: H0-H5 on typ, worst, park and step; each reference equal to its golden; typ 433 grants against 270 000 one-cell; 7.2x less simulation than the reference beside the gate's jobs (13.58 s against 97.72 s; at 4922c3d 10.62 s against 79.43 s, 7.5x); the three negative controls fail exactly their checks; 10-run determinism |
 | `make held-equiv` | FAIL: only `e3-step-ec: no External Control reconnect` | 482.8 s | 7.55 | 120 of 121; 76 held runs; the CLI drive tests 3 of 3 |
 | `make ec-long` | FAIL: only `the reference never reconnected` | 57.9 s | 8.40 | by hand (`h3b-ec-long/byhand.txt`): `check_adc.py` passes on the reference and on the lookahead run, and `nets.csv`, `nets.vcd` and the non-grant records are identical. The reference ran 150 000 held cells on one endpoint: 1 registration, 0 reconnects |
 | `make inspect-api` | FAIL: P0, P1 | 5.0 s | 4.29 | `--gdb is not supported with --renode-transport inproc` |
@@ -234,6 +234,7 @@ Earlier runs: 32 of 32 in 84.1 s with the code review's fixes, before they were 
 | `Host::abort` after a load failure | read only | Code review F2 | Transport bug in an error path; fixed in 4922c3d; not run |
 | An image Renode cannot load: in process the error read `the session failed (status 1): ` and nothing more | `$S/gates/g5.log:34` (4922c3d) | Read in 1.17.1's source: `Monitor.TryExecuteScript` parses an included script's lines with no writer, so they go to the monitor's default interaction, which librenode leaves on a shell over a `DummyIOSource` (`CommandLineInterface.PrepareShell`); `renode_exec_command_ex` captures only the include's own writer | Transport bug: the error text only. Fixed in 86210cd: `monitor.Interaction` points at a `CommandInteractionEater` during the include; the text goes to `renode.log` and into the error. At 86210cd the error names `Could not load ELF` (`g5v2.log`) |
 | bb's signal actions saved too late | the implement stage's probe | CoreCLR installs SIGINT, SIGQUIT and SIGTERM handlers in `try_preload_runtime` | Design error; fixed before the first commit (section 3.3) |
+| A start race | the implement stage's account (no raw file keeps it) | T0 reported the start result before it marked itself serving, so a session failing just after the start could find Renode not yet idle | Transport bug; fixed before the first commit: T0 marks itself serving first, so a failed session finds Renode idle and quits it (section 3.3) |
 | `ec-reconnect` (6 legs), `ec-long`'s reconnect check, `held-equiv`'s `e3-step-ec` | section 4.3 | No External Control reconnect in process (section 3.1) | By design |
 | `held-equiv-test`'s `spike-jit` | section 4.3 | No JIT startup profile in process | By design |
 | `gdb-test`, `inspect-api` P0 and P1 | section 4.3 | `--gdb` refused in process | By design |
@@ -242,7 +243,7 @@ Earlier runs: 32 of 32 in 84.1 s with the code review's fixes, before they were 
 | `console.rs:151` `batches_errors_clear_and_log` | `g2-maketest-1171-try1/run.log:401-420` | The 1.17.1 trial's section 4.4: Renode logs asynchronously, so `Clear`'s line can come after the console's sync line | Pre-existing test race; not fixed |
 | `dms-vsense-test` on 1.17.0 at HEAD's goldens | `g1a-maketest-1170/` | 3afeca8 regenerated 31 goldens on 1.17.1 | Pre-existing on the branch; the control ran with 24e59b3's goldens |
 | TCP: an image Renode cannot load fails only after 120.08 s | `g5v2-failure-paths/A3-notelf-tcp.log` | bb reports `Renode (pid 24588) did not connect to 127.0.0.1:37637 in time`. That Renode's session fails before its `CreateExternalControlClient` line, so bb waits out its startup timeout, is inference | TCP behaviour from before this trial (the transport's TCP path is unchanged, section 3.4); not fixed |
-| `scripts/perf_ab.sh` exits 1 with no message on a run without a non-grant record | the timing stage's smoke runs (3 ms and 30 ms rows) | Line 62, `grep -v '"type":"grant"'`, exits 1 under `set -euo pipefail` (line 29) when nothing is left (read) | Pre-existing; not fixed; the smoke rows were lengthened |
+| `scripts/perf_ab.sh` exits 1 with no message on a run without a non-grant record | the timing stage's account of its first smoke runs; no raw file keeps the failing runs (the kept smoke runs, with the lengthened rows of `bin/rows-test.txt`, all passed) | Line 62, `grep -v '"type":"grant"'`, exits 1 under `set -euo pipefail` (line 29) when nothing is left (read) | Pre-existing; not fixed; the smoke rows were lengthened |
 
 No failure in process is attributed to a difference of results between the transports.
 
@@ -253,7 +254,7 @@ No failure in process is attributed to a difference of results between the trans
 - 462 files compared, 0 different. They cover the spike, feedback, feedback-open, the polling firmware, adc (with `--verify every`), adc-open, adc-kicad, nrf-feedback, nrf-saadc, nrf-pwm, device-smoke, multi-producer, the bench cases, E1, E1 on the system, E2, E3 (with the project cases), W1, W2 with its brown-out, pi-glue, pi-idd, K = 1 and K = 10 000, and 10-run determinism of feedback, E1 ok-cold and E3 step;
 - at 4922c3d the same: 121 of 121 (`g4-cmp.txt`).
 
-**The held summaries** (stderr; `bin/cmp_summaries.py`, `h4-summaries.txt`): 101 identical; 20 differ only in `registrations` and `reconnects`; 0 differ in mode, K, holds, chunks, stray or resets. In process every held run has `registrations=1 reconnects=0`. Over TCP the 20 reconnect every 100 000 messages, for example `e3-step-ec` 21 times (at `BB_RENODE_EC_MESSAGES=2000`), `e3-park` 10, `e3-typ` 8, `e2-rec` 7, `e2-sag` 5, adc 1, and the spike and feedback at K = 1 once each.
+**The held summaries** (stderr; `bin/cmp_summaries.py`, `h4-summaries.txt`): 101 identical; 20 differ only in the connection: 18 held runs in `registrations` and `reconnects`, and 2 `run-for` runs (`adc-runfor`, `pi-idd-feedback-auto`), which print no held summary, in their reconnect line; 0 differ in mode, K, holds, chunks, stray or resets. In process every held run has `registrations=1 reconnects=0`. Over TCP the 20 reconnect every 100 000 messages (`e3-step-ec` every 2 000, `BB_RENODE_EC_MESSAGES=2000`), for example `e3-step-ec` 21 times, `e3-park` 10, `e3-typ` 8, `e2-rec` 7, `e2-sag` 5, adc 1, and the spike and feedback at K = 1 once each.
 
 **`make ec-long`** (`h4-ec-long-tcp/`, TCP PASS, 95.2 s, its reference with 9 reconnects): the reference and the lookahead run equal across transports in `nets.csv`, `nets.vcd` and `events.jsonl` (`rerun.log`).
 
@@ -290,7 +291,7 @@ From `$S/gates/g5v2.log` and `g5sig.log` (86210cd; `g5.log` at 4922c3d), Renode 
 
 - **Signal masks** (`/proc/<pid>/status`). After the start, bb's caught signals are 7, 11 and 33 over TCP, and 4, 5, 6, 7, 8, 11, 18, 33 and 34 in process. SIGINT (2), SIGQUIT (3) and SIGTERM (15) are no longer caught: they have bb's actions back, the default. The other handlers of CoreCLR and System.Native stay (`g5sig.log`; the D runs of `g5v2.log` show the sequence: signals 2, 3 and 15 caught at 0.05 s and 0.76 s into the start, not at 1.07 s).
 - **Over TCP the Renode child** was a zombie 1 s after bb's death in each signal case (AGENTS.md, "No orphans": every Renode is killed on the death of the thread that spawned it).
-- **Temporary directories.** On a death by signal both transports leave `/tmp/bb-renode-<pid>-0` and `/tmp/renode-<pid>`. After a clean run, in process left none, and TCP left Renode's own `/tmp/renode-<renode pid>` each time (`g5v2.log`, "leftover temp dirs").
+- **Temporary directories.** On a death by signal mid-run both transports leave `/tmp/bb-renode-<pid>-0` and `/tmp/renode-<pid>` (the six mid-run cases); the in-process SIGINT during the start left only `/tmp/bb-renode-<pid>-0` (`g5sig.log`, `temp_dirs_left`). After a clean run, in process left none, and TCP left Renode's own `/tmp/renode-<renode pid>` each time (`g5v2.log`, "leftover temp dirs").
 - **The first signal attempt was void** (`g5v2.log`, part B): a background job of a non-interactive shell ignores SIGINT, so bb finished normally on both transports, and the in-process restore kept the inherited `SIG_IGN`.
 - **Working directory** (`/proc/<pid>/cwd`, sampled): in process the cwd was seen at the workdir and at the Renode root during the start, then back at the invocation directory (`g5.log:106`; at 86210cd only the workdir was caught, `g5v2.log`). A relative `--out` landed in the invocation directory on both transports, with identical contents, and nothing landed in the Renode root.
 - **Teardown,** from the end of bb's own summary to the process's exit: 0.04-0.05 s over TCP, 0.07-0.10 s in process (`g5.log`, `g5v2.log`, part D).
@@ -298,13 +299,13 @@ From `$S/gates/g5v2.log` and `g5sig.log` (86210cd; `g5.log` at 4922c3d), Renode 
 
 ### 4.7 Memory
 
-From `$S/gates/g6.log` (86210cd, 1.17.1). bb's peak RSS is its own `bb run: peak RSS` line (`VmHWM`). The TCP Renode child's `VmHWM` was sampled every 0.05 s, so it is a lower bound.
+From `$S/gates/g6.log` (86210cd, 1.17.1). bb's peak RSS is its own `bb run: peak RSS` line (`VmHWM`), on both sides. The TCP Renode child's `VmHWM` was sampled every 0.05 s, so it is a lower bound. The TCP total is bb's line plus that sample. (`g6.log`'s own totals add the sampled bb `VmHWM` instead: 531 956, 434 984 and 459 148 kB, from 30 224, 22 572 and 24 964 kB.)
 
 | Run | TCP bb | TCP Renode | TCP total | In process (bb) |
 |---|---|---|---|---|
-| E3 typ at the defaults | 29 972 kB | 501 732 kB | 531 956 kB | 500 504 kB |
-| E1 ok-cold at the defaults | 22 636 kB | 412 412 kB | 434 984 kB | 407 348 kB |
-| E1 ok-cold held | 24 576 kB | 434 184 kB | 459 148 kB | 455 144 kB |
+| E3 typ at the defaults | 29 972 kB | 501 732 kB | 531 704 kB | 500 504 kB |
+| E1 ok-cold at the defaults | 22 636 kB | 412 412 kB | 435 048 kB | 407 348 kB |
+| E1 ok-cold held | 24 576 kB | 434 184 kB | 458 760 kB | 455 144 kB |
 
 - **`make dms-home-rss`** (budget 403 627 kB, bb's own VmHWM): in process typ 513 916 kB, FAIL; over TCP bb 30 500 kB, PASS. Both then fail the pre-existing hash check of section 4.4 (`g6-dms-home-rss-{inproc,tcp}/run.log`).
 - **Inside `make dms-home` in process:** typ 463 736 kB at 4922c3d and 507 740 kB at 86210cd (`g3b-dms-home`, `h3b-dms-home`).
@@ -333,7 +334,7 @@ From `$S/gates/g6.log` (86210cd, 1.17.1). bb's peak RSS is its own `bb run: peak
 
 ### 5.2 Held one-cell references
 
-From `tables.tsv` and `analysis-all.txt`, "pooled A1 + A2"; N = 10 per side. "Paired" is in process / TCP per round, median [range].
+From `tables.tsv` and `analysis-all.txt`, "pooled A1 + A2"; N = 10 per side. "Paired" is in process / TCP per round, median [range]. "TCP / in process" is the ratio of the medians pooled over A1 and A2, two sessions whose levels differ; the last column gives each session's own ratio of medians.
 
 | Row (cells) | TCP s (µs/cell) | In process s (µs/cell) | TCP / in process | Paired | In process faster | Saved µs/cell | TCP / in process, A1 / A2 |
 |---|---|---|---|---|---|---|---|
@@ -347,6 +348,7 @@ From `tables.tsv` and `analysis-all.txt`, "pooled A1 + A2"; N = 10 per side. "Pa
 
 - **All seven are resolved.** "Saved" is the paired median of (TCP − in process) / cells.
 - **The sessions differ.** The TCP spike cell was 167.4 µs in A1 and 141.4 µs in A2; in process 131.8 and 114.4 µs (`tables.tsv`, "A1 alone", "A2 alone"). The 1.17.1 trial's TCP held spike cell was 145.6 µs (its section 5.2).
+- **Which ratio.** Because the levels differ, the pooled ratio of medians falls outside both sessions' own ratios for the spike (1.13x against 1.27x and 1.24x), feedback (1.14x against 1.21x and 1.20x), adc (1.54x against 1.45x and 1.49x) and E3 step (1.20x against 1.23x and 1.33x), because the two sides' pooled medians can lie near different sessions' levels (the spike: TCP 145.9 µs, near A2's 141.4; in process 128.9 µs, near A1's 131.8). The paired medians do not mix levels within a round, so they are the headline: in process faster by 1.19x (feedback and the polling firmware, paired 0.839 and 0.841) to 1.47x (adc, paired 0.682); per session 1.20-1.45x (A1) and 1.17-1.57x (A2). `$S/verify/numbers/recheck.py` recomputes every figure here from the `*.perf.log` files.
 - **Every held run** has holds = cells, chunks = cells / 1 000 rounded up (5 for E3 step's 4 500 cells) and `stray=1`; in process `registrations=1 reconnects=0` everywhere, over TCP the same but adc's (`analysis-all.json`, `held`).
 - **Total wall,** startup included: in process shorter in 68 of 70 rounds; ratios of medians 0.704 (adc) to 0.943 (feedback) (`recompute.txt`).
 
@@ -398,16 +400,16 @@ From `tables.tsv` and `recompute.txt`, session C; N = 5 per side; lookahead on, 
   - bb's defaults (C): lower in 19 of 25 rounds.
 - **Peak RSS** (`tables.tsv`, `analysis-all.txt`). TCP: bb's own line plus the Renode child's last sampled `VmHWM` (every 0.1 s), a lower bound. In process: the larger of bb's line and the sampler's last read.
   - bb's own peak RSS over TCP: 17 144-44 196 kB per pair (medians); in process 395 592-631 968 kB (`recompute.txt`).
-  - In process / TCP total: 0.855-1.082 per pair; in process lower in 22 of 26 pairs (`recompute.txt`). For example the held spike: 451 MB in process against 519 MB for bb and Renode over TCP; E3 typ at the defaults: 503 932 kB against 513 924 kB.
+  - In process / TCP total: 0.855-1.082 per pair; in process lower in 22 of 26 pairs (`recompute.txt`). For example the held spike: 451 MiB in process against 519 MiB for bb and Renode over TCP (`tables.tsv` divides kB by 1 024; about 473 MB and 544 MB); E3 typ at the defaults: 503 932 kB against 513 924 kB (medians; in process 448 476-513 936 kB per run, `analysis-all.txt`).
 
 ### 5.7 Against the benchmark and the 1.17.1 trial (inference)
 
 These compare across programs, sessions and builds, so every line here is inference.
 
-- **The held cell.** The bare benchmark's held spike cell was 8.4 µs in process and 85.1 µs over TCP, a difference of 76.7 µs (the measurement's section 6.3). Inside bb the held spike cell saves 27.6 µs per cell (section 5.2), about 36 % of that.
-- **Where bb's own work goes.** bb's held cell is serialised: Renode runs the cell, the hold crosses the transport, bb does its boundary work and answers (read: `held_step`, `lib.rs`, the held drive). The benchmark's figures subtracted from bb's leave 145.9 − 85.1 = 60.8 µs of bb's own work per cell over TCP and 128.9 − 8.4 = 120.5 µs in process. So the in-process transport inside bb costs about 60 µs per cell more than the benchmark's.
+- **The held cell.** The bare benchmark's held spike cell was 8.4 µs in process and 85.1 µs over TCP, a difference of 76.7 µs (the measurement's section 6.3). Inside bb the held spike cell saves 27.6 µs per cell (the paired median of section 5.2), 36 % of that. So the in-process transport inside bb costs 76.7 − 27.6 = 49.1 µs per cell more, against TCP, than the benchmark's. (The difference of the pooled medians, 145.9 − 128.9 = 17.0 µs, mixes the two sessions' levels, section 5.2, and is not used.)
+- **Where bb's own work goes.** bb's held cell is serialised: Renode runs the cell, the hold crosses the transport, bb does its boundary work and answers (read: `held_step`, `lib.rs`, the held drive). The benchmark's figures subtracted from bb's, session by session (A1, A2), leave 167.4 − 85.1 = 82.3 and 141.4 − 85.1 = 56.3 µs of bb's own work per cell over TCP, and 131.8 − 8.4 = 123.4 and 114.4 − 8.4 = 106.0 µs in process: 41.1 and 49.7 µs more in process, in line with the paired 49.1 µs above.
 - **A candidate cause** (read, not measured): bb hands each hold from T0 to the engine thread and routes the answer back, two channel handoffs per hold and two more per nested request (design section 11, item 1). The benchmark answers inside the callback, on the thread that raised it (read: `d95a00e:tools/research/librenode-bench/src/bin/inproc.rs:64-99`). No profile, `strace` or futex count was taken.
-- **The emulation mode** does not explain it: the measurement's in-process held cells in `SynchronizedTimers` were 8.3-14.9 µs (its section 4.5, N = 1 per configuration).
+- **The emulation mode** does not explain it: the measurement's in-process held cells in `SynchronizedTimers` were 8.3, 12.4 and 14.9 µs (three runs of that configuration, not under the lock; the measurement's section 4.5, which says their cost was not measured).
 - **`run-for`.** The benchmark's in-process `RUN_FOR` + `GET_TIME` step was 111.1 µs against 277.0 µs over TCP, a difference of 165.9 µs (the measurement's section 6.3). bb's spike `run-for` cell saves 141.2 µs (section 5.3).
 - **Held against `run-for`** within each transport, B's `run-for` medians over A's held medians (another session; `recompute.txt`):
 
@@ -430,18 +432,18 @@ These are facts from the runs and files above, not a decision.
 - **Renode 1.17.1 itself.** In-process needs 1.17.1's librenode: 1.17.0's exports no `renode_external_control_*`. So everything section 6 of [the 1.17.1 trial](renode-1.17.1-trial.md) lists comes first: the ADR AGENTS.md asks for a Renode upgrade, the pin (`platforms::RENODE_VERSION`, `scripts/setup.sh`, `~/.local/bin/renode`, 22 `bb.lock` files), the 31 changed golden directories, the reconnect's three private members, and the `SynchronizedTimers` dependency.
 - **The spec.** This trial adds no `run.json` key. The 1.17.1 trial's `options.renode_emulation_mode` and the new meaning of `versions.renode` are still not in `spec/project.md`; `spec/` was not edited. The in-process transport shows only on stderr and in the summary line, so a `run.json` does not say which transport made it.
 - **What the in-process transport cannot do here:**
-  - `--gdb` and `--inspect`: refused. Renode's GDB stub would listen inside bb's process, and the proxy's rules need Renode as a separate process (ADR-008 Amendments 7 and 8).
-  - The warm pool: one Renode runtime per process, never restarted (`renode_api.h:158-159`, read), so every in-process run starts Renode afresh. A pooled TCP start was not compared.
-  - The JIT startup profile: skipped. Engine startup was 0.40 s slower in process (section 5.5).
+  - `--gdb` and `--inspect`: refused by design. ADR-008 Amendment 8's shutdown order kills Renode before the proxy closes its stub connection, which cannot happen in process (read: the amendment, "Shutdown order"; `inproc.rs`, `GDB_REFUSAL`), and the stub would listen inside bb's process. Whether the proxy could work in process was not designed or tried.
+  - The warm pool: every in-process run starts Renode afresh. Renode's External Control client library makes one in-process connection per program, because its disconnect ends Renode (read: 1.17.1's `tools/external_control_client/include/renode_api.h:158-159`; the measurement's section 6.1); that the runtime cannot be started a second time is the benchmark's finding (`d95a00e:tools/research/librenode-bench/README.md:47`). bb refuses a second runtime itself (`inproc.rs`, `RuntimeState`). A pooled TCP start was not compared.
+  - The JIT startup profile: skipped. Engine startup was 0.40 s slower in process (section 5.5); whether the missing profile causes the difference was not isolated (session TD was not run).
   - The External Control reconnect: none in process.
 - **Gates that assume TCP,** and fail in process for that reason alone: `ec-reconnect`, `ec-long`'s reconnect check, `held-equiv`'s `e3-step-ec`, `held-equiv-test`'s `spike-jit`, `gdb-test`, `inspect-api` (and so `inspect-test`), and the RSS budgets of `make dms-home` and `make dms-home-rss`. `make ec-exposure` and `make pool-equiv` test a listener and a pool that do not exist in process; neither was run in process.
-- **Memory.** bb's VmHWM holds Renode in process: 463 736-513 916 kB on E3 typ against the 403 627 kB budget of ADR-015 G2, which counts bb alone (section 4.7).
-- **Process-wide effects inside bb** (section 2.3): the cwd changes during `renode_init`; CoreCLR keeps its fault and runtime signal handlers in bb's process; `DOTNET_TieredPGO=0` is set in bb's environment; libstdc++ is loaded globally; ngspice must be initialised before librenode, or a managed fault kills the process (the measurement's section 6.5). Read in the sources and stated in `inproc.rs`'s docs, not triggered by a run here: any Renode crash or `Environment.Exit` now ends bb itself, with no error text and no flushed outputs.
+- **Memory.** bb's VmHWM holds Renode in process: 448 476-513 936 kB across every in-process E3 typ run (the gates of section 4.7, 463 736-513 916 kB, and timing session C's runs, section 5.6), all over the 403 627 kB budget of ADR-015 G2, which counts bb alone.
+- **Process-wide effects inside bb** (section 2.3): the cwd changes during `renode_init`, and after it the session and the run execute with bb's working directory, where a TCP Renode runs with the Renode root's (`Monitor.SetBasePath`, read; bb passes absolute paths only, `inproc.rs` docs; a relative path Renode resolved at run time would resolve differently by transport, inference, none seen); CoreCLR keeps its fault and runtime signal handlers in bb's process; `DOTNET_TieredPGO=0` is set in bb's environment; libstdc++ is loaded globally; ngspice is initialised before librenode (the measurement's section 6.5 also allows saving and restoring the signal actions around `ngSpice_Init`), since otherwise a managed fault aborted the process in the measurement's one probe run. Read in the sources and stated in `inproc.rs`'s docs, not triggered by a run here: any Renode crash or `Environment.Exit` now ends bb itself, with no bb error and no flushed outputs.
 - **Logs.** In process Renode's `Console.Error` goes to bb's stderr, so `renode.log` checks cannot see it. Renode logs asynchronously; whether `quit` flushes the logger before bb copies `renode.log` was not resolved (the code review's account).
-- **The ordering argument** rests on reading (`TimeSourceBase.cs`): at most one Renode request is open across threads. The router breaks a run that violates it rather than reorder it; no run has met a violation. Nested GPIO events on T0 were exercised by `nrf_ppi_held_equals_tcp`, nrf-feedback, the PPI and UARTE boards and W2's brown-out in `make held-equiv`, all equal across transports.
-- **The selection.** `BB_RENODE_TRANSPORT` is read on every `bb run`, 1.17.0 over TCP included; a bad value fails the run. `--renode-transport` is hidden from the usage, so `make docs-sync` and the site are unchanged; an adoption would document it.
+- **The ordering argument** rests on reading (`TimeSourceBase.cs`): at most one Renode request is open across threads. The router breaks a run that violates it rather than reorder it; no run has met a violation. Whether any run raised a GPIO event on T0 nested in a hold or in a bb request was not recorded: no run traced the thread that raised an event (the design's section 11, item 3, left nested events on T0 unchecked; the 1.17.1 trial's section 6 did not trace them either). That `nrf_ppi_held_equals_tcp`, nrf-feedback, the PPI and UARTE boards and W2's brown-out (on `run-for`) raise such events is inference; those runs are equal across transports.
+- **The selection.** `BB_RENODE_TRANSPORT` is read on every `bb run` without `--renode-transport`, 1.17.0 over TCP included; a non-empty value other than `tcp` or `inproc` fails the run, and an empty value counts as unset. `--renode-transport` is hidden from the usage, so `make docs-sync` and the site are unchanged; an adoption would document it.
 - **An ADR.** AGENTS.md asks for one for a Renode upgrade, and ADR-004 (startup, the pool) and ADR-015 D5 (Renode connects out, bb's listener checks the owner) describe the TCP path that this transport bypasses.
-- **The handoff.** The in-process held cell keeps about a third of the benchmark's transport saving (section 5.7, inference). A spin-then-park channel or answering in the callback were not tried.
+- **The handoff.** The in-process held spike cell inside bb keeps 27.6 µs of the benchmark's 76.7 µs transport saving per cell (36 %, paired median; section 5.7, inference). A spin-then-park channel or answering in the callback were not tried.
 
 ## 7. Caveats and what was not run
 
@@ -481,7 +483,7 @@ These are facts from the runs and files above, not a decision.
 - `gates/`:
   - `bin/` (`run_gate.sh`, `sampler.py`, `summ.sh`, `tmake`, `steps_body.sh`, `cmp_transports.py`, `cmp_summaries.py`, `g1.sh`, `g1r.sh`, `g2.sh`, `g3a.sh`, `g3b.sh`, `g3b-all.sh`, `g4.sh`, `g5.sh`, `g5v2.sh`, `g5sig.py`, `g6.sh`, `memrun.py`, `rerun.sh`, `final12.sh`);
   - `gate-index.txt`; `fw/` (`abort.c`, `abort.elf`, `notelf.elf`, `wrongplat.elf`);
-  - one directory per gate run, each with `meta.txt`, `run.log` and `procs.txt`: `g1*`, `f1*` (1.17.0), `g2*`, `f2*` (1.17.1 over TCP), `g3*`, `h3*` (in process), `g4-*`, `h4-*` (TCP for the comparison), `g6-*`;
+  - one directory per gate run, most with `meta.txt`, `run.log` and `procs.txt` (`g1b-e1-okcold` and `f1b-e1-okcold` per subdirectory; section 4.1 names the exceptions): `g1*`, `f1*` (1.17.0), `g2*`, `f2*` (1.17.1 over TCP), `g3*`, `h3*` (in process), `g4-*`, `h4-*` (TCP for the comparison), `g6-*`;
   - `g4-cmp.txt`, `h4-cmp.txt`, `g4-summaries.txt`, `h4-summaries.txt`, `rerun.log`;
   - `g5.log`, `g5v2.log`, `g5sig.log` with `g5-failure-paths/`, `g5v2-failure-paths/`; `g6.log` with `g6-memory/`;
   - `fixes/` (4922c3d: build, unit tests, the router loops, `inproc-test/`), `fix-session-text/` (86210cd), `final-inproc-test/`, `probe-*/`.
@@ -490,6 +492,7 @@ These are facts from the runs and files above, not a decision.
   - `A1.out`, `A2.out`, `B.out`, `C.out`, `driver.log`, `analysis-all.txt`, `analysis-all.json`, `tables.tsv`;
   - `bin/` (`session.sh`, `driver.sh`, `analyse.py`, `tables.py`, `sampler.py`, `rows.txt`, `rows-test.txt`);
   - `smoke-{A,B,C}/` with `smoke-{A,B,C}.out` and `smoketest/`, a script check only.
-- `report/`: `bin/recompute.py` and `recompute.txt` (section 5), and this stage's `make docs-sync` log.
+- `report/`: `bin/recompute.py` and `recompute.txt` (section 5), and the report stage's `make docs-sync` log.
+- `verify/`: `numbers/recheck.py`, the verification's recomputation of section 5's figures, per session and pooled, from the `*.perf.log` files; `fix/`: the verification fixes' `make docs-sync` log.
 
 The measurement's raw data is under `$R` (the measurement's section 9) and the 1.17.1 trial's under `$T` (its section 8). This trial committed only on its branch. Outside the worktree it wrote only `$S`, its build and scratch directories (`~/.cache/bb-target-wt-librenode`, `~/.cache/bb-wt-librenode`) and bb's caches under `~/.cache/bb`. The Renode pin, `scripts/setup.sh`, `~/.local/bin/renode` and `~/.local/bin/bb` are unchanged.
