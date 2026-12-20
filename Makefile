@@ -1796,6 +1796,14 @@ inspect-api inspect-test: firmware bb
 	    $(if $(INSPECT_SCREENS),--screens $(INSPECT_SCREENS))
 stop-view-test:
 	BB_REQUIRE_RENODE=1 $(CARGO) test -p bb-cpu-renode --test stop_view -- --ignored
+
+# The librenode trial (branch p2/librenode, never merged): the in-process Renode transport's engine
+# tests on Renode 1.17.1 (engines/cpu-renode/tests/inproc.rs; RENODE_1171, RENODE_1170), each in
+# a child process of its own (one librenode runtime per process), one at a time. Not in make test
+# nor the nightly tier.
+.PHONY: inproc-test
+inproc-test:
+	BB_REQUIRE_RENODE=1 $(CARGO) test -p bb-cpu-renode --test inproc -- --ignored --test-threads=1
 schematic-golden-update:
 	BB_SCHEMATIC_GOLDEN_UPDATE=1 $(CARGO) test -p bb-kicad --test schematic
 pcb-golden-update:
