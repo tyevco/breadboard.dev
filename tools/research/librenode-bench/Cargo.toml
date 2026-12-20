@@ -1,0 +1,27 @@
+[package]
+name = "librenode-bench"
+version = "0.0.1"
+edition = "2021"
+publish = false
+build = "build.rs"
+
+# Outside bb's workspace (an empty workspace of its own, like tools/vcd-check).
+[workspace]
+
+[dependencies]
+bb-cpu-renode = { path = "../../../engines/cpu-renode" }
+bb-analog-ngspice = { path = "../../../engines/analog-ngspice" }
+bbcore = { path = "../../../bbcore" }
+libc = "0.2"
+serde_json = "1"
+
+[[bin]]
+name = "inproc"
+path = "src/bin/inproc.rs"
+
+[[bin]]
+name = "tcp"
+path = "src/bin/tcp.rs"
+
+[profile.release]
+debug = 1
