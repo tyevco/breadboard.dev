@@ -766,6 +766,8 @@ Keep Renode, the lattice semantics and byte-gated one-cell references, or accept
 11. **An own-emulator differential prototype.** Run `led_rail.elf` and `homing_step.elf` on a pure-Rust core and on embedded tlib, with rigless as a second oracle. Measure handoff cost per cell against the estimate of 10-45 µs, and MIPS on busy firmware.
 12. **Renode 1.17.1 measurement run.** `make test` against 1.17.1 in a worktree with the pin overridden, as a measurement only. Check whether librenode can coexist with libngspice in a Rust host.
 
+**Measured (2026-12-20).** See [renode-1.17.1.md](renode-1.17.1.md): 15 of 37 `make test` steps fail on 1.17.1 and all pass on 1.17.0; librenode coexists with libngspice (identical results in every order run; a managed fault is caught only when ngspice is initialised first or the signal actions are restored); in a bare benchmark on the spike (no bb kernel, no ngspice) a held cell costs 8.4 µs median (11.8 µs mean) in process against 85.1 µs (91.3 µs mean) over External Control, where bb's own held spike cell costs about 177 µs over External Control.
+
 **Decision point C**
 
 If in-process handoff is about 10-45 µs and throughput matches Renode, O3a dominates O1 on speed. Then O3b is the later, cheaper rollback, and the analog-bound class is decided by experiment 3 (O1d/O3c) or by an own solver (O4), which only ever comes after O3a.
