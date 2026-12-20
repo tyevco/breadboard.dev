@@ -11,3 +11,7 @@ name = "bb_cpu_renode"
 
 [dependencies]
 bbcore.workspace = true
+# The librenode trial (src/inproc.rs): librenode loaded at run time, and
+# sigaction, dup2, dladdr and gettid.
+libloading = "0.8"
+libc = "0.2"

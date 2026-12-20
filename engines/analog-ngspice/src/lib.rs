@@ -1452,6 +1452,15 @@ fn read_vectors(watch: &[String], from: usize) -> Result<Reading, String> {
     Ok(Reading { times, values })
 }
 
+/// Load and initialise libngspice now (it is process-wide and otherwise
+/// initialised by the first engine). The librenode trial calls it before
+/// Renode starts in the same process: `ngSpice_Init` re-installs SIGSEGV
+/// with `signal()`, which drops the `SA_SIGINFO` of a handler installed
+/// before it (CoreCLR's).
+pub fn init_library() -> Result<(), String> {
+    init_lib().map(|_| ())
+}
+
 fn init_lib() -> Result<&'static ffi::Lib, String> {
     ffi::lib(|l| {
         // SAFETY: prototypes from sharedspice.h; callbacks are 'static fns.

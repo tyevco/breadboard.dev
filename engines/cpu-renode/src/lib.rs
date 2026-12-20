@@ -190,10 +190,21 @@
 //! chunk in flight the engine never closes or replaces its connection
 //! (Renode would first run on past the grant and then deadlock): `Drop`
 //! kills Renode and keeps its work directory.
+//!
+//! # The in-process transport (the librenode trial)
+//!
+//! With [`RenodeConfig::transport`] [`Transport::Inproc`] (Renode 1.17.1 or
+//! later) the engine runs Renode inside this process through librenode
+//! instead of a child over TCP ([`inproc`]). The session, the setup and
+//! every request, answer, hold and event are the same code; there is no
+//! listener, no pool lease, no JIT startup profile and no reconnect, and
+//! "killing Renode" with a held chunk in flight means leaving it stopped
+//! (its host thread parked) while the process exits around it.
 
 pub mod console;
 pub mod ec;
 pub mod gdb;
+pub mod inproc;
 pub mod manager;
 pub mod pool;
 pub mod protocol;
@@ -209,6 +220,7 @@ use std::time::{Duration, Instant};
 use bbcore::time::FS_PER_NS;
 use bbcore::{Engine, EngineError, Level, PinSignal, PinSignals, Time, Transition};
 
+pub use inproc::Transport;
 pub use protocol::BadAck;
 use protocol::{Client, ProtocolError};
 
@@ -1149,6 +1161,13 @@ pub struct RenodeConfig {
     /// on 1.17.0, and no line on 1.17.0. Default: [`version::MODE_ENV`].
     #[doc(hidden)]
     pub emulation_mode: version::ModeChoice,
+    /// How the engine reaches Renode ([`inproc`], the librenode trial):
+    /// [`Transport::Tcp`], which every constructor sets, or
+    /// [`Transport::Inproc`] (Renode 1.17.1 or later in this process).
+    /// Never changes results. Only `bb run` reads
+    /// [`inproc::TRANSPORT_ENV`].
+    #[doc(hidden)]
+    pub transport: Transport,
 }
 
 /// When [`RenodeConfig::ec_hook`] is called.
@@ -1477,6 +1496,7 @@ impl RenodeConfig {
             held_test: HeldTest::default(),
             log_copy: log_copy_from_env(),
             emulation_mode: version::ModeChoice::from_env(),
+            transport: Transport::Tcp,
         }
     }
 
@@ -1567,6 +1587,17 @@ pub(crate) const PLUGIN_ERR: &str = "bb_plugins.err";
 /// Write the plugin sources and their loader into `dir`; returns the
 /// loader (a Python file the monitor `include`s).
 pub fn write_plugin_loader(dir: &Path, cache: &Path, err: &Path) -> Result<PathBuf, EngineError> {
+    write_plugin_loader_for(dir, cache, err, false)
+}
+
+/// [`write_plugin_loader`], with the in-process loader text
+/// ([`plugin_loader_inproc_py`]) when `in_process`.
+fn write_plugin_loader_for(
+    dir: &Path,
+    cache: &Path,
+    err: &Path,
+    in_process: bool,
+) -> Result<PathBuf, EngineError> {
     let mut srcs = Vec::new();
     for (name, src) in PLUGIN_SOURCES {
         let p = dir.join(name);
@@ -1574,10 +1605,13 @@ pub fn write_plugin_loader(dir: &Path, cache: &Path, err: &Path) -> Result<PathB
         srcs.push(monitor_path(&p)?);
     }
     let loader = dir.join(PLUGIN_LOADER);
-    std::fs::write(
-        &loader,
-        plugin_loader_py(&srcs, &monitor_path(cache)?, &monitor_path(err)?),
-    )?;
+    let (cache, err) = (monitor_path(cache)?, monitor_path(err)?);
+    let text = if in_process {
+        plugin_loader_inproc_py(&srcs, &cache, &err)
+    } else {
+        plugin_loader_py(&srcs, &cache, &err)
+    };
+    std::fs::write(&loader, text)?;
     Ok(loader)
 }
 
@@ -1588,26 +1622,36 @@ enum Host {
     /// A process leased from a warm pool (ADR-004 Part B); handed back on
     /// drop.
     Lease(pool::Lease),
+    /// Renode in this process through librenode ([`inproc`], the trial).
+    InProc(inproc::Host),
 }
 
 impl Host {
-    /// Startup failed: kill the child, or discard the leased process.
-    fn abort(self) {
+    /// Startup failed: kill the child, or discard the leased process; in
+    /// process, quit Renode when it is idle, else leave it stopped.
+    /// Returns whether the workdir must be kept (in process, Renode's host
+    /// thread may still read it).
+    fn abort(self) -> bool {
         match self {
             Host::Child(mut c) => {
                 let _ = c.kill();
                 let _ = c.wait();
+                false
             }
             Host::Lease(mut l) => {
                 let _ = l.end(false);
+                false
             }
+            Host::InProc(h) => h.abort(),
         }
     }
 
+    /// The Renode process: bb's own in process.
     fn pid(&self) -> u32 {
         match self {
             Host::Child(c) => c.id(),
             Host::Lease(l) => l.pid(),
+            Host::InProc(_) => std::process::id(),
         }
     }
 
@@ -1619,6 +1663,10 @@ impl Host {
                 _ => String::new(),
             },
             Host::Lease(l) => format!("pooled renode pid {}; ", l.pid()),
+            Host::InProc(h) => match h.broken() {
+                Some(b) => format!("in-process Renode, transport broken ({b}); "),
+                None => "in-process Renode; ".to_string(),
+            },
         }
     }
 }
@@ -1692,6 +1740,30 @@ except Exception as e:
     bb_fail("loading the Breadboard plugins failed: " + str(e))
 "#
     )
+}
+
+/// [`plugin_loader_py`] for Renode in this process ([`inproc`]): a
+/// failure writes `err` and raises instead of exiting the process (which
+/// is bb's), so the session's `include` fails and the engine reports it.
+/// A failure of the inner steps is re-raised past the outer handler, so
+/// `err` keeps the first message, as the child's exit does.
+fn plugin_loader_inproc_py(srcs: &[String], cache: &str, err: &str) -> String {
+    plugin_loader_py(srcs, cache, err)
+        .replacen(
+            "def bb_fail(msg):\n",
+            "class BbFail(Exception):\n    pass\ndef bb_fail(msg):\n",
+            1,
+        )
+        .replacen(
+            "    System.Environment.Exit(3)\n",
+            "    raise BbFail(msg)\n",
+            1,
+        )
+        .replacen(
+            "except Exception as e:\n    bb_fail(\"loading",
+            "except BbFail:\n    raise\nexcept Exception as e:\n    bb_fail(\"loading",
+            1,
+        )
 }
 
 /// Environment switch for the ADR-004 G1 baseline: with
@@ -2402,8 +2474,8 @@ struct HeldState {
 /// The External Control connection's parameters, for reconnecting.
 struct EcConnection {
     /// `bb`'s listener, which Renode's client connects to (ADR-015 D5);
-    /// kept for the reconnects.
-    listener: ec::EcListener,
+    /// kept for the reconnects. `None` in process (no socket).
+    listener: Option<ec::EcListener>,
     hook: Option<EcHook>,
     machine: String,
     io_timeout: Duration,
@@ -2501,6 +2573,50 @@ fn held_preconditions(cfg: &RenodeConfig) -> Result<u64, EngineError> {
     Ok(end.as_fs() / FS_PER_NS)
 }
 
+/// [`Transport::Inproc`]'s refusals at the engine's start (the librenode
+/// trial, [`inproc`]): `--gdb`, a pool, the exposure test's listener hook,
+/// a relative temporary directory, and [`inproc::precheck`]'s (Renode
+/// 1.17.1 or later, librenode present, no runtime in this process yet).
+/// Returns librenode's path.
+fn inproc_preconditions(cfg: &RenodeConfig) -> Result<PathBuf, EngineError> {
+    let refuse = |why: &str| EngineError::Other(format!("{}: {why}", cfg.name));
+    if cfg.gdb.is_some() {
+        return Err(refuse(inproc::GDB_REFUSAL));
+    }
+    if cfg.pool.is_some() {
+        return Err(refuse(
+            "the in-process Renode transport never leases from a pool (RenodeConfig::pool must \
+             be None)",
+        ));
+    }
+    if cfg.ec_hook.is_some() {
+        return Err(refuse(
+            "the in-process Renode transport has no External Control listener \
+             (RenodeConfig::ec_hook must be None)",
+        ));
+    }
+    if !std::env::temp_dir().is_absolute() {
+        return Err(refuse(
+            "the in-process Renode transport needs an absolute temporary directory (TMPDIR)",
+        ));
+    }
+    let lib = inproc::precheck(&cfg.name, &cfg.renode).map_err(EngineError::Other)?;
+    // stderr only: never part of the outputs.
+    eprintln!(
+        "{}: Renode transport inproc: librenode {} in this process (the librenode trial; no \
+         External Control reconnect, no JIT startup profile, no pool lease)",
+        cfg.name,
+        lib.display()
+    );
+    if std::env::var_os(EC_MESSAGES_ENV).is_some() {
+        eprintln!(
+            "{}: in process: no External Control reconnect; {EC_MESSAGES_ENV} ignored",
+            cfg.name
+        );
+    }
+    Ok(lib)
+}
+
 impl RenodeEngine {
     /// Start Renode, load the platform and firmware, connect, and register the
     /// pins. Renode's virtual time is 0 and it is paused when this returns.
@@ -2517,6 +2633,12 @@ impl RenodeEngine {
         let held_end_ns = match cfg.drive {
             Drive::RunFor => None,
             Drive::Held => Some(held_preconditions(cfg)?),
+        };
+        // The librenode trial ([`inproc`]): the in-process transport's
+        // refusals, before anything is started or written.
+        let inproc_lib = match cfg.transport {
+            Transport::Tcp => None,
+            Transport::Inproc => Some(inproc_preconditions(cfg)?),
         };
         // The Renode 1.17.1 trial ([`version`]): the release this launcher
         // belongs to, and the emulation mode line the session gets (none on
@@ -2601,9 +2723,13 @@ impl RenodeEngine {
             }
             Platform::Repl(p) => monitor_path(Path::new(p))?,
         };
-        // ADR-015 D5: bb listens, Renode connects out.
-        let mut listener = ec::EcListener::bind()?;
-        let port = listener.port();
+        // ADR-015 D5: bb listens, Renode connects out. In process there is
+        // no socket (the librenode trial).
+        let mut listener = match cfg.transport {
+            Transport::Tcp => Some(ec::EcListener::bind()?),
+            Transport::Inproc => None,
+        };
+        let port = listener.as_ref().map_or(0, ec::EcListener::port);
         let la = &cfg.lookahead;
         if la.enabled && !la.plugin {
             return Err(EngineError::Other(
@@ -2708,7 +2834,12 @@ impl RenodeEngine {
         // pre-warm, so a lease leaves the loader out (ADR-004 "Lease" 2).
         let plugin_load = match &plugin_cache {
             Some(cache) if lease.is_none() => {
-                let loader = write_plugin_loader(&workdir, cache, &plugin_err)?;
+                let loader = write_plugin_loader_for(
+                    &workdir,
+                    cache,
+                    &plugin_err,
+                    cfg.transport == Transport::Inproc,
+                )?;
                 format!("include @{}\n", monitor_path(&loader)?)
             }
             _ => String::new(),
@@ -2827,21 +2958,34 @@ impl RenodeEngine {
             seed = cfg.seed,
             quantum = ns_to_seconds_str(quantum_ns),
             mode_line = version::mode_line(emulation_mode),
-            create_client = ec::create_client_line(port),
+            // In process the endpoint is opened through librenode after the
+            // session (the librenode trial).
+            create_client = match cfg.transport {
+                Transport::Tcp => ec::create_client_line(port),
+                Transport::Inproc => String::new(),
+            },
         );
         let script_path = workdir.join("session.resc");
         std::fs::write(&script_path, script)?;
         let log_path = workdir.join("renode.log");
 
         let fail = |host: &mut Option<Host>, msg: String| -> EngineError {
-            if let Some(h) = host.take() {
-                h.abort();
-            }
+            // In process, Renode's host thread may still be reading the
+            // workdir (the librenode trial): then it is kept.
+            let keep = host.take().is_some_and(Host::abort);
             let tail = log_tail(&log_path);
             let plugin = std::fs::read_to_string(&plugin_err)
                 .map(|e| format!("\n--- lookahead plugin ---\n{e}"))
                 .unwrap_or_default();
-            let _ = std::fs::remove_dir_all(&workdir);
+            if keep {
+                eprintln!(
+                    "{}: Renode left stopped in this process during its start; workdir kept: {}",
+                    cfg.name,
+                    workdir.display()
+                );
+            } else {
+                let _ = std::fs::remove_dir_all(&workdir);
+            }
             EngineError::Other(format!("{msg}{plugin}\n--- renode log (tail) ---\n{tail}"))
         };
         if let Some(h) = &cfg.ec_hook {
@@ -2850,6 +2994,34 @@ impl RenodeEngine {
         let mut jit = None;
         let mut host = Some(match lease {
             Some(l) => Host::Lease(l),
+            // The librenode trial: Renode in this process, on its host
+            // thread, which runs the same session.
+            None if cfg.transport == Transport::Inproc => {
+                let cwd = std::env::current_dir().map_err(|e| {
+                    EngineError::Other(format!(
+                        "{}: in process: bb's working directory: {e}",
+                        cfg.name
+                    ))
+                });
+                let spawned = cwd.and_then(|cwd| {
+                    inproc::Host::spawn(inproc::Session {
+                        name: cfg.name.clone(),
+                        lib: inproc_lib.clone().expect("checked above"),
+                        workdir: workdir.clone(),
+                        script: script_path.clone(),
+                        log: log_path.clone(),
+                        cwd,
+                    })
+                    .map_err(EngineError::Other)
+                });
+                match spawned {
+                    Ok(h) => Host::InProc(h),
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&workdir);
+                        return Err(e);
+                    }
+                }
+            }
             None => {
                 let log = std::fs::File::create(&log_path)?;
                 let mut cmd = renode_command(&cfg.renode);
@@ -2889,29 +3061,47 @@ impl RenodeEngine {
             }
         }
 
-        // Wait for Renode's External Control client (ADR-015 D5): only a
-        // connection from this Renode process is accepted.
-        let pid = host.as_ref().expect("host present").pid();
-        let deadline = Instant::now() + cfg.startup_timeout;
-        let accepted = {
-            let h = host.as_mut().expect("host present");
-            listener.accept_from(pid, deadline, connect_poll(), || match &mut *h {
-                Host::Child(c) => match c.try_wait() {
-                    Ok(Some(status)) => Err(format!("renode exited during startup ({status})")),
-                    _ => Ok(()),
-                },
-                Host::Lease(l) => l.failed_early().map_err(|e| format!("pooled renode: {e}")),
-            })
+        let mut client = if let Some(Host::InProc(h)) = host.as_mut() {
+            // The librenode trial: wait for the host thread to have run the
+            // session and opened the endpoint.
+            let wire = match h.wait_ready(Instant::now() + cfg.startup_timeout) {
+                Ok(w) => w,
+                Err(e) => return Err(fail(&mut host, e)),
+            };
+            match Client::inproc(wire, cfg.io_timeout) {
+                Ok(c) => c,
+                Err(e) => return Err(fail(&mut host, format!("setup failed: {e}"))),
+            }
+        } else {
+            // Wait for Renode's External Control client (ADR-015 D5): only a
+            // connection from this Renode process is accepted.
+            let pid = host.as_ref().expect("host present").pid();
+            let deadline = Instant::now() + cfg.startup_timeout;
+            let accepted = {
+                let h = host.as_mut().expect("host present");
+                let listener = listener.as_mut().expect("the TCP listener");
+                listener.accept_from(pid, deadline, connect_poll(), || match &mut *h {
+                    Host::Child(c) => match c.try_wait() {
+                        Ok(Some(status)) => Err(format!("renode exited during startup ({status})")),
+                        _ => Ok(()),
+                    },
+                    Host::Lease(l) => l.failed_early().map_err(|e| format!("pooled renode: {e}")),
+                    Host::InProc(_) => Ok(()),
+                })
+            };
+            let stream = match accepted {
+                Ok(s) => s,
+                Err(e) => return Err(fail(&mut host, e)),
+            };
+            match Client::accept_reverse(stream, cfg.io_timeout) {
+                Ok(c) => c,
+                Err(e) => return Err(fail(&mut host, format!("setup failed: {e}"))),
+            }
         };
-        let stream = match accepted {
-            Ok(s) => s,
-            Err(e) => return Err(fail(&mut host, e)),
-        };
-        let mut client = match Client::accept_reverse(stream, cfg.io_timeout) {
-            Ok(c) => c,
-            Err(e) => return Err(fail(&mut host, format!("setup failed: {e}"))),
-        };
-        client.set_message_limit(version::message_limit(renode_version));
+        client.set_message_limit(match cfg.transport {
+            Transport::Tcp => version::message_limit(renode_version),
+            Transport::Inproc => None,
+        });
         if let Some(Host::Lease(l)) = host.as_mut() {
             if let Err(e) = l.wait_ready() {
                 return Err(fail(&mut host, format!("pooled renode: {e}")));
@@ -3161,10 +3351,17 @@ impl RenodeEngine {
                 hook: cfg.ec_hook.clone(),
                 machine: cfg.machine.clone(),
                 io_timeout: cfg.io_timeout,
-                messages_per_connection: cfg.ec_messages_per_connection,
+                // In process: no reconnect (the librenode trial).
+                messages_per_connection: match cfg.transport {
+                    Transport::Tcp => cfg.ec_messages_per_connection,
+                    Transport::Inproc => 0,
+                },
                 reconnects: 0,
                 no_read_timeout: gdb.is_some(),
-                message_limit: version::message_limit(renode_version),
+                message_limit: match cfg.transport {
+                    Transport::Tcp => version::message_limit(renode_version),
+                    Transport::Inproc => None,
+                },
                 reconnect_py: ec::reconnect_py(renode_version),
             },
             la: Lookahead {
@@ -4043,14 +4240,15 @@ impl RenodeEngine {
     }
 
     /// External Control connections refused so far: their socket did not
-    /// belong to this engine's Renode (ADR-015 D5).
+    /// belong to this engine's Renode (ADR-015 D5). 0 in process.
     pub fn ec_refused(&self) -> u64 {
-        self.ec.listener.refused()
+        self.ec.listener.as_ref().map_or(0, ec::EcListener::refused)
     }
 
-    /// The port of `bb`'s External Control listener (`127.0.0.1`).
+    /// The port of `bb`'s External Control listener (`127.0.0.1`); 0 in
+    /// process (no listener).
     pub fn ec_port(&self) -> u16 {
-        self.ec.listener.port()
+        self.ec.listener.as_ref().map_or(0, ec::EcListener::port)
     }
 
     /// Number of time/GPIO cross-checks run so far (see [`Verify`]).
@@ -4129,7 +4327,8 @@ impl RenodeEngine {
         &self.workdir
     }
 
-    /// The process id of this engine's Renode.
+    /// The process id of this engine's Renode. In process (the librenode
+    /// trial) it is bb's own: never signal it.
     pub fn renode_pid(&self) -> u32 {
         self.host.pid()
     }
@@ -4138,6 +4337,12 @@ impl RenodeEngine {
     /// rather than spawned for this engine.
     pub fn leased(&self) -> bool {
         matches!(self.host, Host::Lease(_))
+    }
+
+    /// Renode runs in this process through librenode ([`Transport::Inproc`],
+    /// the librenode trial).
+    pub fn in_process(&self) -> bool {
+        matches!(self.host, Host::InProc(_))
     }
 
     /// The release of the Renode this engine runs (the 1.17.1 trial,
@@ -4385,6 +4590,13 @@ impl Engine for RenodeEngine {
         // answers its last hold and waits for its last chunk, so Renode is
         // paused at the end as in the RUN_FOR drive before the reads below.
         self.held_finish().map_err(|e| self.failure(e))?;
+        // The librenode trial: CoreCLR's fault handlers still intact at the
+        // end (stderr only).
+        if self.in_process() {
+            if let Err(e) = inproc::check_fault_handlers() {
+                eprintln!("{}: at the run's end: {e}", self.name);
+            }
+        }
         if self.ec.reconnects > 0 {
             // stderr only: never part of the outputs.
             eprintln!(
@@ -4888,6 +5100,13 @@ impl RenodeEngine {
     /// and no peripheral is accessed, so results never depend on when (or
     /// whether) the engine reconnects.
     fn reconnect(&mut self) -> Result<(), EngineError> {
+        // The librenode trial: no socket, no receive thread, and a reopened
+        // endpoint would drop the events of the hooks bound to the old one.
+        if self.in_process() {
+            return Err(EngineError::Protocol(
+                "no External Control reconnect in process (the librenode trial)".into(),
+            ));
+        }
         // ADR-003 Amendment 13: with a held chunk in flight, closing the
         // connection releases the open hold without arming the next, so
         // Renode would run on past the grant and then deadlock in
@@ -4910,7 +5129,7 @@ impl RenodeEngine {
         }
         let n = self.ec.reconnects + 1;
         if let Some(h) = &self.ec.hook {
-            (h.0)(EcPhase::Reconnect(n), self.ec.listener.port());
+            (h.0)(EcPhase::Reconnect(n), self.ec_port());
         }
         match &mut self.host {
             Host::Child(c) => {
@@ -4928,12 +5147,15 @@ impl RenodeEngine {
             Host::Lease(l) => l
                 .reconnect()
                 .map_err(|e| EngineError::Protocol(format!("External Control reconnect: {e}")))?,
+            Host::InProc(_) => unreachable!("refused above"),
         }
         let deadline = Instant::now() + limit;
         let host = &mut self.host;
         let stream = self
             .ec
             .listener
+            .as_mut()
+            .expect("the TCP listener")
             .accept_from(
                 pid,
                 deadline,
@@ -4945,7 +5167,7 @@ impl RenodeEngine {
                         )),
                         _ => Ok(()),
                     },
-                    Host::Lease(_) => Ok(()),
+                    Host::Lease(_) | Host::InProc(_) => Ok(()),
                 },
             )
             .map_err(|e| {
@@ -5585,6 +5807,8 @@ impl Drop for RenodeEngine {
             .held
             .as_ref()
             .is_some_and(|h| h.in_flight_end.is_some());
+        // In process: Renode was left stopped (the librenode trial).
+        let mut inproc_left = false;
         // ADR-008 Amendment 8: Renode dies before the proxy closes its stub
         // connection, so the stub's listener never accepts a client that
         // waited in its backlog. Then the debugger gets `W00` if it waits
@@ -5637,6 +5861,35 @@ impl Drop for RenodeEngine {
                     eprintln!("{}: {e}", self.name);
                 }
             }
+            Host::InProc(h) => {
+                // The librenode trial: quit Renode when it is idle; with a
+                // held chunk in flight, a request open or the transport
+                // broken, leave it stopped (its host thread parked), the
+                // in-process counterpart of killing it, and keep the
+                // workdir.
+                self.client.close();
+                let panicking = std::thread::panicking();
+                let quiet = !held_in_flight && !panicking && h.idle();
+                let quit = quiet && h.shutdown().is_ok();
+                if !quit {
+                    let why = h.broken().unwrap_or_else(|| {
+                        if held_in_flight {
+                            "a held chunk in flight".to_string()
+                        } else if panicking {
+                            "a panic".to_string()
+                        } else {
+                            "Renode busy".to_string()
+                        }
+                    });
+                    h.abandon(&why);
+                    inproc_left = true;
+                    eprintln!(
+                        "{}: Renode left stopped in this process with {why} (no kill in \
+                         process; ADR-003 Amendment 13)",
+                        self.name
+                    );
+                }
+            }
         }
         // ADR-003 Amendment 13: the renode.log check's copy, once Renode
         // has stopped.
@@ -5657,8 +5910,8 @@ impl Drop for RenodeEngine {
                 );
             }
         }
-        if self.failed || held_in_flight {
-            if held_in_flight && !self.failed {
+        if self.failed || held_in_flight || inproc_left {
+            if held_in_flight && !self.failed && !inproc_left {
                 eprintln!(
                     "{}: Renode killed with a held chunk in flight (ADR-003 Amendment 13)",
                     self.name
@@ -5978,6 +6231,29 @@ mod tests {
         assert_ne!(a, fnv1a64(&[b"src2", b"/opt/renode-1.17.0/renode"]));
         assert_ne!(a, fnv1a64(&[b"src", b"/opt/renode-1.18.0/renode"]));
         assert_ne!(fnv1a64(&[b"ab", b"c"]), fnv1a64(&[b"a", b"bc"]));
+    }
+
+    /// The librenode trial: the in-process plugin loader raises where the
+    /// child's exits (an exit would end bb's own process), and differs from
+    /// it in exactly that.
+    #[test]
+    fn plugin_loader_in_process_raises_instead_of_exiting() {
+        let srcs = vec!["/w/bb_lookahead.cs".to_string()];
+        let tcp = plugin_loader_py(&srcs, "/c/bb_plugins-0.dll", "/w/bb_plugins.err");
+        assert!(tcp.contains("    System.Environment.Exit(3)\n"));
+        assert!(!tcp.contains("BbFail"));
+        let inproc = plugin_loader_inproc_py(&srcs, "/c/bb_plugins-0.dll", "/w/bb_plugins.err");
+        assert!(!inproc.contains("Environment.Exit"), "{inproc}");
+        assert!(inproc.contains("class BbFail(Exception):\n    pass\ndef bb_fail(msg):\n"));
+        assert!(inproc.contains("    f.close()\n    raise BbFail(msg)\n"));
+        assert!(inproc
+            .contains("except BbFail:\n    raise\nexcept Exception as e:\n    bb_fail(\"loading"));
+        assert_eq!(inproc.lines().count(), tcp.lines().count() + 4);
+        let undo = inproc
+            .replace("class BbFail(Exception):\n    pass\n", "")
+            .replace("raise BbFail(msg)", "System.Environment.Exit(3)")
+            .replace("except BbFail:\n    raise\n", "");
+        assert_eq!(undo, tcp);
     }
 
     #[test]

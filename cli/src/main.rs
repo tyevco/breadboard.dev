@@ -92,7 +92,7 @@ use bb_analog_ngspice::{
 use bb_cpu_renode::{
     find_renode, held_eligible, Drive as RenodeDrive, GrantFacts, HeldFacts, HeldRefusal,
     LookaheadCfg, PinCnfAudit, PinCnfExpect, PinDirection, PinSpec, Platform, RenodeConfig,
-    RenodeEngine, Verify,
+    RenodeEngine, Transport, Verify,
 };
 use bbcore::{
     AdcIn, AdcKey, CsvWriter, Direction, Engine, EventSink, Level, PinSignal, PinSignals, Probe,
@@ -325,6 +325,9 @@ struct RunArgs {
     renode_pool: bool,
     /// `--renode-drive` (ADR-003 Amendment 13).
     renode_drive: DriveChoice,
+    /// `--renode-transport` (the librenode trial, hidden from the usage),
+    /// else `BB_RENODE_TRANSPORT`, else `tcp`.
+    renode_transport: Transport,
     /// `--uart-log on` (true, the default) or `off` (ADR-008 D8).
     uart_log: bool,
     /// `--gdb <port>` (ADR-008 D10).
@@ -566,6 +569,21 @@ fn check_fidelity(f: &str) -> Result<(), String> {
 }
 
 fn parse_args(args: &[String]) -> Result<RunArgs, String> {
+    // The unit tests read no environment (BB_RENODE_TRANSPORT): they pass
+    // their own to parse_args_env.
+    #[cfg(not(test))]
+    let env = |k: &str| std::env::var(k).ok();
+    #[cfg(test)]
+    let env = |_: &str| None;
+    parse_args_env(args, env)
+}
+
+/// [`parse_args`] with the environment read through `env` (the tests pass
+/// their own).
+fn parse_args_env(
+    args: &[String],
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<RunArgs, String> {
     let mut netlist = None;
     let mut firmware = None;
     let mut target = None;
@@ -590,6 +608,7 @@ fn parse_args(args: &[String]) -> Result<RunArgs, String> {
     let mut uart_log = true;
     let mut renode_pool = true;
     let mut renode_drive = DriveChoice::Auto;
+    let mut renode_transport = None;
     let mut gdb = None;
     let mut gdb_wait = None;
     let mut inspect = None;
@@ -729,6 +748,14 @@ fn parse_args(args: &[String]) -> Result<RunArgs, String> {
                     .parse()
                     .map_err(|e| format!("--renode-drive: {e}"))?
             }
+            // The librenode trial (bb_cpu_renode::inproc): not in the usage.
+            "--renode-transport" => {
+                renode_transport = Some(
+                    val(a)?
+                        .parse::<Transport>()
+                        .map_err(|e| format!("--renode-transport: {e}"))?,
+                )
+            }
             other => return Err(format!("unknown argument {other:?}")),
         }
     }
@@ -793,6 +820,19 @@ fn parse_args(args: &[String]) -> Result<RunArgs, String> {
     if gdb.is_none() && gdb_wait.is_some() {
         return Err("--gdb-wait needs --gdb".into());
     }
+    // The librenode trial: the option, else the variable, else tcp.
+    let renode_transport = match renode_transport {
+        Some(t) => t,
+        None => match env(bb_cpu_renode::inproc::TRANSPORT_ENV).filter(|v| !v.is_empty()) {
+            Some(v) => v
+                .parse::<Transport>()
+                .map_err(|e| format!("{}: {e}", bb_cpu_renode::inproc::TRANSPORT_ENV))?,
+            None => Transport::Tcp,
+        },
+    };
+    if renode_transport == Transport::Inproc && gdb.is_some() {
+        return Err(bb_cpu_renode::inproc::GDB_REFUSAL.to_string());
+    }
     // ADR-017 D1: the board inspector shows a project's board while GDB
     // holds the CPU.
     if let Some(ip) = inspect {
@@ -855,6 +895,7 @@ fn parse_args(args: &[String]) -> Result<RunArgs, String> {
         adc_push,
         renode_pool,
         renode_drive,
+        renode_transport,
         uart_log,
         gdb,
         gdb_wait: gdb_wait.unwrap_or(true),
@@ -1372,6 +1413,7 @@ fn run(a: RunArgs) -> Result<(), String> {
         None
     };
     set_debug(&mut rcfg, &a);
+    rcfg.transport = a.renode_transport;
     // The STM32F072's ADC: Breadboard's model on its overlay (ADR-005 D6:
     // bbAdc, BbStm32Timer TRGO; pushes keyed by code12 and delivered as
     // timed inputs). Renode's stock platform (`--adc-model stock`) was
@@ -2016,6 +2058,20 @@ fn run(a: RunArgs) -> Result<(), String> {
             );
         }
     }
+    // The librenode trial (bb_cpu_renode::inproc): Renode in this process.
+    // Its refusals before any output (the engine checks again), the .NET
+    // environment while bb is single-threaded, and no pool lease.
+    let inproc = a.renode_transport == Transport::Inproc;
+    if inproc {
+        bb_cpu_renode::inproc::precheck(&rcfg.name, &rcfg.renode)?;
+        bb_cpu_renode::inproc::prepare_env();
+        if rcfg.pool.take().is_some() {
+            eprintln!(
+                "bb run: Renode transport inproc: Renode starts in this process; an in-process \
+                 run never leases from the pool in $BB_RENODE_POOL"
+            );
+        }
+    }
     fs::create_dir_all(&a.out).map_err(|e| format!("create {}: {e}", a.out.display()))?;
     if fe.run_json.is_some() {
         // A project's elaborated deck, for review (its sha256 is in run.json).
@@ -2023,6 +2079,12 @@ fn run(a: RunArgs) -> Result<(), String> {
             .map_err(|e| format!("write deck.cir: {e}"))?;
     }
     let wall = Instant::now();
+    if inproc {
+        // ngspice before librenode: ngSpice_Init re-installs SIGSEGV with
+        // signal(), which would drop CoreCLR's SA_SIGINFO (the librenode
+        // trial; checked after the analog engine's start).
+        bb_analog_ngspice::init_library().map_err(|e| format!("start ngspice: {e}"))?;
+    }
     let cpu = RenodeEngine::start(&rcfg).map_err(|e| format!("start Renode: {e}"))?;
     // The Renode 1.17.1 trial: the release that ran and the emulation mode
     // line its session got, for run.json.
@@ -2071,6 +2133,13 @@ fn run(a: RunArgs) -> Result<(), String> {
     };
     let renode_how = if cpu.leased() {
         format!("leased from the pool (pid {})", cpu.renode_pid())
+    } else if cpu.in_process() {
+        // The librenode trial: "started fresh" kept (no lease), with the
+        // transport named.
+        format!(
+            "started fresh in process through librenode (pid {}, bb's own)",
+            cpu.renode_pid()
+        )
     } else {
         format!("started fresh (pid {})", cpu.renode_pid())
     };
@@ -2084,6 +2153,9 @@ fn run(a: RunArgs) -> Result<(), String> {
         _ => format!("start ngspice: {e}"),
     })?;
     let analog_name = analog.name().to_string();
+    if inproc {
+        bb_cpu_renode::inproc::check_fault_handlers()?;
+    }
     let startup_s = wall.elapsed().as_secs_f64();
 
     let mut sched = Scheduler::new(sched_cfg).map_err(|e| e.to_string())?;
@@ -3133,6 +3205,82 @@ mod tests {
         assert!(parse_rate("3Hz").is_err()); // 333.33.. ms is not whole fs
         assert!(parse_rate("0Hz").is_err());
         assert!(parse_rate("10").is_err());
+    }
+
+    /// The librenode trial: `--renode-transport` (hidden from the usage),
+    /// else `BB_RENODE_TRANSPORT`, else tcp; `--gdb` refused in process.
+    #[test]
+    fn renode_transport_option_and_variable() {
+        let v: Vec<String> = "--netlist b.cir --firmware f.elf --target U1 --for 10ms \
+             --probe net:PA5 --out out"
+            .split(' ')
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        let none = |_: &str| None;
+        let var = |val: &'static str| {
+            move |k: &str| (k == bb_cpu_renode::inproc::TRANSPORT_ENV).then(|| val.to_string())
+        };
+        let with = |extra: &[&str]| {
+            let mut w = v.clone();
+            w.extend(extra.iter().map(|s| s.to_string()));
+            w
+        };
+        assert_eq!(
+            parse_args_env(&v, none).unwrap().renode_transport,
+            Transport::Tcp
+        );
+        assert_eq!(
+            parse_args_env(&v, var("inproc")).unwrap().renode_transport,
+            Transport::Inproc
+        );
+        assert_eq!(
+            parse_args_env(&v, var("")).unwrap().renode_transport,
+            Transport::Tcp,
+            "an empty variable is unset"
+        );
+        let tcp = with(&["--renode-transport", "tcp"]);
+        assert_eq!(
+            parse_args_env(&tcp, var("inproc"))
+                .unwrap()
+                .renode_transport,
+            Transport::Tcp,
+            "the option over the variable"
+        );
+        let inproc = with(&["--renode-transport", "inproc"]);
+        assert_eq!(
+            parse_args_env(&inproc, var("tcp"))
+                .unwrap()
+                .renode_transport,
+            Transport::Inproc
+        );
+        assert_eq!(
+            parse_args_env(&with(&["--renode-transport", "socket"]), none)
+                .err()
+                .unwrap(),
+            "--renode-transport: tcp or inproc, not 'socket'"
+        );
+        assert_eq!(
+            parse_args_env(&v, var("local")).err().unwrap(),
+            "BB_RENODE_TRANSPORT: tcp or inproc, not 'local'"
+        );
+        assert!(
+            parse_args_env(&tcp, var("local")).is_ok(),
+            "the variable is not read when the option is given"
+        );
+        // --gdb is refused in process, from the option and the variable.
+        let g = with(&["--gdb", "0", "--renode-transport", "inproc"]);
+        let e = parse_args_env(&g, none).err().unwrap();
+        assert!(
+            e.starts_with("--gdb is not supported with --renode-transport inproc"),
+            "{e}"
+        );
+        let g = with(&["--gdb", "0"]);
+        assert!(parse_args_env(&g, var("inproc")).is_err());
+        assert!(parse_args_env(&g, none).is_ok());
+        // Hidden from the usage (the docs site names every option of it).
+        assert!(!USAGE.contains("--renode-transport"));
+        assert!(!USAGE.contains("BB_RENODE_TRANSPORT"));
     }
 
     #[test]

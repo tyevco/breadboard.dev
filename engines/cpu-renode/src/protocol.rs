@@ -183,9 +183,16 @@ pub enum BadAck {
     Twice,
 }
 
+/// What a [`Client`] reads and writes envelopes through: a socket, or the
+/// in-process transport of the librenode trial ([`crate::inproc`]).
+enum Stream {
+    Tcp(TcpStream),
+    Inproc(crate::inproc::Wire),
+}
+
 /// Synchronous External Control API connection.
 pub struct Client {
-    stream: TcpStream,
+    stream: Stream,
     /// Bit 15 of this side's request ids: set when Renode is the server
     /// ([`Client::handshake`]), clear when Renode is the client
     /// ([`Client::reverse`]).
@@ -208,7 +215,7 @@ impl Client {
         stream.set_read_timeout(Some(io_timeout))?;
         stream.set_write_timeout(Some(io_timeout))?;
         Ok(Client {
-            stream,
+            stream: Stream::Tcp(stream),
             id_bit,
             next_id: 0,
             events: Vec::new(),
@@ -273,17 +280,45 @@ impl Client {
         Ok(c)
     }
 
+    /// The in-process transport of the librenode trial ([`crate::inproc`]):
+    /// wrap the engine's end of it and check the protocol version with a
+    /// request of `bb`'s own (librenode's open sends nothing first). `bb`'s
+    /// ids have bit 15 clear, as over the reverse connection; there is no
+    /// message limit (no socket, no receive thread).
+    pub fn inproc(wire: crate::inproc::Wire, io_timeout: Duration) -> Result<Client> {
+        let mut c = Client {
+            stream: Stream::Inproc(wire),
+            id_bit: 0,
+            next_id: 0,
+            events: Vec::new(),
+            sent: 0,
+            limit: None,
+            mirror: None,
+        };
+        c.set_read_timeout(Some(io_timeout))?;
+        c.request(CMD_CHECK_VERSION, &PROTOCOL_VERSION.to_le_bytes())?;
+        Ok(c)
+    }
+
     /// Replace the read timeout (`None`: wait for ever). GDB mode
     /// (ADR-008 D10): a debugger-halted CPU keeps a `RUN_FOR` open for as
     /// long as the debugger holds it.
     pub fn set_read_timeout(&mut self, t: Option<Duration>) -> Result<()> {
-        self.stream.set_read_timeout(t)?;
+        match &mut self.stream {
+            Stream::Tcp(s) => s.set_read_timeout(t)?,
+            Stream::Inproc(w) => w.set_read_timeout(t),
+        }
         Ok(())
     }
 
     /// Close the connection (both directions). Later requests fail.
     pub fn close(&mut self) {
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        match &mut self.stream {
+            Stream::Tcp(s) => {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+            Stream::Inproc(w) => w.close(),
+        }
     }
 
     /// Descriptor of the machine called `name`.
@@ -705,22 +740,31 @@ impl Client {
     }
 
     fn send(&mut self, id: u16, payload: &[u8]) -> Result<()> {
-        let mut buf = Vec::with_capacity(6 + payload.len());
-        buf.extend_from_slice(&id.to_le_bytes());
-        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        buf.extend_from_slice(payload);
-        self.stream.write_all(&buf)?;
+        match &mut self.stream {
+            Stream::Tcp(stream) => {
+                let mut buf = Vec::with_capacity(6 + payload.len());
+                buf.extend_from_slice(&id.to_le_bytes());
+                buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                buf.extend_from_slice(payload);
+                stream.write_all(&buf)?;
+            }
+            Stream::Inproc(w) => w.send(id, payload)?,
+        }
         self.sent += 1;
         Ok(())
     }
 
     fn recv(&mut self) -> Result<(u16, Vec<u8>)> {
+        let stream = match &mut self.stream {
+            Stream::Tcp(s) => s,
+            Stream::Inproc(w) => return Ok(w.recv()?),
+        };
         let mut env = [0u8; 6];
-        self.stream.read_exact(&mut env)?;
+        stream.read_exact(&mut env)?;
         let id = u16::from_le_bytes([env[0], env[1]]);
         let size = u32::from_le_bytes([env[2], env[3], env[4], env[5]]) as usize;
         let mut body = vec![0u8; size];
-        self.stream.read_exact(&mut body)?;
+        stream.read_exact(&mut body)?;
         Ok((id, body))
     }
 }
