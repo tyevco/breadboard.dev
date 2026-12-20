@@ -10,8 +10,8 @@ Every number comes from a raw file named beside it, or from the command given. `
 
    | Cause | What changed in 1.17.1 | What fails in bb |
    |---|---|---|
-   | 1. The reconnect | The private `ExternalControlSocket.RestartConnection` that bb calls by reflection is gone | Every reconnect: the pool's pre-warm, `ec-reconnect`'s `run-for` legs, and every run past 100 000 External Control messages |
-   | 2. Deferred GPIO events | A pin change is sent at the next synced state, through `ExecuteInNearestSyncedState`, not from the pin hook | Every held run, at its first MCU output edge; on `run-for`, bb's verify after the brown-out's reset and after a PPI-driven pin change |
+   | 1. The reconnect | The private `ExternalControlSocket.RestartConnection` that bb calls by reflection is gone | Every reconnect: the pool's pre-warm, `ec-reconnect`'s `run-for` legs and its feedback held legs, and every run past 100 000 External Control messages |
+   | 2. Deferred GPIO events | A pin change is sent at the next synced state, through `ExecuteInNearestSyncedState`, not from the pin hook | Every held run that reaches an MCU output edge, at the first one; on `run-for`, bb's verify after the brown-out's reset and after a PPI-driven pin change |
    | 3. The boot WFE | The NVIC's SEVONPEND bank fix: a WFE that slept on 1.17.0 now falls through | 18 committed golden directories of the Zephyr nRF52840 boards (E2, E3 step, E1 on the system, W1, W2, pi-glue) |
    | 4. The server-mode listener | 1.17.1 keeps the listening socket open after `Accept` | One engine test that uses server mode (`console.rs`); bb's runs use client mode |
 
@@ -19,7 +19,7 @@ Every number comes from a raw file named beside it, or from the command given. `
 
 2. **Per-cell cost, `run-for` drive** (whole one-cell references, N = 10 per version, section 5.2). 1.17.1 costs 0.98x to 1.19x what 1.17.0 costs per lattice cell. The difference is resolved only on the spike (440 → 512 µs, +16 %) and feedback (458 → 498 µs, +9 %), where 1.17.1 was slower in 9 of 10 paired rounds. On E3 step and the polling firmware there is no difference.
 
-3. **Per-cell cost, held drive.** The held drive cannot complete on 1.17.1 (cause 2). It does run over the edge-free first 49 ms of four boards, and there 1.17.1 costs 0.77x to 1.03x per cell (section 5.3). In the same windows `run-for` also costs less on 1.17.1 (0.75x to 0.94x), though over whole runs it costs more, so the windows likely favour 1.17.1 (inference).
+3. **Per-cell cost, held drive.** On 1.17.1 no held run gets past its first MCU output edge (cause 2). It does run over the edge-free first 49 ms of four boards, and there 1.17.1 costs 0.77x to 1.03x per cell (section 5.3). In the same windows `run-for` also costs less on 1.17.1 (0.75x to 0.94x), though over whole runs it costs more, so the windows likely favour 1.17.1 (inference).
 
 4. **librenode in process** (Renode 1.17.1, the spike, N = 10, section 6). librenode ships in the portable package. Driving Renode through it from a Rust host instead of over External Control's loopback socket:
 
@@ -31,7 +31,7 @@ Every number comes from a raw file named beside it, or from the command given. `
 
    One RUN_FOR of 22 000 cells with no hold costs 11.2 µs per cell in process (N = 5): Renode's own work per 10 µs quantum. The firmware's PA5 edges are identical in every mode and run.
 
-5. **libngspice in the same process** (section 6.5). It works, and an RC deck driven by the live PA5 edges gives a byte-identical CSV, but only if ngspice is initialised before librenode, or if the host saves every signal action before `ngSpice_Init` and restores them after. In the other order, a managed null read that .NET should catch kills the process (`*** stack smashing detected ***`). In process the host's peak memory is about 563 000 kB (`run-for`), against the `dms-home-rss` budget of 403 627 kB, which today measures bb alone.
+5. **libngspice in the same process** (section 6.5). It works, and an RC deck driven by the live PA5 edges gives a byte-identical CSV, but only if ngspice is initialised before librenode, or if the host saves every signal action before `ngSpice_Init` and restores them after. In the other order, a managed null read that .NET should catch killed the process in the one run made (`*** stack smashing detected ***`). In process the host's peak memory is about 563 000 kB (`run-for`), against the `dms-home-rss` budget of 403 627 kB, which today measures bb alone.
 
 Section 7 sets these against section 8 of the research report, without deciding.
 
@@ -39,7 +39,7 @@ Section 7 sets these against section 8 of the research report, without deciding.
 
 ### 2.1 Host
 
-A 4-vCPU Intel Xeon VM at 2.30 GHz under KVM (`/proc/cpuinfo`), 15 GiB, Linux 6.18.44-fc-v3140. It is not the 24-CPU WSL2 baseline host of AGENTS.md's gate budgets. Phase A describes its host as a 4-vCPU Xeon VM at 2.1 GHz with 16 GB under Firecracker; whether this is the same machine is not established. Its run-to-run spread is large (section 5.2).
+A 4-vCPU Intel Xeon VM at 2.30 GHz (`/proc/cpuinfo`), 15 GiB, Linux 6.18.44-fc-v3140: a Firecracker microVM under KVM (`dmesg`: `Hypervisor detected: KVM`; the kernel command line has `--firecracker-init`). It is not the 24-CPU WSL2 baseline host of AGENTS.md's gate budgets. Phase A describes its host as a 4-vCPU Xeon VM at 2.1 GHz with 16 GB under Firecracker, the same kind of VM; the clock differs (2.30 against 2.1 GHz), and whether it is the same machine is not established. Its run-to-run spread is large (section 5.2).
 
 ### 2.2 The versions, and how 1.17.1 was selected without moving the pin
 
@@ -54,7 +54,7 @@ A 4-vCPU Intel Xeon VM at 2.30 GHz under KVM (`/proc/cpuinfo`), 15 GiB, Linux 6.
 - **The 1.17.0 binary is not built from its tag.** Its build string names `f1dd1b4`, two commits before the tag, and its `Infrastructure.dll` embeds `1.0.0+cd4b002…` (`strings`). `cd4b002` and the tag's `066a7f1` differ only in `MappedMemory.cs` and `MemoryTests.cs` (`$R/prepare/infra-1.17.0-build-vs-tag.diff`), so the comparisons below use the tag's tree for everything else. That the release was built from `f1dd1b4` rests on those two strings only.
 - **The 1.17.1 tarball** is `renode-1.17.1.linux-portable.tar.gz`, sha256 `ac94177678f0ad8f…`, 72 753 449 bytes. Its listing (`$R/prepare/tar-list-1.17.1.txt`, 2 204 entries) has one top directory, no absolute path, no `..` and one symlink that stays inside the tree. GitHub's published digest could not be read (`api.github.com` answered 403), so the hash is not checked against it.
 - **How 1.17.1 was selected.** Only by environment or by argument, per command:
-  - bb's own lookup takes `$BB_RENODE` if it is a file, then `renode` on `PATH` (`engines/cpu-renode/src/lib.rs:1914-1928`). `bb run --renode <path>` overrides both (`cli/src/main.rs:669`).
+  - bb's own lookup takes `$BB_RENODE` when it is set (a set value that is not a file finds no Renode, with no fallback), else `renode` on `PATH`, else `~/.local/bin/renode` (`engines/cpu-renode/src/lib.rs:1914-1928`). `bb run --renode <path>` overrides all of them (`cli/src/main.rs:669`).
   - The Python model tests take `$RENODE` before `PATH` (`examples/adc/renode_adc_test.py:151`; the other model tests import its client).
   - `PATH` alone would not have worked: `Makefile:10` puts `~/.local/bin`, and so 1.17.0, first again.
 - **Which Renode ran was checked, not assumed.** A sampler logged `/proc/<pid>/exe` of every Renode process:
@@ -69,7 +69,7 @@ A 4-vCPU Intel Xeon VM at 2.30 GHz under KVM (`/proc/cpuinfo`), 15 GiB, Linux 6.
 
 ### 2.4 Protocol
 
-Every timed step ran under `scripts/measure_lock.sh`, with these owners: `r1171-make-test-1.17.1`, `r1171-make-test-1.17.0-control`, `r1171-timing-feasibility`, `r1171-timing-1.17.0-vs-1.17.1`, `r1171-timing-1.17.0-vs-1.17.1-repeat`, `librenode-bench` and `librenode-bench-2`. The timings (sections 5 and 6) follow the ADR-003 protocol: one uncounted warm-up, interleaved rounds in alternating order, every run a fresh Renode, medians, the 1-minute load before each run recorded. Before every comparison the scripts checked that no other `make`, `cargo`, `bb`, Renode or `dotnet` process ran (32 checks in the timing sessions, 84 in the librenode sessions; none found). The gate loops (section 4) are N = 1 and are not measurements.
+Every timed step ran under `scripts/measure_lock.sh`, with these owners: `r1171-make-test-1.17.1`, `r1171-make-test-1.17.0-control`, `r1171-timing-feasibility`, `r1171-timing-1.17.0-vs-1.17.1`, `r1171-timing-1.17.0-vs-1.17.1-repeat`, `librenode-bench` and `librenode-bench-2`. The lock keeps no log (it writes only `<lock>.owner`, emptied on release), so these names, and that the gate loops and the feasibility runs held it, are the stages' own accounts; the session scripts' headers name it (`$R/timing/bin/measure.sh:2`, `$R/librenode/run.sh:8`). The timings (sections 5 and 6) follow the ADR-003 protocol: one uncounted warm-up, interleaved rounds in alternating order, every run a fresh Renode, medians, the 1-minute load before each run recorded. Before every comparison the scripts checked that no other process ran: in the timing sessions no Renode, `bb run`, `cargo` or `make` process (`measure.sh`'s `idle`; 32 checks), in the librenode sessions also no `dotnet` or benchmark process (`run.sh`'s `others`; before each of the 78 runs). None was found. The gate loops (section 4) are N = 1 and are not measurements.
 
 ## 3. What 1.17.1 changes for bb, checked against the gates
 
@@ -88,7 +88,7 @@ The source survey diffed both trees for everything bb uses (`$R/survey-a/*.diff`
 | 9 | `FilterCcrDiv0Write` default true → false; the Zephyr images set DIV_0_TRP | 1.17.0 `NVIC.cs:979`; 1.17.1 `:1006` | Changes results only on a divide by zero | No run faulted |
 | 10 | STM32F0 GPIO port rewrite; repl IRQ connections now compose | 1.17.1 `STM32_GPIOPort.cs`, `src/Renode/PlatformDescription/Syntax/Entry.cs:115-150` | Probably neutral | adc, adc-open and adc-kicad give their committed hashes |
 | 11 | `BaseCPU` halting rework; GDB stub changes (`HaltedByDebugger`, register numbers of msp, psp, basepri, control) | 1.17.1 `BaseCPU.cs:252-300, 461-490`, `GdbStub.cs` | May change the GDB gates and W2 | `gdb-test` passes; `make gdb` not run |
-| 12 | Plugin API: every identifier the plugins use exists in 1.17.1 | `$R/survey-a/plugin-ext.txt`, `idents-*.txt` | Neutral | `make plugin-scope` passes; `lookahead.rs`'s 11 tests (the plugin's reflection on `NVIC.pendingIRQs`, `delayedActions` and the WFI hook) pass |
+| 12 | Plugin API: the Renode identifiers the plugins use exist in 1.17.1 | A coarse word list, `$R/survey-a/plugin-ext.txt` against `idents-*.txt`: 209 of its 528 entries are not in `idents-1.17.1.txt`, bb's own names and comment words among them (`AIN0`, `BbNrf52Ppi`, `Amendment`). The evidence is the runs | Neutral | The plugin assembly compiles on 1.17.1 (`bb_plugins-305ecccbb0b79108.dll`, section 2.2); `make plugin-scope` passes; `lookahead.rs`'s 11 tests (the plugin's reflection on `NVIC.pendingIRQs`, `delayedActions` and the WFI hook) pass |
 | 13 | .NET 10.0.15 with server GC | `Renode.runtimeconfig.json` | Speed only | Section 5 |
 | 14 | librenode: an in-process External Control transport | 1.17.1 `tools/NativeInterface` | The survey said it is not shipped | **Wrong**: it ships, `platform-lib/linux-x64/librenode.so` (section 6.1) |
 | — | The server-mode listener stays open after `Accept` | 1.17.0 `ExternalControlSocket.cs:244-262`; 1.17.1 `:216-232, :280-312` | Not predicted | Cause 4 (`console.rs:176`) |
@@ -136,8 +136,8 @@ From `$R/gates/step-table.txt` (N = 1 each; times include the confounders above)
 | dms-home-test | **fail** 27.9 s | pass 16.1 s | 3 (goldens) |
 | bench-test | pass 22.5 s | pass 6.3 s | |
 | assert-test | pass 19.9 s | pass 6.1 s | |
-| ec-reconnect | **fail** 43.6 s | pass 49.9 s | 2 (four held legs), 1 (two `run-for` legs) |
-| held-equiv-test | **fail** 35.6 s | pass 23.4 s | 2 (every held and `auto`-held run; the `run-for` controls pass) |
+| ec-reconnect | **fail** 43.6 s | pass 49.9 s | 2 (the two adc held legs); 1 (the two feedback held legs, which reconnect every 2 000 messages, before feedback's first edge at 50 ms, and both `run-for` legs) (`$R/gates/r1171/out/ec-reconnect/*.log`) |
+| held-equiv-test | **fail** 35.6 s | pass 23.4 s | 2 (12 of the 13 held, `auto`-held and default-held runs: every one that reaches its first output edge; the adc one, with `--verify every`, fails in its verify, `PA5: Renode reports true at 1030000 ns but events say Low`; `spike-jit`, 20 ms, passes; the `run-for` controls pass) (`$R/gates/r1171/out/held-equiv-test/check.txt`) |
 | packages | pass 9.7 s | pass 10.2 s | |
 | pi-static-test | pass 1.4 s | pass 1.5 s | |
 | pi-glue-test | **fail** 5.9 s | pass 3.5 s | 3 (goldens) |
@@ -166,7 +166,7 @@ From `$R/gates/step-table.txt` (N = 1 each; times include the confounders above)
 
 `lookahead.rs` (11 tests), `held_drop.rs`, `jit_profile.rs`, `orphans.rs` and every unit test pass on 1.17.1.
 
-**Targeted gates outside `make test`** (`$R/gates/t1171/timing.tsv`, `t1170/timing.tsv`; the control's load before was 8.08, the tail of the step loop):
+**Targeted gates outside `make test`** (`$R/gates/t1171/timing.tsv`, `t1170/timing.tsv`; the 1-minute load before was 0.33 on 1.17.1 and 8.08 on 1.17.0, the tail of the `x1171` rerun below, which ended at 22:53:09, 7 s before the control started, `$R/gates/{x1171,t1170}/meta.txt`):
 
 | Gate | 1.17.1 | 1.17.0 |
 |---|---|---|
@@ -183,7 +183,7 @@ Each of the three failures is only its one-cell runs, which `auto` drives held.
 ### 4.3 Causes 1, 2 and 4: the protocol
 
 - **Cause 1, the reconnect.** bb's `RECONNECT_PY` looks the method up by name (`engines/cpu-renode/src/ec.rs:51-56`). On 1.17.1 the lookup returns `None`, and the Monitor reports `'NoneType' object has no attribute 'Invoke'` (`$R/gates/r1171/make-test.log`, from line 3 on: every pool slot's pre-warm). A fresh run then waits for a connection that never comes and fails with `External Control reconnect: Renode (pid …) did not connect to 127.0.0.1:… in time` (`$R/timing/feas/feas.log`, adc on `run-for`).
-- **Cause 2, held.** Every held run fails at its first MCU output edge with `edge at X reported outside the grant` (`engines/cpu-renode/src/lib.rs:5121-5126`). The event arrives in the cell after the one in which the `run-for` drive delivers it (`$R/timing/feas/feas.log`):
+- **Cause 2, held.** Every held run that reaches an MCU output edge fails at the first one with `edge at X reported outside the grant` (`engines/cpu-renode/src/lib.rs:5121-5126`); with `--verify every`, bb's verify catches it first, at the end of the edge's own cell, before the late event arrives (adc in `held-equiv-test`: `PA5: Renode reports true at 1030000 ns but events say Low`; the edge is at 1 024 500 ns). A held run that ends before its first edge (`held-equiv-test`'s 20 ms `spike-jit`) passes. The event arrives in the cell after the one in which the `run-for` drive delivers it (`$R/timing/feas/feas.log`):
 
   | Board | First output edge (stamp) | Reported in bb's grant |
   |---|---|---|
@@ -232,7 +232,9 @@ What it changes (`$R/gates/r1171/make-test.log`; checked by run):
   - `tests/golden/dms-w2/{rule-200,old-200}` (old-200, with `--verify final`, only in its two UART log records);
   - `tests/golden/pi-glue/{ok-cold,wrong-cold,ioh-cold}`.
 - **E3 step** differs in 4 non-grant records (`$R/timing/runs/full-e3-step-run-for/`): two UART lines 1 µs earlier (735 125 000 000 → 734 125 000 000 fs and 800 625 000 000 → 799 625 000 000 fs), and U10.P1.15's rise with M1's nSLEEP log from 800 625 000 000 to 800 000 000 001 fs: the 1 µs shift moves the nSLEEP write's slice onto the 800 µs lattice point. `nets.csv` first differs at 802 µs, by at most 108.2 mV on MOT_A_OUT1, COILA_L, MOT_B_OUT1 and COILB_L; VSYS by at most 0.52 mV.
-- **pi-glue, E1 on the system and W1:** every record from 30 ms on is identical; only the boot-time `#oe` and `#run` records move.
+- **pi-glue and E1 on the system** (all five cases): of the non-grant records only two move, both before 0.145 ms: U10's first `#run` fall (93.078 → 144.8125 µs) and the `U10.P0.06#oe` rise (130 → 120 µs, each + 1 fs). `nets.csv` first differs at 100 µs, by at most 61 µV (+3V3; every other net by at most 60 µV on LED_PWR_EN and 9 µV elsewhere).
+- **W1** (20 ms runs, all five cases of `dms-w1-test`): the boot-time records move by 2.5-10 µs (`U10.P1.04#oe` 140 → 130 µs; `#pofen` and `#pofthr0-3` 150.5 → 148.0 µs, or 146.875 µs with the blanking off; the boot UART line 2.5 or 3.5 µs earlier); where a case has `#pofwarn` crossings they move by up to 40.6 ns (`blank4`: the fall 5.18 ns earlier; `off`: the rise 16.2 ns later, the fall 40.6 ns earlier); the assertion values change slightly (for example `pof-dip` in `rule` and `blank4` 3 252 854 095 170 → 3 252 856 203 935 fs, `flash-vcc` 3 111 314 → 3 111 315 µV, `margin` 2 962 615 → 2 962 639 µV); `nets.csv` first differs at 3.13-3.24 ms, by at most 59 µV (`margin`). Every assertion's outcome is unchanged.
+- These figures compare the `make test` loops' outputs (`$R/gates/r117{0,1}/out/{pi-glue-test,dms-e1-system-test,dms-w1-test}/`): the non-grant records by `diff`, `nets.csv` row by row.
 - **Unchanged on 1.17.1** (checked by run): the spike (outputs and `led_a`), feedback, adc, adc-open, adc-kicad, nrf-feedback, nrf-saadc, E1 at `fast` (`dms-rail`, all four cases: their outputs are RTC-timed), the bench's seven cases, pi-idd, and the internal equalities of device-smoke, multi-producer and nrf-pwm.
 
 ## 5. Per-cell cost on both versions and both drives
@@ -264,7 +266,7 @@ Medians over N = 10 per version (two sessions of 5; `$R/timing/pooled.txt`). µs
 "Identical" covers `nets.csv`, `nets.vcd`, the whole `events.jsonl` and the non-grant records; the goldens are checked with `events.jsonl` where they have it. Every run took exactly t_end / 10 µs grants.
 
 - **Session to session.** The ratio of medians was, session 1 / session 2: spike 1.145 / 1.234, feedback 1.064 / 1.127, feedback-poll 1.029 / 0.814, nrf-feedback 0.943 / 1.075, adc 1.063 / 1.200, E1 1.064 / 1.165, E3 step 0.954 / 0.985.
-- **Spread.** Simulation time over 10 runs: spike 18.84-30.34 s on 1.17.0 and 20.69-31.86 s on 1.17.1; nrf-feedback 19.13-34.89 s on 1.17.0; feedback-poll 31.05-46.66 s on 1.17.0. Differences under about 10 % are not resolved at N = 10, except where the paired rounds agree (spike and feedback).
+- **Spread.** Simulation time over 10 runs: spike 18.84-30.34 s on 1.17.0 and 20.69-31.86 s on 1.17.1; nrf-feedback 19.13-34.89 s on 1.17.0; E1 ok-cold 9.54-16.11 s on 1.17.0; feedback-poll 31.05-46.66 s on 1.17.0. Across the boards and versions, single runs fall from 5-24 % below to 10-41 % above their median (half the range is 7-31 % of the median; recomputed from `pooled.txt`). Only differences that at least 9 of the 10 paired rounds agree on (spike and feedback) are treated as resolved; E1 +19 % (7 of 10), nrf-feedback +11 % (6 of 10) and adc +10 % (8 of 10) are not.
 - **Load.** The 1-minute load before each run was 0.72-1.64, the previous run's own tail.
 - **Startup** (median, s, 1.17.0 / 1.17.1): spike 1.67 / 1.65, feedback 2.09 / 1.92, feedback-poll 1.90 / 1.83, nrf-feedback 1.80 / 2.05, adc 1.75 / 2.01, E1 1.80 / 2.00, E3 step 1.78 / 1.90. No consistent difference.
 - **CPU** (user + sys of bb and its children, median, s, 1.17.0 / 1.17.1): spike 21.80 / 21.79, feedback 21.82 / 22.21, feedback-poll 38.77 / 38.88, nrf-feedback 23.80 / 25.05, adc 26.80 / 30.08, E1 12.23 / 15.69, E3 step 18.51 / 18.69.
@@ -282,7 +284,7 @@ The held drive fails on 1.17.1 at the first output edge (section 4.3), so it was
 | nrf-feedback | 183.7 → 189.8 | 1.03 | 669.4 → 526.5 | 0.79 |
 | feedback-poll | 573.5 → 438.8 | 0.77 | 1 032.7 → 863.3 | 0.84 |
 
-The 1-minute load before each window run was 1.13-1.87. The slope between the 10 ms and 49 ms windows, (sim49 − sim10) / 3 900 cells, gives held µs per cell of 197 → 177 (spike), 146 → 139 (feedback), 167 → 156 (nrf-feedback) and 521 → 415 (feedback-poll).
+The 1-minute load before each window run was 1.13-1.87. The slope between the 10 ms and 49 ms windows, (sim49 − sim10) / 3 900 cells, gives held µs per cell of 197 → 177 (spike), 146 → 138 (feedback), 167 → 156 (nrf-feedback) and 521 → 415 (feedback-poll) (`analysis.txt`, "window slopes"). bb reports simulation time to 0.01 s, which is about 2.6 µs per cell in this slope.
 
 **Early against steady state.** In the same windows `run-for` costs less on 1.17.1, while over whole runs it costs more. From session 1's medians, `run-for`'s cost per cell after the first 49 ms, (whole − window) / 45 100 cells, is 462 → 544 µs on the spike and 461 → 512 µs on feedback (differences of medians from different comparisons, so noisy). So the held windows likely favour 1.17.1 (inference). Why 1.17.1 is cheaper early and dearer later is not established; .NET 10 with server GC fits its higher CPU at equal or lower wall time, but no `DOTNET_gcServer=0` or JIT-profile A/B was run.
 
@@ -307,7 +309,7 @@ A Rust crate outside the repository (`$R/librenode/bench`, its own empty `[works
 - **`inproc`** links librenode (`-L<P> -Wl,--no-as-needed -lrenode -lstdc++ -Wl,--as-needed -Wl,-rpath,<P>`, P = `~/.local/opt/renode-1.17.1/platform-lib/linux-x64`; `readelf -d` shows NEEDED `librenode.so` and `libstdc++.so.6` and the RUNPATH) and drives Renode through `renode_init(NULL,-1,-1)`, `renode_exec_command_ex` and `renode_external_control_*`.
 - **`tcp`** uses bb's own crates: `ec::EcListener`, `protocol::Client::accept_reverse`, `run_for`, `get_time`, `register_time_elapsed`, `send_run_for`, `next_held`, `ack_hold`, and `renode_command`, with the launcher from `BB_RENODE`.
 
-Both load the session bb's engine writes for the spike on the `run-for` drive (`mach create "bb"`, `stm32f103-offline.repl`, `blinky.elf`, `SetSeed 0`, `SetGlobalQuantum "0.000010000"`, serial execution, `AdvanceImmediately`, `logLevel 2`, and over TCP `emulation CreateExternalControlClient`), checked against a kept bb work directory from section 5 (`$R/timing/kept/bb-renode-2095-0/session.resc`). Both register PA5's GPIO event and set `DOTNET_TieredPGO=0`; neither uses a JIT profile.
+Both load the session bb's engine writes for the spike on the `run-for` drive (`mach create "bb"`, `stm32f103-offline.repl`, `blinky.elf`, `SetSeed 0`, `SetGlobalQuantum "0.000010000"`, serial execution, `AdvanceImmediately`, `logLevel 2`, and over TCP `emulation CreateExternalControlClient`), checked against a kept bb work directory from section 5 (`$R/timing/kept/bb-renode-2095-0/session.resc`; its `platform.repl` is byte-identical to `stm32f103-offline.repl`), with one line left out: bb's reset hook (`python "exec(open('…/reset_hook.py')…"`), a `MachineReset` handler that only logs resets (`$R/librenode/bench/src/lib.rs:36-53`). Both register PA5's GPIO event and set `DOTNET_TieredPGO=0`; neither uses a JIT profile.
 
 Modes, each run a fresh process with a fresh Renode, 2 000 uncounted cells then 20 000 timed cells of 10 µs:
 - `runfor`: per cell, `RUN_FOR(10 000 ns)` then `GET_TIME`, which must equal (k + 1) · 10 µs.
@@ -315,7 +317,7 @@ Modes, each run a fresh process with a fresh Renode, 2 000 uncounted cells then 
 - `free` ("inproc-whole", in process only): one RUN_FOR of 22 000 cells with no hold.
 - `coexist` (section 6.5).
 
-The driver `$R/librenode/run.sh` ran under the lock: one uncounted warm-up round, then R = 5 rounds alternating order, in two sessions: `librenode-bench` (`$R/librenode/runs/m1`, 2026-12-20 00:55:00 to 00:58:55 UTC, six modes) and `librenode-bench-2` (`runs/m2`, 01:00:08 to 01:04:05, adding `inproc-whole`). Its guards: every run's PA5 edge file byte-identical to the reference (`cmp`), every co-simulation CSV's sha256 equal to the reference. `$R/librenode/analyse.py` reports `problems: none` for all 84 runs: no error, every final `GET_TIME` 220 000 000 ns, every held run 22 001 holds with hold k at k · 10 000 ns, no handler call off the caller's thread, no unexpected request from Renode. The 1-minute load before each counted run was 0.79-1.16.
+The driver `$R/librenode/run.sh` ran under the lock: one uncounted warm-up round, then R = 5 rounds alternating order, in two sessions: `librenode-bench` (`$R/librenode/runs/m1`, 2026-12-20 00:55:00 to 00:58:55 UTC, six modes) and `librenode-bench-2` (`runs/m2`, 01:00:08 to 01:04:05, adding `inproc-whole`). Its guards: every run's PA5 edge file byte-identical to the reference (`cmp`), every co-simulation CSV's sha256 equal to the reference. `$R/librenode/analyse.py` reports `problems: none` for all 78 runs (36 in `m1`, 42 in `m2`: 13 warm-ups and 65 counted, `runs.tsv`): no error, every final `GET_TIME` 220 000 000 ns, every held run 22 001 holds with hold k at k · 10 000 ns, no handler call off the caller's thread, no unexpected request from Renode. The 1-minute load before each counted run was 0.78-1.16.
 
 ### 6.3 Results
 
@@ -324,10 +326,10 @@ Pooled over both sessions, N = 10 rounds (recomputed from the run files `$R/libr
 | Mode | Median | Mean | Loop wall / 22 000 cells |
 |---|---|---|---|
 | in process, `runfor` (RUN_FOR + GET_TIME) | **111.1** [102.4-134.7] | 186.0 [119.0-268.7] | 191 |
-| TCP, `runfor` (RUN_FOR + GET_TIME) | **277.0** [244.4-405.6] | 464.9 [422.3-634.0] | 471 |
-| in process, `held` | **8.4** [7.4-14.0] | 11.8 [9.7-21.3] | 14.5 |
+| TCP, `runfor` (RUN_FOR + GET_TIME) | **277.0** [244.4-405.6] | 464.9 [422.3-633.9] | 471 |
+| in process, `held` | **8.4** [7.4-14.0] | 11.8 [9.7-21.3] | 14.4 |
 | TCP, `held` | **85.1** [72.1-101.0] | 91.3 [79.4-110.0] | 96 |
-| in process, one RUN_FOR, no hold (N = 5) | 11.2 [9.5-13.9] | 11.2 | 11.4 |
+| in process, one RUN_FOR, no hold (N = 5) | 11.2 [9.5-13.9] | 11.2 | 11.2 |
 
 The two parts of the `runfor` step, median of runs' medians: RUN_FOR 109.6 µs in process against 210.5 µs over TCP; GET_TIME 1.2 µs against 64.4 µs.
 
@@ -349,7 +351,7 @@ Paired by round (median of the 10 rounds, range in brackets):
 
 ### 6.4 Against Phase A
 
-Phase A measured a one-cell RUN_FOR at about 625 µs on the sleeping STM32 boards, inside bb runs on 1.17.0 ([phase-a-results.md](phase-a-results.md) section 3). The in-process RUN_FOR here, 110 µs median and 184 µs mean, is 0.18 and 0.29 of that, and the bare TCP RUN_FOR, 210 and 388 µs, is 0.34 and 0.62. This is indicative only: Phase A's figure includes the kernel and ngspice alternating with Renode, on 1.17.0. Section 6.5 shows that alternating with ngspice alone raises the in-process RUN_FOR from 111 to 143 µs median. Phase A's Renode throughput, 13.3 µs per 10 µs quantum on the WFI spike, compares with the no-hold figure above, 11.2 µs on 1.17.1, from a different measurement.
+Phase A measured a one-cell RUN_FOR at about 625 µs on the sleeping STM32 boards, inside bb runs on 1.17.0 ([phase-a-results.md](phase-a-results.md) section 3). The in-process RUN_FOR here, 110 µs median and 184 µs mean, is 0.18 and 0.29 of that, and the bare TCP RUN_FOR, 210 and 388 µs, is 0.34 and 0.62. This is indicative only: Phase A's figure includes the kernel and ngspice alternating with Renode, on 1.17.0. Section 6.5 shows that alternating with ngspice alone raises the in-process RUN_FOR from 110 to 143 µs median. Phase A's Renode throughput, 13.3 µs per 10 µs quantum on the WFI spike, compares with the no-hold figure above, 11.2 µs on 1.17.1, from a different measurement.
 
 ### 6.5 With libngspice in the same process
 
@@ -373,7 +375,7 @@ Phase A measured a one-cell RUN_FOR at about 625 µs on the sleeping STM32 board
   |---|---|
   | Renode only | `caught System.AccessViolationException`, rc 0 |
   | ngspice first | `caught System.AccessViolationException`, rc 0 |
-  | Renode first | `*** stack smashing detected ***: terminated`, rc 134 (reproduced twice) |
+  | Renode first | the process aborts: the output ends at `*** stack smashing detected ***: terminated` (`probe/renode-first.out`, one run; its exit status was not recorded) |
   | Renode first, 61 signal actions saved before `ngSpice_Init` and restored after | `caught System.AccessViolationException`, rc 0 |
 
 - **Cost.** The co-simulation (`co-ngspice-first`, `run-for` drive, both engines in one process) against each engine alone, pooled N = 10, µs per cell, median of runs' medians [range]:
@@ -395,7 +397,7 @@ Phase A measured a one-cell RUN_FOR at about 625 µs on the sleeping STM32 board
 - **The pool.** One runtime per process, so ADR-004's warm pool has no in-process equivalent (read from `renode_api.h`, not run).
 - **Temporary files.** One of about 45 in-process runs left a `/tmp/renode-<pid>` directory (moved to `$R/librenode/runs/leftover-renode-31780`).
 
-**Pre-existing in bb today.** The `ngspice-only` dump shows that `ngSpice_Init` strips Rust std's SIGSEGV and SIGBUS stack-overflow handler of SA_SIGINFO and SA_ONSTACK. bb initialises ngspice the same way (`engines/analog-ngspice/src/lib.rs:1454-1486`), so its stack-overflow diagnostics are probably degraded (inference; not tested in bb).
+**Pre-existing in bb today.** The `ngspice-only` dump shows that `ngSpice_Init` strips Rust std's SIGSEGV stack-overflow handler of SA_SIGINFO and SA_ONSTACK; its SIGBUS handler keeps them (`coexist2/ngspice-only.json`; the `ngSpice_Init` excerpt calls `signal()` with SIGSEGV, 0xb, and no other signal, `surveyB/ngspice-init-sigsegv.txt`). bb initialises ngspice the same way (`engines/analog-ngspice/src/lib.rs:1454-1486`), so its stack-overflow diagnostics are probably degraded (inference; not tested in bb).
 
 ## 7. What this means for section 8 of the research report
 
@@ -409,18 +411,18 @@ These are measurements set against the report's open options and decision point 
 |---|---|
 | "Removes: perhaps the reconnect machinery" | 1.17.1 removes what bb's reconnect calls, so bb must change either way. The stack-leak fix that would make the reconnect unnecessary was read, not run past 524 000 messages |
 | "and the IPC share of the fixed cost" | In process, RUN_FOR is 0.50x and GET_TIME 0.018x of the TCP figures on 1.17.1, medians (section 6.3) |
-| "Not the RUN_FOR thread churn (inference)" | Consistent: an in-process RUN_FOR per cell still costs 110 µs median (186 µs mean) with about 2 voluntary switches per cell, against 11.2 µs of Renode's own work per quantum |
+| "Not the RUN_FOR thread churn (inference)" | Consistent: an in-process RUN_FOR per cell still costs 110 µs median (184 µs mean) with about 2 voluntary switches per cell, against 11.2 µs of Renode's own work per quantum |
 | "Correctness: results may change" | 18 golden directories change, all on the Zephyr nRF52840 boards (the boot WFE); the STM32 boards, nrf-feedback, nrf-saadc, E1 at `fast`, the bench and pi-idd keep theirs on `run-for` |
 | "Performance: unmeasured" | Over TCP, `run-for`: 0.98x to 1.19x of 1.17.0 per cell (resolved +16 % and +9 % on spike and feedback). Held: not measurable over whole runs; 0.77x to 1.03x over the edge-free windows |
 | "Risk: .NET 10 in the same process as Rust and libngspice: signal handlers, … the runtime's threads" | Runs with identical results in the order ngspice first; aborts on a managed fault in the other order unless the signal actions are restored; 26-28 threads; the host's VmHWM about 563 000 kB |
 | "The pool's process isolation (ADR-004) would need replacing" | Not run; one runtime per process (read from `renode_api.h`) |
 
-**O0b (adopted; ADR-003 Amendments 13-15).** The held drive relies on 1.17.0 sending a GPIO event from the pin hook, before the next hold. On 1.17.1, as bb is today, every held run fails at its first output edge, over TCP and in process alike, and `ec-reconnect`'s held legs and `held-equiv-test` fail with it. AGENTS.md's Renode-upgrade rule lists those gates; this run shows which of them fail and why. Over TCP on 1.17.1, a held cell costs 85.1 µs median in the benchmark (no bb kernel, no ngspice).
+**O0b (adopted; ADR-003 Amendments 13-15).** The held drive relies on 1.17.0 sending a GPIO event from the pin hook, before the next hold. On 1.17.1, as bb is today, every held bb run fails at its first output edge, and `ec-reconnect`'s adc held legs (its feedback held legs fail on the reconnect first) and `held-equiv-test` fail with it. No bb run was made in process; there the benchmark's held runs show the same one-cell-late delivery (section 6.3), which bb's check would reject (inference). AGENTS.md's Renode-upgrade rule lists those gates; this run shows which of them fail and why. Over TCP on 1.17.1, a held cell costs 85.1 µs median in the benchmark (no bb kernel, no ngspice).
 
 **Decision point C.** It reads: "If in-process handoff is about 10-45 µs and throughput matches Renode, O3a dominates O1 on speed." Item 11 (an own-emulator prototype) was not run, so this report measures only Renode's side of that comparison:
 
-- **`run-for` drive, one RUN_FOR per cell, in process:** 111 µs median and 186 µs mean per cell on the sleeping spike, 2.5x to 4x above the 45 µs end of the band.
-- **Held drive, in process:** 8.4 µs median and 11.8 µs mean per cell, within the band. The hold adds no resolvable cost over Renode's own 11.2 µs per quantum, so the cell's cost is Renode's per-quantum work, not the transport. The report's summary item 5 and its section 7 attribute the 10-45 µs band to an own, non-Renode emulator; its section 5.4 estimated 1-10 µs per in-process hold.
+- **`run-for` drive, one RUN_FOR per cell, in process:** 111 µs median and 186 µs mean per cell (the step, RUN_FOR + GET_TIME) on the sleeping spike, 2.5x to 4x above the 45 µs end of the band.
+- **Held drive, in process:** 8.4 µs median and 11.8 µs mean per cell, at or below the band: the median under its 10 µs end, the mean inside it. The hold adds no resolvable cost over Renode's own 11.2 µs per quantum, so the cell's cost is Renode's per-quantum work, not the transport. The report's summary item 5 and its section 7 attribute the 10-45 µs band to an own, non-Renode emulator; its section 5.4 estimated 1-10 µs per in-process hold.
 - **The limits of that held figure:**
   - one board, the sleeping STM32 spike, with no MCU inputs. Phase A measured Renode's own cost at 18.9 µs per quantum on busy code (1.17.0);
   - no bb boundary work. In process, the hold is a call on Renode's RUN_FOR thread; boundary work would run there, or pay a thread handoff (23-29 µs on this host, Phase A);
@@ -432,7 +434,7 @@ These are measurements set against the report's open options and decision point 
 
 ## 8. Caveats and what was not run
 
-- **The host is not the baseline host** (section 2.1), and its run-to-run spread is ±15-25 % (section 5.2). Only the spike's and feedback's `run-for` differences are resolved.
+- **The host is not the baseline host** (section 2.1), and its run-to-run spread is large: single runs fall from 24 % below to 41 % above their median (section 5.2). Only the spike's and feedback's `run-for` differences are resolved.
 - **The gate loops are N = 1** and confounded (section 4.1). Their times are not measurements.
 - **adc's timing excludes reconnects** on both versions (section 5.1).
 - **The held windows** cover only the first 49 ms, before any output edge, and hold no non-grant record (section 5.3).
@@ -440,7 +442,8 @@ These are measurements set against the report's open options and decision point 
 - **Corrections between the stages**, applied above:
   - the source survey said librenode is not in the portable package; it is (section 6.1);
   - the gate stage reported "7 of 37 test binaries" and "174 pass" for `cargo-test`; the log has 45 test binaries, 7 failing, 444 tests passing (section 4.2);
-  - the source survey predicted that the boot WFE "probably never sleeps" and that no committed firmware executes a WFE; on 1.17.0 it sleeps (section 4.4).
+  - the source survey predicted that the boot WFE "probably never sleeps" and that no committed firmware executes a WFE; on 1.17.0 it sleeps (section 4.4);
+  - the verification of the first version of this report corrected, from the raw files: the cause of `ec-reconnect`'s feedback held legs (the reconnect, not the held drive); `held-equiv-test`'s 20 ms `spike-jit` held run, which passes; the W1 differences (section 4.4); the librenode run count (78, not 84) and the lowest load (0.78); the fault probe's evidence (one run, no exit status); SIGBUS, which `ngSpice_Init` leaves alone; and the spread and resolution rule of section 5.2.
 - **Not run, and why:**
   - `make held-equiv`, `make gdb` (the full gate), `make inspect-api`, `make inspect-test`, `make stop-view-test`, `make ec-long`, `make pool-equiv`, the full `make dms-home` and `make dms-vsense`, and `make docs-plots-check`: outside item 12's `make test`, and most would fail by causes 1-3 before measuring anything new. The inspector's pending CPU edges (source survey: a breakpoint stop no longer sees the halted cell's edges) were therefore not checked.
   - The gates that need `DMS_REPO` (`dms-crosscheck`, `dms-suite-check`, `pi-spike`, the cross-check of `dms-e1-system`): there is no dial-me-spinner checkout on this host.
