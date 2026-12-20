@@ -121,7 +121,7 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -298,6 +298,32 @@ fn set_runtime(s: RuntimeState) {
 /// Whether this process has a live librenode runtime.
 pub fn runtime_live() -> bool {
     matches!(*runtime(), RuntimeState::Live)
+}
+
+/// The router of this process's runtime (there is at most one), set by
+/// [`Host::spawn`]; read only by the test accessors below.
+static ROUTER: OnceLock<&'static HostShared> = OnceLock::new();
+
+/// Tests only: the Renode requests open now, outermost first, as (id,
+/// thread id). Empty before the first engine.
+#[doc(hidden)]
+pub fn open_requests() -> Vec<(u16, i64)> {
+    ROUTER.get().map_or_else(Vec::new, |r| {
+        r.state().open.iter().map(|o| (o.id, o.tid)).collect()
+    })
+}
+
+/// Tests only: Renode's host thread (T0), once it serves.
+#[doc(hidden)]
+pub fn host_thread() -> Option<i64> {
+    ROUTER.get().and_then(|r| r.state().t0)
+}
+
+/// Tests only: the messages Renode's side has sent towards the engine so
+/// far (frames and breakages, delivered or not).
+#[doc(hidden)]
+pub fn frames_to_engine() -> u64 {
+    ROUTER.get().map_or(0, |r| r.sent.load(Ordering::SeqCst))
 }
 
 /// CoreCLR's fault handlers intact (call it after ngspice and librenode
@@ -625,6 +651,9 @@ pub(crate) struct HostShared {
     state: Mutex<RouterState>,
     next_id: AtomicU16,
     phase: AtomicU8,
+    /// Messages sent towards the engine (frames and breakages), delivered
+    /// or not; read by [`frames_to_engine`].
+    sent: AtomicU64,
 }
 
 impl HostShared {
@@ -640,12 +669,19 @@ impl HostShared {
             state: Mutex::new(RouterState::default()),
             next_id: AtomicU16::new(0),
             phase: AtomicU8::new(PHASE_STARTING),
+            sent: AtomicU64::new(0),
         }));
         (s, from)
     }
 
     fn state(&self) -> MutexGuard<'_, RouterState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Every message towards the engine goes through here (counted).
+    fn send_to_engine(&self, m: FromHost) -> Result<(), std::sync::mpsc::SendError<FromHost>> {
+        self.sent.fetch_add(1, Ordering::SeqCst);
+        self.to_engine.send(m)
     }
 
     fn native(&self) -> &dyn Native {
@@ -682,7 +718,7 @@ impl HostShared {
                 st.broken = Some(msg.clone());
             }
         }
-        let _ = self.to_engine.send(FromHost::Broken(msg));
+        let _ = self.send_to_engine(FromHost::Broken(msg));
         park_forever()
     }
 
@@ -732,7 +768,7 @@ impl HostShared {
         }
         match r {
             Ok(resp) => {
-                let _ = self.to_engine.send(FromHost::Frame { id, payload: resp });
+                let _ = self.send_to_engine(FromHost::Frame { id, payload: resp });
             }
             Err(rc) => self.break_and_park(format!(
                 "renode_external_control_request returned {rc} (Renode printed the exception on \
@@ -771,15 +807,18 @@ impl HostShared {
                 (Some(tx), Some(rx))
             };
             st.open.push(OpenReq { id, tid: me, inbox });
+            // Deliver before any other thread can see this request open (an
+            // mpsc send never blocks): otherwise another thread's "two
+            // Renode requests at once" could reach the engine first.
+            if self
+                .send_to_engine(FromHost::Frame { id, payload })
+                .is_err()
+            {
+                drop(st);
+                park_forever();
+            }
             rx
         };
-        if self
-            .to_engine
-            .send(FromHost::Frame { id, payload })
-            .is_err()
-        {
-            park_forever();
-        }
         loop {
             let m = match &rx {
                 Some(rx) => rx.recv().ok(),
@@ -1002,6 +1041,8 @@ impl Host {
         }
         prepare_env();
         let (shared, from) = HostShared::new();
+        // One runtime per process, so one router (checked above).
+        let _ = ROUTER.set(shared);
         let (ready_tx, ready) = channel();
         let t0 = std::thread::Builder::new()
             .name("bb-renode-host".into())
@@ -1101,7 +1142,10 @@ impl Host {
     /// A start failed: quit Renode when it is idle, else leave it stopped.
     /// Returns whether the workdir must be kept (T0 may still read it).
     pub(crate) fn abort(mut self) -> bool {
-        if self.t0_done() {
+        // PHASE_DONE: T0 is returning (it is set only on T0's failure
+        // branches and after a shutdown, each followed by T0's return), so
+        // the join is bounded; `is_finished` alone can still be false here.
+        if self.t0_done() || self.shared.phase.load(Ordering::SeqCst) == PHASE_DONE {
             if let Some(h) = self.t0.take() {
                 let _ = h.join();
             }

@@ -571,8 +571,10 @@ fn check_fidelity(f: &str) -> Result<(), String> {
 fn parse_args(args: &[String]) -> Result<RunArgs, String> {
     // The unit tests read no environment (BB_RENODE_TRANSPORT): they pass
     // their own to parse_args_env.
+    // A non-UTF-8 value is kept (lossily): it then fails to parse, never
+    // silently counts as unset.
     #[cfg(not(test))]
-    let env = |k: &str| std::env::var(k).ok();
+    let env = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
     #[cfg(test)]
     let env = |_: &str| None;
     parse_args_env(args, env)
@@ -3267,6 +3269,12 @@ mod tests {
         assert!(
             parse_args_env(&tcp, var("local")).is_ok(),
             "the variable is not read when the option is given"
+        );
+        // A non-UTF-8 value reaches parse_args_env lossily (U+FFFD) and is
+        // refused, never taken as unset.
+        assert_eq!(
+            parse_args_env(&v, var("in\u{FFFD}proc")).err().unwrap(),
+            "BB_RENODE_TRANSPORT: tcp or inproc, not 'in\u{FFFD}proc'"
         );
         // --gdb is refused in process, from the option and the variable.
         let g = with(&["--gdb", "0", "--renode-transport", "inproc"]);

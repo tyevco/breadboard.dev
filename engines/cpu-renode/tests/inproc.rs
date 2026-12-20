@@ -781,7 +781,9 @@ fn child_second_engine_refused() {
 
 /// A drop with a held chunk in flight leaves Renode stopped (no kill in
 /// process) and keeps the workdir; the drop and the process exit after it
-/// are prompt.
+/// are prompt. The hold at the latest grant is open on T0 before the drop
+/// and still open, unanswered, 500 ms after it, with no frame from
+/// Renode's side meanwhile: Renode never runs past the latest grant.
 #[test]
 #[ignore]
 fn drop_with_chunk_in_flight() {
@@ -794,6 +796,7 @@ fn drop_with_chunk_in_flight() {
         "the stderr line"
     );
     assert!(o.stderr.contains("Renode workdir kept for diagnosis"));
+    assert!(o.stdout.contains("OPEN-HOLD 0x8"), "the open hold reported");
     let exit_after = o.wall.as_secs_f64() - dropped_at(&o);
     eprintln!("drop_with_chunk_in_flight: the process exited {exit_after:.3} s after the drop");
     assert!(exit_after < 5.0, "exit {exit_after} s after the drop");
@@ -827,10 +830,26 @@ fn child_drop_with_chunk_in_flight() {
         e.advance_to(now + L).unwrap();
     }
     let wd = e.workdir().to_path_buf();
+    // The hold at the latest grant: open, on T0, unanswered.
+    let host = inproc::host_thread().expect("Renode's host thread");
+    let open = inproc::open_requests();
+    assert_eq!(open.len(), 1, "one open Renode request: {open:?}");
+    assert!(open[0].0 & 0x8000 != 0, "a Renode request's id: {open:?}");
+    assert_eq!(open[0].1, host, "the hold is on T0: {open:?}");
+    let sent = inproc::frames_to_engine();
     let d = Instant::now();
     drop(e);
     assert!(d.elapsed() < Duration::from_secs(5), "{:?}", d.elapsed());
     assert!(wd.is_dir(), "the workdir is kept");
+    // Renode stays parked at that hold: still open, never answered, and
+    // nothing more from Renode's side.
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(inproc::open_requests(), open, "the hold after the drop");
+    assert_eq!(inproc::frames_to_engine(), sent, "no frame after the drop");
+    println!(
+        "OPEN-HOLD {:#06x} on T0 {host}; {sent} frames to the engine",
+        open[0].0
+    );
     println!("WORKDIR {}", wd.display());
     println!("DROPPED-AT {:.3}", t0.elapsed().as_secs_f64());
     child_done("drop_with_chunk_in_flight");

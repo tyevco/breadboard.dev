@@ -451,11 +451,26 @@ fn two_open_requests_on_two_threads_break() {
     assert!(e.to_string().contains("two Renode requests at once"), "{e}");
 }
 
-/// Design test 7: The frame sequence the engine sees does not depend on thread timing:
-/// a held run with events from another thread and nested requests, 100
-/// times with random yields and sleeps in the fake's threads.
+/// Design test 7, as far as a fake can take it: routing under jitter. A
+/// held run with events from another thread and nested requests, 100 times
+/// with random yields and sleeps in the fake's threads, gives the engine
+/// the same frame sequence every time.
+///
+/// The order ACROSS threads is fixed by the fake, not by the router:
+/// `event_on_cpu_thread` joins the event's thread before T0 raises the next
+/// hold, so a router that delivered an off-thread frame after a later T0
+/// frame could not fail this test. The jitter only moves the synchronous
+/// handoffs. In Renode the same order rests on the time source's sync
+/// phase: the hold is a synced-state action
+/// (`TimeElapsedCallbackCommand.OnSyncedState`, read), and the sync phase
+/// runs only after every CPU thread has reported its slice back, an event
+/// being answered inside the slice (inference from `TimeSourceBase.cs`,
+/// not tested). `InProcessExternalControl`'s request-chain lock
+/// does not order them: a hold nested in the client's `RUN_FOR` does not
+/// take it (`startsRequestChain` is false on that thread; read in
+/// 1.17.1's source).
 #[test]
-fn no_thread_timing_dependence() {
+fn routing_under_jitter() {
     fn once(seed: u64) -> Vec<String> {
         let (r, w) = rig(Fake {
             events_at: vec![2, 3, 7, 11, 12],
