@@ -2024,6 +2024,9 @@ fn run(a: RunArgs) -> Result<(), String> {
     }
     let wall = Instant::now();
     let cpu = RenodeEngine::start(&rcfg).map_err(|e| format!("start Renode: {e}"))?;
+    // The Renode 1.17.1 trial: the release that ran and the emulation mode
+    // line its session got, for run.json.
+    let (renode_version, emulation_mode) = (cpu.renode_version(), cpu.emulation_mode());
     let pin_cnf = cpu.pin_cnf_findings();
     let gdb_status = cpu.gdb_status();
     if let Some(port) = cpu.gdb_port() {
@@ -2393,14 +2396,28 @@ fn run(a: RunArgs) -> Result<(), String> {
             // not recorded: it changes no output.
             options.push(("renode_drive", bbcore::cjson::Json::str(drive.as_str())));
         }
+        if let Some(m) = emulation_mode {
+            // The Renode 1.17.1 trial: only when the session got an
+            // `emulation Mode` line (by default on 1.17.1, never on 1.17.0
+            // without BB_RENODE_EMULATION_MODE), so every 1.17.0 run's
+            // run.json is unchanged. Not in spec/project.md section 6: the
+            // trial is never merged without an ADR.
+            options.push((
+                "renode_emulation_mode",
+                bbcore::cjson::Json::str(m.as_str()),
+            ));
+        }
         rj.push(("options".into(), bbcore::cjson::Json::obj(options)));
         rj.push((
             "versions".into(),
             bbcore::cjson::Json::obj([
                 ("bb", bbcore::cjson::Json::str(env!("CARGO_PKG_VERSION"))),
+                // The release that ran (the 1.17.1 trial): the pinned
+                // platforms::RENODE_VERSION on 1.17.0. The locks keep
+                // recording the pin (platforms[].renode).
                 (
                     "renode",
-                    bbcore::cjson::Json::str(platforms::RENODE_VERSION),
+                    bbcore::cjson::Json::str(renode_version.to_string()),
                 ),
             ]),
         ));

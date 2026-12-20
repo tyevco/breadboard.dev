@@ -195,6 +195,9 @@ pub struct Client {
     /// Messages sent on this connection (requests and event answers): what
     /// Renode's receive thread has received.
     sent: u64,
+    /// The most messages this connection sends ([`Client::set_message_limit`]):
+    /// [`EC_MESSAGE_LIMIT`] unless lifted.
+    limit: Option<u64>,
     /// ADR-017 D4: the grant mirror every received GPIO event goes to too.
     mirror: Option<std::sync::Arc<std::sync::Mutex<crate::CpuInspect>>>,
 }
@@ -210,6 +213,7 @@ impl Client {
             next_id: 0,
             events: Vec::new(),
             sent: 0,
+            limit: Some(EC_MESSAGE_LIMIT),
             mirror: None,
         })
     }
@@ -593,9 +597,18 @@ impl Client {
         self.sent
     }
 
-    /// Refuse to send past [`EC_MESSAGE_LIMIT`] on this connection.
+    /// Replace this connection's message limit (`None`: no limit). The
+    /// default is [`EC_MESSAGE_LIMIT`], for Renode 1.17.0's receive-thread
+    /// stack leak; the engine lifts it on a Renode without the leak
+    /// ([`crate::version::message_limit`], the 1.17.1 trial).
+    pub fn set_message_limit(&mut self, limit: Option<u64>) {
+        self.limit = limit;
+    }
+
+    /// Refuse to send past the message limit ([`EC_MESSAGE_LIMIT`] by
+    /// default) on this connection.
     fn check_limit(&self) -> Result<()> {
-        if self.sent >= EC_MESSAGE_LIMIT {
+        if self.limit.is_some_and(|l| self.sent >= l) {
             return Err(ProtocolError::Server(format!(
                 "{} messages sent on one connection: Renode 1.17.0's External Control \
                  server leaks receive-thread stack per message and crashes after about \
@@ -1345,6 +1358,46 @@ mod tests {
             (3, 2),
             "restore_events pushes nothing"
         );
+        server.join().unwrap();
+    }
+
+    /// The 1.17.1 trial: a client's limit is [`EC_MESSAGE_LIMIT`] by
+    /// default; lifted (`None`) a request past it is sent and answered, and
+    /// put back it refuses again without sending.
+    #[test]
+    fn message_limit_can_be_lifted() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            read_frame(&mut s);
+            s.write_all(&frame(0x8000, CMD_CHECK_VERSION, TYPE_SUCCESS, &[]))
+                .unwrap();
+            assert_eq!(
+                read_frame(&mut s),
+                frame(0x8001, CMD_GET_TIME, TYPE_REQUEST, &[0u8; 8])
+            );
+            s.write_all(&frame(
+                0x8001,
+                CMD_GET_TIME,
+                TYPE_SUCCESS,
+                &42u64.to_le_bytes(),
+            ))
+            .unwrap();
+            let mut b = [0u8; 1];
+            assert_eq!(s.read(&mut b).unwrap(), 0, "sent past the restored limit");
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut c = Client::handshake(stream, Duration::from_secs(10)).unwrap();
+        assert_eq!(c.limit, Some(EC_MESSAGE_LIMIT), "the default");
+        c.sent = EC_MESSAGE_LIMIT;
+        c.set_message_limit(None);
+        assert_eq!(c.get_time().unwrap(), 42);
+        assert_eq!(c.messages_sent(), EC_MESSAGE_LIMIT + 1);
+        c.set_message_limit(Some(EC_MESSAGE_LIMIT));
+        let err = c.get_time().unwrap_err().to_string();
+        assert!(err.contains("messages sent on one connection"), "{err}");
+        c.close();
         server.join().unwrap();
     }
 

@@ -17,7 +17,8 @@
 //!   default) and `include @<the run's session.resc>`, with the console's
 //!   output copied into the run's `renode.log`. The script ends by
 //!   connecting Renode's External Control client to the engine's listener
-//!   (ADR-015 D5); a `RECONNECT` runs [`crate::ec::RECONNECT_PY`]. At the
+//!   (ADR-015 D5); a `RECONNECT` runs [`crate::ec::RECONNECT_PY`] (on
+//!   Renode 1.17.1, the trial's [`crate::ec::RECONNECT_PY_STATE`]). At the
 //!   end: wait until Renode has disposed of the client after the run's
 //!   disconnect, `Clear`, and check that the process listens on no port
 //!   and has no External Control thread left. (Renode never listens for
@@ -40,7 +41,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::console::{Console, COMMAND_ERROR};
-use crate::ec::{self, EcListener, RECONNECT_OK, RECONNECT_PY};
+use crate::ec::{self, EcListener, RECONNECT_OK};
 use crate::pool::{canonical_renode, PROTOCOL};
 use crate::protocol::Client;
 use crate::{
@@ -179,6 +180,9 @@ enum Slot {
 struct Inner {
     cfg: PoolConfig,
     renode_key: String,
+    /// The reconnect command for the pool's Renode ([`ec::reconnect_py`],
+    /// the 1.17.1 trial): every process and lease uses the same launcher.
+    reconnect_py: &'static str,
     /// The plugin assembly loaded at pre-warm (`None`: not loaded).
     plugin_key: Mutex<Option<String>>,
     plugin_cache: Option<PathBuf>,
@@ -226,6 +230,7 @@ impl Manager {
         let listener = UnixListener::bind(&socket)?;
         let inner = Arc::new(Inner {
             renode_key: canonical_renode(&cfg.renode).to_string_lossy().into_owned(),
+            reconnect_py: ec::reconnect_py(crate::version::resolve(&cfg.renode)),
             plugin_key: Mutex::new(None),
             plugin_cache,
             slots: Mutex::new((0..cfg.slots).map(|_| Slot::Warming).collect()),
@@ -558,7 +563,9 @@ fn warm_process(inner: &Inner) -> Result<Console, String> {
             if !ec::wait_ec_closed(pid, Duration::from_secs(5)) {
                 return Err("pre-warm: the External Control client did not close".into());
             }
-            let out = con.run(&[RECONNECT_PY], t).map_err(|e| e.to_string())?;
+            let out = con
+                .run(&[inner.reconnect_py], t)
+                .map_err(|e| e.to_string())?;
             if !out.contains(RECONNECT_OK) {
                 return Err(format!("pre-warm reconnect: {out}"));
             }
@@ -961,7 +968,7 @@ fn serve_lease(
             "END ok" => break,
             "END failed" => return Ok(false),
             "RECONNECT" => {
-                let out = match con.run(&[RECONNECT_PY], t) {
+                let out = match con.run(&[inner.reconnect_py], t) {
                     Ok(out) => out,
                     Err(e) => e.to_string(),
                 };

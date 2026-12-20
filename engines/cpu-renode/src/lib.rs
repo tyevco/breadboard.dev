@@ -197,6 +197,7 @@ pub mod gdb;
 pub mod manager;
 pub mod pool;
 pub mod protocol;
+pub mod version;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -1142,6 +1143,12 @@ pub struct RenodeConfig {
     /// knob: never changes results. Default: [`LOG_COPY_ENV`].
     #[doc(hidden)]
     pub log_copy: Option<PathBuf>,
+    /// Renode's emulation mode line in the session (the Renode 1.17.1
+    /// trial, [`version`]): by default `SynchronizedTimers` on Renode
+    /// 1.17.1 and later, so that a GPIO event is sent from the pin hook as
+    /// on 1.17.0, and no line on 1.17.0. Default: [`version::MODE_ENV`].
+    #[doc(hidden)]
+    pub emulation_mode: version::ModeChoice,
 }
 
 /// When [`RenodeConfig::ec_hook`] is called.
@@ -1469,6 +1476,7 @@ impl RenodeConfig {
             held_chunk_cells: held_chunk_from_env(),
             held_test: HeldTest::default(),
             log_copy: log_copy_from_env(),
+            emulation_mode: version::ModeChoice::from_env(),
         }
     }
 
@@ -2360,6 +2368,11 @@ pub struct RenodeEngine {
     held: Option<HeldState>,
     /// [`RenodeConfig::log_copy`].
     log_copy: Option<PathBuf>,
+    /// The release of the Renode this engine runs ([`version::resolve`]).
+    renode_version: version::RenodeVersion,
+    /// The `emulation Mode` line the session got, if any
+    /// ([`RenodeConfig::emulation_mode`]).
+    emulation_mode: Option<version::EmulationMode>,
 }
 
 /// The state of [`Drive::Held`] (ADR-003 Amendment 13).
@@ -2400,6 +2413,10 @@ struct EcConnection {
     reconnects: u64,
     /// GDB mode: no read timeout (a halted CPU holds a `RUN_FOR` open).
     no_read_timeout: bool,
+    /// Each connection's message limit ([`version::message_limit`]).
+    message_limit: Option<u64>,
+    /// The reconnect command for this Renode ([`ec::reconnect_py`]).
+    reconnect_py: &'static str,
 }
 
 /// Lookahead state of a [`RenodeEngine`].
@@ -2501,6 +2518,24 @@ impl RenodeEngine {
             Drive::RunFor => None,
             Drive::Held => Some(held_preconditions(cfg)?),
         };
+        // The Renode 1.17.1 trial ([`version`]): the release this launcher
+        // belongs to, and the emulation mode line the session gets (none on
+        // 1.17.0 unless the knob names a mode, so its session is main's).
+        // Said on stderr only when either differs from the pinned Renode's.
+        let renode_version = version::resolve(&cfg.renode);
+        let emulation_mode =
+            version::mode_for(renode_version, &cfg.emulation_mode).map_err(EngineError::Other)?;
+        if renode_version != version::PINNED || emulation_mode.is_some() {
+            eprintln!(
+                "{}: Renode {renode_version} (bb is pinned to {}): {}",
+                cfg.name,
+                version::PINNED,
+                emulation_mode.map_or_else(
+                    || "no emulation Mode line".to_string(),
+                    |m| format!("emulation Mode {m}")
+                ),
+            );
+        }
         // ADC inputs are pushed only to Breadboard's ADC models (timed inputs
         // through their host ports). Renode's stock ADC path (`SetValue` at
         // each push, `bb run --adc-model stock`) was removed in Phase 2 H6
@@ -2781,6 +2816,7 @@ impl RenodeEngine {
              emulation SetGlobalQuantum \"{quantum}\"\n\
              emulation SetGlobalSerialExecution true\n\
              emulation SetGlobalAdvanceImmediately true\n\
+             {mode_line}\
              {gdb_server}\
              {extra}\
              {plugin_arm}\
@@ -2790,6 +2826,7 @@ impl RenodeEngine {
             elf = monitor_path(&firmware)?,
             seed = cfg.seed,
             quantum = ns_to_seconds_str(quantum_ns),
+            mode_line = version::mode_line(emulation_mode),
             create_client = ec::create_client_line(port),
         );
         let script_path = workdir.join("session.resc");
@@ -2870,10 +2907,11 @@ impl RenodeEngine {
             Ok(s) => s,
             Err(e) => return Err(fail(&mut host, e)),
         };
-        let client = match Client::accept_reverse(stream, cfg.io_timeout) {
+        let mut client = match Client::accept_reverse(stream, cfg.io_timeout) {
             Ok(c) => c,
             Err(e) => return Err(fail(&mut host, format!("setup failed: {e}"))),
         };
+        client.set_message_limit(version::message_limit(renode_version));
         if let Some(Host::Lease(l)) = host.as_mut() {
             if let Err(e) = l.wait_ready() {
                 return Err(fail(&mut host, format!("pooled renode: {e}")));
@@ -3126,6 +3164,8 @@ impl RenodeEngine {
                 messages_per_connection: cfg.ec_messages_per_connection,
                 reconnects: 0,
                 no_read_timeout: gdb.is_some(),
+                message_limit: version::message_limit(renode_version),
+                reconnect_py: ec::reconnect_py(renode_version),
             },
             la: Lookahead {
                 cfg: cfg.lookahead.clone(),
@@ -3194,6 +3234,8 @@ impl RenodeEngine {
                 },
             }),
             log_copy: cfg.log_copy.clone(),
+            renode_version,
+            emulation_mode,
         })
     }
 
@@ -4098,6 +4140,18 @@ impl RenodeEngine {
         matches!(self.host, Host::Lease(_))
     }
 
+    /// The release of the Renode this engine runs (the 1.17.1 trial,
+    /// [`version::resolve`]).
+    pub fn renode_version(&self) -> version::RenodeVersion {
+        self.renode_version
+    }
+
+    /// The `emulation Mode` line the session got (`None`: no line,
+    /// Renode's default; [`RenodeConfig::emulation_mode`]).
+    pub fn emulation_mode(&self) -> Option<version::EmulationMode> {
+        self.emulation_mode
+    }
+
     /// Mark the engine failed and attach the Renode log tail (and where the
     /// full log is kept) to an error from the running phase.
     fn failure(&mut self, e: EngineError) -> EngineError {
@@ -4823,7 +4877,8 @@ impl RenodeEngine {
     /// command handlers and threads and does not reconnect by itself
     /// (`Disconnect(State.Disposed)`). Once those threads are gone the
     /// engine has Renode restart the same client object
-    /// ([`ec::RECONNECT_PY`]: through the child's console pipe, or the
+    /// ([`ec::RECONNECT_PY`], or [`ec::RECONNECT_PY_STATE`] on Renode
+    /// 1.17.1, [`ec::reconnect_py`]: through the child's console pipe, or the
     /// pool's `RECONNECT`), and accepts its new connection, from Renode's
     /// process only. Descriptors (machine, GPIO, ADC, bus) belong to the
     /// handlers and are fetched again. The GPIO event hooks registered on
@@ -4861,7 +4916,7 @@ impl RenodeEngine {
             Host::Child(c) => {
                 use std::io::Write;
                 let sent = c.stdin.as_mut().map(|i| {
-                    i.write_all(format!("{}\n", ec::RECONNECT_PY).as_bytes())
+                    i.write_all(format!("{}\n", self.ec.reconnect_py).as_bytes())
                         .and_then(|()| i.flush())
                 });
                 if !matches!(sent, Some(Ok(()))) {
@@ -4900,6 +4955,7 @@ impl RenodeEngine {
                 ))
             })?;
         let mut client = Client::reverse(stream, self.ec.io_timeout).map_err(proto)?;
+        client.set_message_limit(self.ec.message_limit);
         // ADR-017 D4: before the new client makes any request. The events
         // restored below are already in the mirror.
         client.set_mirror(self.inspect.clone());

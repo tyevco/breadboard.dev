@@ -34,6 +34,10 @@
 //!   command ([`RECONNECT_PY`]): the GPIO hooks of the first connection
 //!   send through that object, so events keep arriving once and are not
 //!   registered again, as with the server's restart before.
+//!
+//! Renode 1.17.1 (the trial, never merged without an ADR) has no
+//! `RestartConnection`; [`reconnect_py`] picks [`RECONNECT_PY_STATE`]
+//! there, which restarts the same object by other private members.
 
 use std::io;
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
@@ -57,7 +61,51 @@ bb_e = [e for e in EmulationManager.Instance.CurrentEmulation.ExternalsManager.E
 [bb_m.Invoke(e, None) for e in bb_e]; \
 print('bb-ec-reconnect %d' % len(bb_e))\"";
 
-/// The line [`RECONNECT_PY`] prints when it restarted exactly one client.
+/// The reconnect on Renode 1.17.1 (the trial, [`crate::version`]), which
+/// has no `RestartConnection`. Its client is disposed the same way
+/// (`Disconnect(State.Disposed)`), but every later state change is refused
+/// (`TryChangeState`) and the receive thread returns unless it can become
+/// `Active` (1.17.1 `ExternalControlSocket.cs:216-255, 315-318, 414-430`).
+/// So this sets the disposed object's private `state` back to
+/// `Unconnected` (0) and calls its private `StartConnection` (a new
+/// socket, `Connect` to `IPAddress.Loopback`, new handlers, endpoint and
+/// threads; it sends nothing first, as `RestartConnection` did, `:170-214`).
+/// The GPIO hooks of the first registration keep sending through this
+/// object (`ExternalControlEndpoint`'s `sendRequest` is the socket's own
+/// `SendRequest`, which reads the current handlers, `:75-83, 139`), so
+/// nothing is registered again, as on 1.17.0. It restarts only an object
+/// whose state is `Disposed` and whose handlers are gone
+/// (`disposeCancelationTokenSource`, the last field `DisposeHandlers`
+/// clears, `:153-168`), so a reconnect sent too early prints
+/// `bb-ec-reconnect 0` instead of racing the disposal; the state is
+/// compared by name, without converting the private enum.
+pub const RECONNECT_PY_STATE: &str = "python \"import clr; \
+import System; \
+from System.Reflection import BindingFlags; \
+from Antmicro.Renode.Core import EmulationManager; \
+from Antmicro.Renode.Network import ExternalControlSocket; \
+bb_t = clr.GetClrType(ExternalControlSocket); \
+bb_n = BindingFlags.NonPublic | BindingFlags.Instance; \
+bb_f = bb_t.GetField('state', bb_n); \
+bb_d = bb_t.GetField('disposeCancelationTokenSource', bb_n); \
+bb_m = bb_t.GetMethod('StartConnection', bb_n); \
+bb_e = [e for e in EmulationManager.Instance.CurrentEmulation.ExternalsManager.Externals if isinstance(e, ExternalControlSocket) and bb_f.GetValue(e).ToString() == 'Disposed' and bb_d.GetValue(e) is None] if bb_f is not None and bb_d is not None and bb_m is not None else []; \
+[(bb_f.SetValue(e, System.Enum.ToObject(bb_f.FieldType, 0)), bb_m.Invoke(e, None)) for e in bb_e]; \
+print('bb-ec-reconnect %d' % len(bb_e))\"";
+
+/// The reconnect command for Renode `version`: [`RECONNECT_PY`] before
+/// 1.17.1 (byte for byte what bb always sent), [`RECONNECT_PY_STATE`]
+/// from 1.17.1 on.
+pub fn reconnect_py(version: crate::version::RenodeVersion) -> &'static str {
+    if version >= crate::version::V1_17_1 {
+        RECONNECT_PY_STATE
+    } else {
+        RECONNECT_PY
+    }
+}
+
+/// The line [`RECONNECT_PY`] (or [`RECONNECT_PY_STATE`]) prints when it
+/// restarted exactly one client.
 pub const RECONNECT_OK: &str = "bb-ec-reconnect 1";
 
 /// The script line that makes Renode connect out to `bb`'s listener.
@@ -340,6 +388,53 @@ mod tests {
         assert_eq!(e, "child exited");
         let e = l.accept_from(1, Instant::now(), MS, || Ok(())).unwrap_err();
         assert!(e.contains("did not connect"), "{e}");
+    }
+
+    /// On 1.17.0 the reconnect is byte for byte what bb always sent; from
+    /// 1.17.1 on the state variant, one console line that names exactly the
+    /// private members it relies on and prints the same success line.
+    #[test]
+    fn reconnect_command_by_version() {
+        use crate::version::{RenodeVersion, PINNED, V1_17_1};
+        assert_ne!(RECONNECT_PY, RECONNECT_PY_STATE);
+        assert_eq!(reconnect_py(PINNED), RECONNECT_PY);
+        assert_eq!(reconnect_py(RenodeVersion::new(1, 16, 0)), RECONNECT_PY);
+        assert_eq!(reconnect_py(V1_17_1), RECONNECT_PY_STATE);
+        assert_eq!(
+            reconnect_py(RenodeVersion::new(1, 18, 0)),
+            RECONNECT_PY_STATE
+        );
+        // The 1.17.0 command, as committed before the trial.
+        assert_eq!(
+            RECONNECT_PY,
+            "python \"import clr; from System.Reflection import BindingFlags; from \
+             Antmicro.Renode.Core import EmulationManager; from Antmicro.Renode.Network import \
+             ExternalControlSocket; bb_m = clr.GetClrType(ExternalControlSocket).GetMethod(\
+             'RestartConnection', BindingFlags.NonPublic | BindingFlags.Instance); bb_e = [e for \
+             e in EmulationManager.Instance.CurrentEmulation.ExternalsManager.Externals if \
+             isinstance(e, ExternalControlSocket)]; [bb_m.Invoke(e, None) for e in bb_e]; \
+             print('bb-ec-reconnect %d' % len(bb_e))\""
+        );
+        for cmd in [RECONNECT_PY, RECONNECT_PY_STATE] {
+            assert!(!cmd.contains('\n'), "one console line");
+            assert!(cmd.starts_with("python \"") && cmd.ends_with("\""));
+            assert_eq!(cmd.matches('"').count(), 2, "no quote inside the Python");
+            assert!(cmd.contains("print('bb-ec-reconnect %d' % len(bb_e))"));
+        }
+        for member in [
+            "GetField('state', bb_n)",
+            "GetField('disposeCancelationTokenSource', bb_n)",
+            "GetMethod('StartConnection', bb_n)",
+            "ToString() == 'Disposed'",
+            "System.Enum.ToObject(bb_f.FieldType, 0)",
+        ] {
+            assert!(RECONNECT_PY_STATE.contains(member), "{member}");
+        }
+        assert!(!RECONNECT_PY_STATE.contains("RestartConnection"));
+        assert!(
+            !RECONNECT_PY_STATE.replace("print(", "").contains("int("),
+            "no conversion of the enum"
+        );
     }
 
     #[test]
