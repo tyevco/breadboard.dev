@@ -184,6 +184,16 @@ fn parent(name: &str) -> Option<ChildOut> {
     let wall = t0.elapsed();
     let (stdout, stderr) = (out.join().unwrap(), err.join().unwrap());
     eprintln!("--- child {name}: {status} in {wall:?}\n{stdout}\n--- stderr\n{stderr}");
+    // The workdirs a child's engine kept (a run left stopped keeps its
+    // workdir for diagnosis): the test's own, removed once reported.
+    for l in stderr.lines() {
+        if let Some((_, p)) = l.split_once("Renode workdir kept for diagnosis: ") {
+            let p = Path::new(p.trim());
+            if p.starts_with(std::env::temp_dir()) && p.is_dir() {
+                let _ = std::fs::remove_dir_all(p);
+            }
+        }
+    }
     assert!(status.success(), "{name}: the child failed ({status})");
     assert!(
         stdout.contains(&format!("{CHILD_OK} {name}")),
@@ -792,7 +802,14 @@ fn drop_with_chunk_in_flight() {
         .lines()
         .find_map(|l| l.split_once("WORKDIR ").map(|(_, v)| v))
         .expect("the workdir");
-    let _ = std::fs::remove_dir_all(kept.trim());
+    assert!(
+        o.stderr.contains(&format!(
+            "Renode workdir kept for diagnosis: {}",
+            kept.trim()
+        )),
+        "the kept workdir reported"
+    );
+    assert!(!Path::new(kept.trim()).exists(), "removed by the parent");
 }
 #[test]
 #[ignore]
