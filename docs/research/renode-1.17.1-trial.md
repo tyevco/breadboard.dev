@@ -6,15 +6,15 @@ Every number comes from a raw file named beside it, or from the command given. `
 
 ## 1. Summary
 
-1. **bb runs on 1.17.1 with the patch.** The patch (commit 39511ae) does three things on 1.17.1. It detects the Renode release, writes `emulation Mode SynchronizedTimers` into the session, and restarts the External Control client through other private members (section 2.3). With it, 30 of the 37 `make test` steps pass on 1.17.1 against the committed goldens; the measurement had 22 (section 4.3). The 7 failures:
+1. **bb runs on 1.17.1 with the patch.** On 1.17.1 the patch (commit 39511ae) detects the Renode release, writes `emulation Mode SynchronizedTimers` into the session, restarts the External Control client through other private members, lifts the client's 400 000-message limit, and records the release and the mode in `run.json` and on stderr (section 2.3). With it, 30 of the 37 `make test` steps pass on 1.17.1 against the committed goldens; the measurement had 22 (section 4.3). The 7 failures:
    - six steps fail only their golden hashes, by the measurement's cause 3 (the boot WFE);
-   - `cargo-test` fails one test, `console.rs` `batches_errors_clear_and_log`. The cause is a race in that test, which also fails on 1.17.0 under load (section 4.4).
+   - `cargo-test` fails one test, `console.rs` `batches_errors_clear_and_log`. The cause is a race in that test, which also fails on 1.17.0 when run alone under 8 busy loops (section 4.4).
 
    With the goldens regenerated on 1.17.1 (commit 3afeca8), all 37 steps pass on 1.17.1, in 680.6 s.
 2. **The held drive works on 1.17.1 in `SynchronizedTimers`.** These pass on 1.17.1:
    - `held.rs`: 7 of 7, where the measurement had 6 failing;
    - `held-equiv-test` and `ec-reconnect`;
-   - `make held-equiv`: 76 held runs of 121, after the goldens and one test fix. Each of its 114 run rows has the same drive and reconnect count on 1.17.1 as on 1.17.0;
+   - `make held-equiv`: 76 held runs of 121, after the goldens and one test fix. All 121 of its rows have the same drive and reconnect count on 1.17.1 as on 1.17.0: the 114 runs, and the 7 refusals, which are refused on both versions;
    - `lookahead-inert`, `lookahead-equiv`, `adc-equiv`, `ec-long`, `gdb-test`, `inspect-api` and `dms-wfw-test`.
 
    With `--no-fail-fast`, `cargo test` passes 473 tests and fails none. The 18 tests that failed in the measurement pass, the brown-out and PPI tests among them (section 4.4).
@@ -24,10 +24,10 @@ Every number comes from a raw file named beside it, or from the command given. `
    - `ec-reconnect`'s six reconnect counts equal main's;
    - with `SynchronizedTimers` forced on 1.17.0, the 37 steps still pass against the committed goldens.
 4. **What differs from 1.17.0 is the results of the Zephyr nRF52840 boards.** 31 golden directories change: every golden directory of those boards except E1 at `fast`'s four (`dms-rail`). In each, the first differing record lies in the boot window and fits cause 3's boot shift (section 4.6). Later differences are larger in places:
-   - E3 step's motor nets differ by up to 108.2 mV;
-   - in E2 sag and rec, an LED data edge comes 34.25 µs earlier.
+   - In E3 step the motor nets differ by up to 108.2 mV, but by more than 10 mV only in 8 consecutive samples (37.774-37.782 ms), and by at most 6.8 mV elsewhere. In all six E3 directories only four non-grant records move, all at or before 800.625 µs: two UART lines 1 µs earlier, and MOT_NSLEEP's rise (`U10.P1.15`) with M1's log 0.625 µs earlier, onto the 800 µs lattice point (the measurement's reading: the 1 µs shift moves the write's slice onto the lattice point). Park also moves its brake line by 0.125 µs at 2.95 s. Every later pin edge is identical.
+   - In E2 sag and rec, an LED data edge comes 34.25 µs earlier.
 
-   Why the later shifts take those sizes was not established. The gates stage's SEVONPEND control does not settle it: its images never get past the boot WFE on either version (section 4.6).
+   Why E2's later shifts take those sizes was not established by a run (section 4.6 gives an inference). The gates stage's SEVONPEND control does not settle it: its images never get past the boot WFE on either version (section 4.6).
 5. **Cost** (section 5; under the lock, N = 10 or 5 per side):
    - **Held against `run-for` on 1.17.1:** 3.58x on the spike, 3.13x feedback, 3.07x nrf-feedback, 1.98x E1 ok-cold, 1.92x the polling firmware and 1.84x adc, each in 10 of 10 rounds. E3 step: 1.10x, 8 of 10, not resolved.
    - **Held on 1.17.1 against held on 1.17.0:**
@@ -35,12 +35,12 @@ Every number comes from a raw file named beside it, or from the command given. `
      - 1.17.1 cheaper on the polling firmware (0.86x, 5 of 5);
      - 1.17.1 cheaper on E3 step (0.94x, 5 of 5), whose results differ by cause 3.
    - **bb's defaults:** no resolved difference on any of five rows. By medians 1.17.1 took 1.24x the time on the spike and 1.21x on feedback; it was faster in only 1 of 5 rounds on each.
-6. **Not adoptable as is.**
+6. **What stands between the patch and an adoption** (section 6):
    - The reconnect still reflects on three private Renode members.
    - `run.json` gains a key that `spec/project.md` does not define.
    - A Renode without `Renode.deps.json` is taken as 1.17.0.
 
-   Section 6 lists what an adoption would still need.
+   Section 6 lists the rest. These are facts, not a verdict.
 
 ## 2. Setup
 
@@ -59,7 +59,7 @@ Every number comes from a raw file named beside it, or from the command given. `
 | 5251782 | merge of `claude/quirky-bell-m0bl9s`: the measurement report and its status line (docs only), so that this report can link to it | 2 |
 | this report's | this file and the status line in [unified-engine.md](unified-engine.md) | 2 |
 
-3afeca8 was first committed as 2293344, on top of 39511ae. It was then replayed onto 24e59b3, so that the 1.17.0 control could run at a commit with the fix and the committed goldens. `git diff --stat 2293344 3afeca8` shows only `cli/tests/renode_drive.rs`. Three of the full gates on 1.17.1 ran at 2293344 (section 4.5).
+3afeca8 was first committed as 2293344, on top of 39511ae. It was then replayed onto 24e59b3, so that the 1.17.0 control could run at a commit with the fix and the committed goldens. `git diff --stat 2293344 3afeca8` shows only `cli/tests/renode_drive.rs`. Four gate runs on 1.17.1 ran at 2293344 (`git HEAD` in their `meta.txt`): `make dms-rail`, `make dms-home` and `make dms-vsense` (section 4.5), and the first, failed `make held-equiv` (section 4.4).
 
 ### 2.2 How each Renode was selected
 
@@ -73,7 +73,7 @@ Every number comes from a raw file named beside it, or from the command given. `
 
 Which Renode ran was checked, not assumed:
 
-- **Gates.** Each gate's `meta.txt` records the variables, the launcher and its resolved path, and the `Renode.deps.json` key. A sampler logged `/proc/<pid>/exe` of every Renode process every 2 s (`renode-procs.txt`). Each 1.17.0 gate sampled only the 1.17.0 binary, and each 1.17.1 gate only the 1.17.1 binary. Examples: 184 processes in the first 1.17.0 `make test`, 130 in the first 1.17.1 step loop, 188 in the last.
+- **Gates.** Each gate's `meta.txt` records the variables, the launcher and its resolved path, and the `Renode.deps.json` key. A sampler logged `/proc/<pid>/exe` of every Renode process every 2 s (`renode-procs.txt`). Each 1.17.0 gate sampled only the 1.17.0 binary, and each 1.17.1 gate only the 1.17.1 binary. The exception is the SEVONPEND control (`s4n-nosev-both`), which ran both versions by design (`run_nosev.sh` sets `BB_RENODE` per run) and sampled 14 processes of each. Examples: 184 processes in the first 1.17.0 `make test`, 130 in the first 1.17.1 step loop, 188 in the last.
 - **Timing.** The sampler logged 84 Renode processes in each of sessions A1, A2 and B, and 60 in C. Each run's `renode: started fresh (pid N)` line matched its sampled binary (`$T/timing/analysis.txt`, checked by `bin/analyse.py`).
 - **The patch's own record.** Every 1.17.1 run prints `Renode 1.17.1 (bb is pinned to 1.17.0): emulation Mode SynchronizedTimers` on stderr. A default 1.17.0 run prints no such line:
   - `analyse.py` checks every timing log for it;
@@ -94,7 +94,7 @@ Which Renode ran was checked, not assumed:
 |---|---|---|---|
 | Version (`engines/cpu-renode/src/version.rs`, new) | The release is read from `Renode.deps.json` beside the canonical launcher: its first `"Renode/x.y.z"` key, at line 10 in both installs. No process is spawned and nothing is cached. Every 1.17.1 behaviour below applies from 1.17.1 on | The Mode line must be in the session before Renode starts, so the version is needed before the session is written | It detects 1.17.0, so every branch below takes main's path. A launcher without the file is taken as 1.17.0, with a warning |
 | Emulation mode (`lib.rs`) | `emulation Mode SynchronizedTimers` goes after `SetGlobalAdvanceImmediately` in `session.resc`. The knob is `BB_RENODE_EMULATION_MODE`: `auto` (default), `off`, `SynchronizedTimers` or `SynchronizedIO`. Any other value fails the engine's start | Cause 2: 1.17.1 sends a GPIO event from the pin hook only in this mode (1.17.1 `GPIOPort.cs:236-256`, read; the measurement's section 4.5) | No line under `auto` |
-| Reconnect (`ec.rs`, `lib.rs`, `manager.rs`) | `RECONNECT_PY_STATE` sets the disposed client's private `state` back to `Unconnected` and calls its private `StartConnection`, on the same object. It restarts only an object whose `disposeCancelationTokenSource` is already cleared. `reconnect_py(version)` picks it for the engine, the pool's pre-warm and a lease's `RECONNECT` | Cause 1: `RestartConnection` is gone | `RECONNECT_PY`, byte for byte (unit test `reconnect_command_by_version`) |
+| Reconnect (`ec.rs`, `lib.rs`, `manager.rs`) | `RECONNECT_PY_STATE` sets the disposed client's private `state` back to `Unconnected` and calls its private `StartConnection`, on the same object. It restarts only an object whose private `state` reads `Disposed` and whose `disposeCancelationTokenSource` is already cleared, and it sets `state` to the enum's value 0, `Unconnected` (1.17.1 `ExternalControlSocket.cs:452-457`, read). `reconnect_py(version)` picks it for the engine, the pool's pre-warm and a lease's `RECONNECT` | Cause 1: `RestartConnection` is gone | `RECONNECT_PY`, byte for byte (unit test `reconnect_command_by_version`) |
 | Message limit (`protocol.rs`) | `Client::set_message_limit`. The engine lifts the limit on 1.17.1 for every connection it opens. The reconnect threshold stays 100 000 | 1.17.1 allocates the receive header once (`ExternalControlSocket.cs:321-323`, read), so the stack leak that the limit guards against is gone | 400 000, as before |
 | `run.json` (`cli/src/main.rs`) | `versions.renode` is the detected release. `options.renode_emulation_mode` is written only when the session got a Mode line | The measurement found `run.json` recording 1.17.0 on 1.17.1 runs (its section 2.2) | `"1.17.0"`, no new key |
 | stderr | One line when the release is not 1.17.0 or a Mode line was written | Board-file runs write no `run.json` | No line |
@@ -115,7 +115,7 @@ From `$T/design/design.md`:
 
 - **The version comes from a file.** `renode --version` starts .NET once per launcher (inference: about a second). Asking Renode over External Control comes too late, because the Mode line precedes the connection.
 - **The mode is in every session bb writes.**
-  - A pool lease runs `Clear`, then the same `session.resc` (`manager.rs:931`, read), so a leased run gets the same mode as a fresh one.
+  - A pool lease runs `Clear`, then the same `session.resc` (`manager.rs:938` on this branch, `:931` at e3d9d47, read), so a leased run gets the same mode as a fresh one.
   - `Clear` makes a new `Emulation`, whose mode starts at `SynchronizedIO` (1.17.1 `EmulationManager.cs:98-101`, read). The new console test `emulation_mode_is_set_and_cleared` checks this on both versions.
   - Two sessions are not changed: the pool's pre-warm (five cells of a `wfi` loop, no edge) and the Python model tests.
 - **What else the mode changes** (read):
@@ -126,7 +126,7 @@ From `$T/design/design.md`:
 - **The reconnect: three options.**
   - **B, chosen:** restart the same object. bb keeps `Client::reverse` and the lease protocol, and registers no GPIO event again.
   - **A, the fallback:** a new public client per reconnect, with GPIO events registered again. It was never needed: B worked in every run.
-  - **C, no reconnect on 1.17.1:** rejected for the trial, though the design calls it "the likely end state". It would have left `ec-reconnect`, `ec-exposure`, the pool's pre-warm check and the reconnect tests failing or branched.
+  - **C, no reconnect on 1.17.1:** rejected for the trial, though the design calls it "the likely end state if the trial's long-connection run passes" (its section 5), a run that was not made. It would have left `ec-reconnect`, `ec-exposure`, the pool's pre-warm check and the reconnect tests failing or branched.
 - **The 1.17.0 proofs planned.** `make check` on 1.17.0, and seven runs whose whole `--out` directories are byte-compared with main's bb (design section 8). Only one of the seven, E1 ok-cold, was byte-compared. The others' outputs are covered by their goldens (section 4.2).
 - **Departures in later stages.**
   - The design kept the 1.17.1 goldens off the branch, as a scratch patch of a disposable tree (its section 9, stage D). The gates stage instead regenerated them in the trial worktree and committed them (3afeca8).
@@ -134,7 +134,13 @@ From `$T/design/design.md`:
     - the long-connection run on 1.17.1 (`BB_RENODE_EC_MESSAGES=0`, past 524 000 messages on one connection) and its 1.17.0 negative control;
     - the `BB_RENODE_EMULATION_MODE=off` control on 1.17.1;
     - `make gdb`, `make stop-view-test`, `make ngspice-stall`, and `make ec-exposure` as its own target (its test passed inside `cargo-test`);
-    - the mode's own cost (design section 10, items 3 and 3b).
+    - stage B's `make lookahead-inert lookahead-equiv adc-equiv` on 1.17.0 with `BB_RENODE_EMULATION_MODE=SynchronizedTimers` (design section 9);
+    - stage C's `make plugin-scope` on 1.17.1;
+    - stage D's boot traces of the images that have none (W1, W2: "an image without a trace gets one by the same method");
+    - the `run-for` cost, 1.17.0 against 1.17.1 with the mode (design section 10, item 1; section 5.2 gives only a cross-session comparison);
+    - the mode's own cost on 1.17.0 (design section 10, item 3).
+
+    None of these has a gate directory under `$T/gates/` or a timing session under `$T/timing/` (the sessions are A1 and A2, `run-for` against held on 1.17.1; B, held on both versions; C, bb's defaults on both versions).
 
 ### 3.2 The design review
 
@@ -226,7 +232,7 @@ The trial's loops are `$T/gates/s3-steps-1171/` (39511ae, the committed goldens)
 | `engines/cpu-renode/tests/pool.rs` | all 5 | 1 |
 | `cli/tests/pool.rs` | `pool_start_status_stop_and_pooled_run` | 1 |
 | `engines/cpu-renode/tests/blinky.rs` | `reconnecting_external_control_changes_nothing` | 1 |
-| `engines/cpu-renode/tests/nrf52840.rs` | `nrf_bor_failed_reset_is_discarded`, `nrf_bor_hold_and_release`, `nrf_ppi_hop_is_deterministic_and_equivalent` (11 of 11 pass) | 1; 2 (`run-for`'s verify after a reset or a PPI pin change) |
+| `engines/cpu-renode/tests/nrf52840.rs` | `nrf_bor_failed_reset_is_discarded`, `nrf_bor_hold_and_release`, `nrf_ppi_hop_is_deterministic_and_equivalent` (11 pass, 1 ignored) | 1; 2 (`run-for`'s verify after a reset or a PPI pin change) |
 | `engines/cpu-renode/tests/console.rs` | `external_control_relisten_and_clear` (4 of 4 pass) | 4 |
 
 `lookahead.rs` passes 11 tests with 1 ignored, and `held_drop.rs` passes its one test.
@@ -235,7 +241,7 @@ The trial's loops are `$T/gates/s3-steps-1171/` (39511ae, the committed goldens)
 
 | Failure | Where | Root cause | Class |
 |---|---|---|---|
-| `console.rs:151`, `batches_errors_clear_and_log`: `assert!(out.contains("x: Disposed"))` | `cargo-test` in the committed-goldens loop (`s3-steps-1171/run.log:388-408`) | Renode logs asynchronously by default in both versions: `use-synchronous-logging` defaults to false (1.17.1 `Logger.cs:825`, 1.17.0 `:823`), and a log entry is queued unless logging is synchronous (1.17.1 `:597`). So `Clear`'s "x: Disposed." line (`Machine.cs:118`) can arrive after the console's sync line. The assertion is unchanged from e3d9d47 (its line 125). Repeated runs of the test alone: 0 of 30 failed on 1.17.1 idle; 16 of 30 failed on 1.17.1 and 19 of 30 on 1.17.0 with 8 busy loops (`s3-console-repeat-1171/`, `s3-console-loaded-1171/`, `s3-console-loaded-1170/`) | A race in a test that predates the trial; not 1.17.1's; left unfixed |
+| `console.rs:151`, `batches_errors_clear_and_log`: `assert!(out.contains("x: Disposed"))` | `cargo-test` in the committed-goldens loop (`s3-steps-1171/run.log:388-408`) | Renode logs asynchronously by default in both versions: `use-synchronous-logging` defaults to false (1.17.1 `Logger.cs:825`, 1.17.0 `:823`), and a log entry is queued unless logging is synchronous (1.17.1 `:597`). So `Clear`'s "x: Disposed." line (1.17.1 `Machine.cs:118`, 1.17.0 `:119`) can arrive after the console's sync line. The assertion is unchanged from e3d9d47 (its line 125). Repeated runs of the test alone: 0 of 30 failed on 1.17.1 idle; 16 of 30 failed on 1.17.1 and 19 of 30 on 1.17.0 with 8 busy loops (`s3-console-repeat-1171/`, `s3-console-loaded-1171/`, `s3-console-loaded-1170/`) | A race in a test that predates the trial; not 1.17.1's; left unfixed |
 | Six steps' golden hashes | section 4.3 | Cause 3 (section 4.6) | A change of results |
 | `make pool-equiv`: 45 `does not match` lines | `s3t-1171-pool-equiv/run.log` | Cause 3: 15 configurations of the Zephyr nRF52840 boards, each fresh and in both rounds, against the committed goldens. 82 leases by one Renode process, 0 `differs from the fresh run`, 0 `was not leased` | A change of results; the pool itself passes |
 | `make held-equiv` first run, `cli/tests/renode_drive.rs:335` `project_run_json_names_the_held_drive_only` | `s4g-1171-held-equiv/run.log:36` (12.1 s, at 2293344) | The test expected `"renode_drive"` directly before `"renode_quantum_fs"` in canonical `run.json`; the patch's new key sorts between them | The patch's own; fixed by 24e59b3, whose three ignored tests pass on both versions (`fix-renode-drive-117{0,1}/run.log`) |
@@ -267,7 +273,7 @@ No failure on 1.17.1 is attributed to causes 1, 2 or 4.
   - the E2 and E3 cases with UART log records;
   - W2 under `auto` on `run-for`, equal to the 1.17.1 goldens.
 
-  Each `renode.log` check and the check's negative controls pass. Its 114 run rows have the same drive and reconnect count as the 1.17.0 control at 39511ae (`diff` of the rows of `s1-heldequiv-1170/run.log` and `s4g-1171-held-equiv-2/run.log`).
+  Each `renode.log` check and the check's negative controls pass. All 121 of its rows (76 held, 21 `auto`, 17 `run-for`, 7 refusals; lines 160-284 of each `run.log`) have the same drive and reconnect count as the 1.17.0 control at 39511ae: the 114 runs, and the 7 refusals, which are refused on both versions. With the wall times removed, the rows of `s1-heldequiv-1170/run.log` and `s4g-1171-held-equiv-2/run.log` are identical (`diff`).
 - **E3 typ's peak RSS.** bb's 30 896 kB in `make dms-home` falls within the 30 504-31 208 kB of the 12 E3 typ runs of timing session C, on both versions (`$T/timing/C/e3-typ/*.log`).
 
 ### 4.6 The regenerated goldens (cause 3)
@@ -310,11 +316,11 @@ All 31 report both equalities.
 | Directories | First moved non-grant records, 1.17.0 → 1.17.1 | First `nets.csv` difference | Largest analog difference |
 |---|---|---|---|
 | `pi-glue` (3), `dms-e1-system` (2) | `U10.#run` fall 93.078125 µs → first fall at 144.8125 µs; `U10.P0.06#oe` rise 130 → 120 µs (+1 fs) | 100 µs | 0.061 mV (+3V3) |
-| `dms-w1` rule, blank4, off, margin, margin-off, collapse | `U10.P1.04#oe` 140 → 130 µs; `#pofen`, `#pofthr0-3` 150.5 → 148.0 µs (146.875 µs in off); the boot UART line 2.5 µs earlier (3.5 µs in off and margin-off) | 0.14-3.24 ms | 0.003-0.059 mV |
+| `dms-w1` rule, blank4, off, margin, margin-off, collapse | `U10.P1.04#oe` 140 → 130 µs; `#pofen`, `#pofthr0-3` 150.5 → 148.0 µs (146.875 µs in off and margin-off); the boot UART line 2.5 µs earlier (3.5 µs in off and margin-off) | 0.14-3.24 ms | 0.003-0.059 mV |
 | `dms-w1` cosim, cosim-budget | `U10.#run`'s first fall 107.453125 → 210.59375 µs (cosim); `U10.P1.04#oe` 140 → 130 µs | 110 µs | 1.90 mV (VSYS at 210 µs) |
 | `dms-vsense` s50, c5, s1, sag, rec | `U10.P0.02#smp` 177.25 → 173.75 µs | 200-300 µs | s50, s1 0.061 mV; c5 0.605 mV; sag and rec: LED_DIN_MCU 3 299 mV at 30.6 ms, VLED 15.3 mV at 2.8 ms, VSYS 1.08 mV |
 | `dms-vsense` `-none` (3) | first `saadc sample` log 217.25 → 213.75 µs | identical | none |
-| `dms-home` (6) | uart0 `homing:` line 735.125 → 734.125 µs; `U10.P1.15` rise 800.625 → 800.000000001 µs (VCD's first change) | step, project-step 802 µs; others identical | step 108.2 mV (MOT_A_OUT1 at 37.776 ms); project-step 6.15 mV |
+| `dms-home` (6) | uart0 `homing:` line 735.125 → 734.125 µs; `U10.P1.15` rise 800.625 → 800.000000001 µs (VCD's first change) | step, project-step 802 µs; others identical | step 108.2 mV (MOT_A_OUT1 at 37.776 ms; more than 10 mV only in 8 samples, 37.774-37.782 ms; 6.77 mV elsewhere); project-step 6.15 mV |
 | `dms-w2` old, old-200 | boot UART line 207.875 → 199.125 µs | identical | none |
 | `dms-w2` rule, rule-200 | `U10.P0.06#oe` rise 140 → 130 µs; boot UART line 207.875 → 199.125 µs | 3.19 ms | 0.030 mV |
 
@@ -329,23 +335,27 @@ The moved records are read from the two references themselves: `$T/gates/s1-held
   | `vsense` | `#smp`, the SAADC log | 3.50 µs | 3.48 µs |
   | `homing_step` | the UART line | 1.000 µs | 1.02 µs |
   | W2 images | the UART line | 8.75 µs | the measurement's inference from the same records |
-  | W1 images | the UART line and `#pof*` | 2.5 µs (3.5 µs on the blanking-off builds) | no trace |
-- **Lattice-applied `#oe` records** move one lattice cell earlier (140 → 130, 130 → 120 µs).
+  | W1 images | the UART line; `#pof*` | 2.5 µs each (on the blanking-off builds, off and margin-off: the UART line 3.5 µs, `#pof*` 3.625 µs) | no trace |
+- **Lattice-applied `#oe` records.** One `#oe` record per board moves one lattice cell earlier: W1's `P1.04#oe` 140 → 130 µs, W2 rule's `P0.06#oe` 140 → 130 µs, and pi-glue's and E1 on the system's `P0.06#oe` 130 → 120 µs. The others stay: W1's `P0.06#oe` at 140 µs, W2 rule's `P1.04#oe` at 130 µs and `P1.02#oe` at 140 µs, pi-glue's and E1 on the system's `P1.04#oe` at 120 µs. W2 old moves none. Inference: a PIN_CNF write crosses a lattice point when the boot shifts, or does not.
 - **`#run`:** the fall that starts 1.17.0's boot sleep (93.078125 µs for `led_rail`, 107.453125 µs for the W1 cosimulation's image) is gone. On 1.17.1 the first fall comes later (144.8125 and 210.59375 µs).
+  - On 1.17.0 that fall is the only `#run` record until the next wake: the rise at 30.17575 ms in pi-glue and E1 on the system, and at 1.22925 ms in W1 cosim. In between, the CPU acts: it sets `U10.P1.04` at 130 µs in pi-glue and E1 on the system, and in W1 cosim writes POFCON (`#pof*` at 150.5 µs) and the boot UART line at 199.625 µs. The measurement's trace shows 1.17.0 executing from 100 µs (its section 4.4). So 1.17.0's `#run` reports the rest of the boot as sleep, and 1.17.1's reports it as run up to its first fall.
+  - These boards' analog differences lie in that window. In W1 cosim, VSYS and +3V3 differ by more than 0.1 mV only between 110 and 280 µs (cosim-budget's VSYS also by up to 0.136 mV near 4.2 ms). pi-glue's and E1 on the system's largest difference (+3V3, 0.061 mV) is at 140 and 100 µs, and none exceeds 0.01 mV after 140 µs (`nets.csv` of the two references; `$T/fix/csvwin.py`).
+  - The `idd` view draws `i_run` (6.072 mA) times `V(run)` (`deck.cir` of the pi-glue and E1-system references, `X_bb_idd_U10` and `X_bb_idd_main_U10`, read). Inference: over the window it draws run current on 1.17.1 and sleep current on 1.17.0, so on these boards the 1.17.1 result follows the CPU's state more closely.
 - **Analog columns** first differ at or after the first moved record in every directory.
 - **MCU output edges do not follow the sleep alone:**
-  - E3's `U10.P1.15` moves 0.625 µs onto the 800 µs lattice point;
-  - E2 sag's `U10.P1.04` moves 8.375 µs, 530.000000001 → 521.625 µs (the two references);
+  - E3's `U10.P1.15` (MOT_NSLEEP) moves 0.625 µs, 800.625 → 800.000000001 µs, onto the 800 µs lattice point. The measurement reads this as the 1 µs boot shift moving the nSLEEP write's slice onto that lattice point (its section 4.4). In the six E3 directories it is one of only four moved non-grant records (five in park, whose brake line moves 0.125 µs at 2.95 s); every later pin edge is identical. E3 step's motor nets differ by more than 10 mV only in 8 samples, 37.774-37.782 ms, which lie between four MCU output edges (`U10.P0.05`, `P0.07`, `P0.11` and `P0.26` falling at 37.772875 ms) and MOT_NSLEEP's fall at 37.782375 ms, all identical on the two versions. Why those samples differ by up to 108.2 mV was not traced.
+  - E2 sag's and rec's `U10.P1.04` moves 8.375 µs, 530.000000001 → 521.625 µs (the two references);
   - E2 sag's and rec's `U10.P0.06` (LED data) moves 34.25 µs, 30.610000000001 → 30.57575 ms. That edge is the 3.3 V difference above (`nosev/runs/e2-sag-117{0,1}-orig/events.jsonl`, sag at bb's defaults).
 
-  The mechanism behind these sizes was not established. Inference: the firmware's later waits are timed by RTC ticks of about 30.5 µs, and they start from an earlier boot.
+  On 1.17.0 both E2 edges sit 1 fs after a lattice point (530 µs, 30.61 ms); on 1.17.1 neither does. Each 1.17.0 time is the first lattice point after the 1.17.1 time plus the 3.5 µs boot shift (`P1.04`: 521.625 + 3.5 = 525.125 → 530 µs), or for `P0.06` plus a further 30.5 µs (30.57575 ms + 3.5 µs + 30.5 µs = 30.60975 → 30.61 ms). The UART line after it (`vsense: n=0`) moves exactly 30.5 µs, 30.6925 → 30.662 ms. The shed edges are identical on both versions (`P1.04` and `P0.06` falling at 4 000.48025 ms in sag, at 1 000.48025 ms in rec, and rec's restore at 2 000.48025 and 2 030.54525 ms). The mechanism was not established by a run. Inference: on 1.17.0 the CPU reaches these writes only at a sync point, as after a WFE that sleeps to the next sync point (cause 3 beyond the boot; the measurement's section 4.4: "on 1.17.0 that WFE sleeps to the next 10 µs sync point"), and the extra 30.5 µs fits one more RTC-timed wait of about one 32 768 Hz tick.
+- **Assertions.** Every assertion's outcome is the same on both versions, in all 33 `assert` records of the 31 reference pairs. Values change slightly in W1 (`pof-dip` by 2.1 ns in rule and blank4 and by 16.2 ns in off, `flash-vcc` by 1 µV in rule, `margin` by 24 µV) and in W2 rule and rule-200 (`vcc` by 13 µV, 3 227 598 → 3 227 585 µV).
 
 **The SEVONPEND control** (`$T/gates/s4n-nosev-both/`, `nosev/`; 28 runs, 517.1 s) ran seven boards at bb's defaults on both versions: E1 on the system, E2 s50 and sag, E3 step, W1 rule, W2 rule and W2 old. Each ran with its committed image and with a copy whose `z_arm_cpu_idle_init` sets no SEVONPEND (`patch_nosev.py`: `movs r2,#16` → `#0`).
 - **Committed images:** the two versions differ on every board, except that W2 old differs only in its non-grant records.
 - **Cleared images:** the two versions are byte-identical in `nets.csv`, `nets.vcd` and the non-grant records.
-- **But the cleared images never get past the boot WFE, on either version.** Their runs hold 1 to 7 non-grant records and no MCU output edge. In E1 on the system, `U10.#run` falls at 93.078125 µs and never rises. The PIN_CNF audit at the end reports the bound outputs left as inputs, and W1's and W2's assertions fail (`grep -v '"type":"grant"'` on each `events.jsonl`). The committed images produce 9 to 1 748 non-grant records.
+- **But the cleared images never get past the boot WFE, on either version.** Their runs hold 1 to 7 non-grant records and no MCU output edge. In E1 on the system, `U10.#run` falls at 93.078125 µs and never rises. The PIN_CNF audit at the end reports the bound outputs left as inputs. W1 rule's `cue-held`, `pof-dip` and `flash-vcc` fail (its `no-reset` passes), and so do W2 old's four assertions. W2 rule's three assertions (`no-reset`, `vcc` at 3 297 250 µV, `oled-off`) pass, because a CPU that never configures its outputs also meets them (`grep -v '"type":"grant"'` on each `events.jsonl`, the same on both versions). The committed images produce 9 to 1 748 non-grant records.
 
-So the control shows only that the versions agree on a CPU that sleeps from the boot WFE on. It does not show that the later differences (E3's motor nets, E2's 34.25 µs) follow SEVONPEND alone. The gates stage's account says the whole version difference follows SEVONPEND; that reading is corrected here. The attribution of the boot shift rests on the measurement's trace and on the first differences above. A control that removes the boot sleep but lets the firmware run (for example, the boot `wfe` replaced by a `nop`, run on both versions) was not made.
+So the control shows only that the versions agree on a CPU that sleeps from the boot WFE on. It does not show that the later differences (E3's motor nets, E2's 34.25 µs) follow SEVONPEND alone (for E3, see the measurement's reading above). The gates stage's account says the whole version difference follows SEVONPEND; that reading is corrected here. The attribution of the boot shift rests on the measurement's trace and on the first differences above. A control that removes the boot sleep but lets the firmware run (for example, the boot `wfe` replaced by a `nop`, run on both versions) was not made.
 
 ## 5. Cost
 
@@ -355,8 +365,8 @@ So the control shows only that the versions agree on a CPU that sleeps from the 
 - **Comparison A** goes through `scripts/held_perf.sh`, one call per row. It adds the check that each held run equals its `run-for` run in the whole `events.jsonl`, and the drive check.
 - **Fresh Renode, version by argument.** Every Renode was fresh (`--renode-pool off`). `BB_RENODE_POOL`, `BB_RENODE`, `RENODE`, `BB_RENODE_EMULATION_MODE`, `BB_RENODE_EC_MESSAGES` and the other knobs were unset, so the version was chosen only by `bb run --renode`.
 - **Rows.** The Makefile's `HELD_ROW_*` one-cell rows (`bin/rows.txt`), plus E3 typ (`DMS_HOME_TYP_ARGS`) in session C.
-- **Conditions.** Before each pair, `session.sh` checked that no other Renode, `bb run`, cargo, make or dotnet process ran: 16 checks, none had to wait. No file under `~/.cache/bb` changed in any session (`cache-before.txt` equals `cache-after.txt`), so no plugin compiled and no JIT profile was gathered inside a timed run. bb's sha256 was the same at each session's start and end.
-- **adc's reconnects.** The patch keeps the 100 000-message threshold, so every one-cell adc run reconnected once, on either version and either drive (held summaries `registrations=2 reconnects=1`). The A and B figures for adc include one reconnect on both sides, unlike the measurement's, which had none. At bb's defaults adc did not reconnect.
+- **Conditions.** Before each of the 26 pairs (7 + 7 + 5 + 7), and once at each session's end, `session.sh` checked that no other Renode, `bb run`, cargo, make or dotnet process ran: 30 `idle check` lines, none of which had to wait (no `waiting` line in any `session.log`). No file under `~/.cache/bb` changed in any session (`cache-before.txt` equals `cache-after.txt`), so no plugin compiled and no JIT profile was gathered inside a timed run. bb's sha256 was the same at each session's start and end.
+- **adc's reconnects.** The patch keeps the 100 000-message threshold, so every one-cell adc run of comparisons A and B reconnected once: 1.17.1 on both drives (A) and both versions held (B). No 1.17.0 `run-for` adc run was timed. Each run's log has `U1: External Control reconnected 1 times`, and the held runs' summaries say `registrations=2 stray=1 reconnects=1` (`A1/adc/adc/A-1.log`; 36 logs counted over A1, A2 and B). The A and B figures for adc include one reconnect on both sides, unlike the measurement's, which had none. At bb's defaults adc did not reconnect.
 - **Analysis.** `bin/analyse.py` writes `analysis.txt` and `analysis.json`, and `bin/tables.py` writes `tables.tsv`. µs per cell = median simulation time / (t_end / 10 µs). A difference counts as resolved when at least 9 of 10 paired rounds agree (A, both sessions pooled), or 5 of 5 (B and C), as in the measurement.
 
 | Session | Lock owner | Comparison | UTC | 1-minute load before counted runs |
@@ -426,7 +436,7 @@ Lookahead on, `run-for` under `auto`. From `tables.tsv` and `analysis.txt`, "C";
 
 These are facts from the runs and files above, not a decision.
 
-- **An ADR.** AGENTS.md ("Rules") says a Renode upgrade needs an ADR and must pass `make lookahead-inert`, `make lookahead-equiv`, `make adc-equiv` and the gate firmware in `engines/cpu-renode/tests/lookahead.rs`. For the held drive it adds the held engine tests in `cargo-test`, `make held-equiv-test`, `make ec-reconnect`'s held legs and `make held-equiv`, with their `renode.log` check. On 1.17.1 with the patch, every one of these passed in the trial (sections 4.4, 4.5). The held drive on 1.17.1 then depends on Renode's `SynchronizedTimers` mode (`GPIOPort.cs:236-256`, read), a dependency the held drive's ADR-003 Amendment 13 does not list.
+- **An ADR.** AGENTS.md ("Rules") says a Renode upgrade needs an ADR and must pass `make lookahead-inert`, `make lookahead-equiv`, `make adc-equiv` and the gate firmware in `engines/cpu-renode/tests/lookahead.rs`. For the held drive it adds the held engine tests in `cargo-test`, `make held-equiv-test`, `make ec-reconnect`'s held legs and `make held-equiv`, with their `renode.log` check. On 1.17.1 with the patch, every one of these passed in the trial (sections 4.4, 4.5). The held drive on 1.17.1 then depends on Renode's `SynchronizedTimers` mode. This rests on the source (1.17.1 `GPIOPort.cs:236-256`, read) and on the measurement's held failures on 1.17.1 without the mode (its section 4.3, main's bb); the trial's own `off` control was not run. ADR-003 Amendment 13 does not list this dependency.
 - **The spec.**
   - `options.renode_emulation_mode` is not in `spec/project.md` section 6 (`bb-run/0`).
   - `versions.renode` would change meaning, from the pin to the release that ran.
@@ -446,17 +456,20 @@ These are facts from the runs and files above, not a decision.
     - `site/public/plots` (`make docs-plots-check`: E2 s50, s50-none, sag and rec, and E3 typ and step, are drawn there);
     - `examples/dial-me-spinner/asserts/e2` (`scripts/dms_asserts.py`, checked by `make assert-gate`);
     - `scripts/ngspice_stall.sh`'s fixed instants (77.43 ms, the `--for` run, the 502.47 ms negative control; its board runs `homing_step.elf`).
-  - The later shifts' mechanism (E2's 34.25 µs, E3's motor nets) was not established (section 4.6).
+  - E2's later shifts (34.25 µs and 8.375 µs) were not explained by a run (section 4.6 gives an inference). In E3 only four early records move (the measurement reads MOT_NSLEEP's move as the boot shift), and why E3 step's motor nets then differ by up to 108.2 mV in 8 samples at 37.78 ms was not traced.
+  - Every assertion's outcome is the same on both versions in the 31 reference pairs; a few values change by nanoseconds or microvolts (section 4.6).
 - **The pool.**
   - On 1.17.1 the pool pre-warms and leases with option B. In `make pool-equiv` every pooled run was leased, 82 by one process, and equal to its fresh run. Its only failures were the old goldens. It was not re-run against the 1.17.1 goldens; inference: it would pass.
-  - `Clear` resets the mode, and each lease sets it again (`emulation_mode_is_set_and_cleared` on both versions; `manager.rs:931`, read).
+  - `Clear` resets the mode, and each lease sets it again (`emulation_mode_is_set_and_cleared` on both versions; `manager.rs:938` at 39511ae, `:931` at e3d9d47, read).
 - **Gates not run on 1.17.1:**
   - `make gdb` (the full gate), `make stop-view-test`, `make inspect-test`;
   - `make plugin-scope` (it passed on 1.17.1 in the measurement; the patch adds no plugin source);
   - the full `make dms-w1`, `make dms-w2`, `make dms-e1-system` (its cross-check needs `DMS_REPO`), `make pi-glue`, `make pi-idd` and `make bench-gate`;
   - `make assert-gate`, `make bb-test-gate`, `make docs-plots-check`, `make ngspice-stall`;
   - `make nightly` as a whole, including `nightly-fresh` (`make test POOL=0`);
+  - the other CI PR-tier gates (`.github/workflows/ci.yml`): `make spike-verify-every`, `make partition`, `make feedback-open`, `make feedback-determinism`, and `make vcd-check` with `make demo` (`golden-update` rewrote the partition hashes unchanged, from one run each);
   - `make held-perf` and `make cost-table`;
+  - the other measurement-lock gates: `make lookahead-perf`, `make startup-perf`, `make pool-perf` and `make jit-profile-stress` (.NET 10's JIT profiles);
   - `make baseline` on the baseline host, for the gate budgets.
 - **The measurement's open points of its section 4.5:**
   - *bb on 1.17.1 in `SynchronizedTimers`*: closed by the gates of sections 4.3-4.5. On 1.17.0 with the mode, only `make test`'s goldens were checked (section 4.2); the nightly tier's were not.
@@ -470,7 +483,7 @@ These are facts from the runs and files above, not a decision.
   - The `off` control on 1.17.1, which would show that the mode is what fixes cause 2's held failures in bb.
   - Whether the Python model tests should set the mode on 1.17.1. They pass without it (`adc-model`, `nrf-saadc-model`, `nrf-power-model`, `nrf-pwm-model`, `dms-wfw-test`).
   - A Renode without `Renode.deps.json`, such as a source build, gets 1.17.0's behaviour, and would fail as in the measurement.
-- **Not the upgrade's, but in its way:** the `console.rs` race (section 4.4) fails `make test` under load on both versions.
+- **Not the upgrade's, but in its way:** the `console.rs` race (section 4.4) can fail `make test`. It failed one of the trial's `make test` runs on 1.17.1 (the committed-goldens loop, s3, load 1.08 before) and passed in the other three 1.17.1 runs of the test (s4, s4f, the `--no-fail-fast` run) and in the three 1.17.0 ones (s1, s1r, s2). Run alone under 8 busy loops, it failed 16 of 30 times on 1.17.1 and 19 of 30 on 1.17.0.
 
 ## 7. Caveats and what was not run
 
@@ -478,14 +491,24 @@ These are facts from the runs and files above, not a decision.
 - **The gates are N = 1,** and their times are not measurements (section 4.1). Several ran at a 1-minute load of 6-15 left by the run before (`meta.txt`).
 - **The E3 rows** (step in B, typ in C) compare runs with different results. Their version ratios mix a change of cost with the boot-path change.
 - **adc's figures in A and B include one reconnect** on both sides; the measurement's had none (section 5.1).
-- **The 1.17.0 byte comparison with main's bb** covers one run, E1 ok-cold (section 4.2). The other planned runs are covered only by their goldens. Their reconnect counts are covered by `ec-reconnect`'s and `make held-equiv`'s.
+- **The 1.17.0 byte comparison with main's bb** covers one run, E1 ok-cold (section 4.2). The other planned runs are covered only by their goldens. Their reconnect counts are covered in part: `ec-reconnect`'s six counts equal main's bb's (`$R/gates/r1170/make-test.log`), but `make held-equiv`'s counts (for example E3 step at K = 100, 21 reconnects) were compared only between this bb on 1.17.0 and on 1.17.1, not with main's bb, which ran no `make held-equiv` under `$R`.
 - **The 68 `run.json` files of the 1.17.0 mode loop** were not re-read here (section 4.2).
-- **The SEVONPEND control is degenerate** (section 4.6). The cause of the later, larger shifts is not established.
+- **The SEVONPEND control is degenerate** (section 4.6). The cause of E2's later, larger shifts is not established by a run, nor why E3 step's motor nets differ in 8 samples at 37.78 ms.
 - **Corrections to the earlier stages' accounts,** each re-checked against the raw files:
   - The gates stage read its SEVONPEND control as showing that "the whole version difference follows SEVONPEND" for the seven boards, including E2's 34.25 µs. The cleared images stop at the boot WFE on both versions, so the control does not show that (section 4.6).
   - The gates stage gave every directory except E3 step, W1 cosim and E2 sag and rec "at most 0.61 mV". E3 project-step reaches 6.15 mV (`step5/summary.tsv`), and E2 sag and rec also differ by 15.3 mV on VLED.
   - The first differing record of `pi-glue` and `dms-e1-system` is a position-wise pair (`step5/first-diffs.md`). The records that move are `U10.#run`'s first fall and `U10.P0.06#oe` (section 4.6), as the measurement said; `U10.P1.04#oe` stays at 120 µs.
-- **Not run:** the gates listed in section 6, the long-connection run, the `off` control, the mode's own cost, a `DOTNET_gcServer=0` A/B, and anything needing `DMS_REPO`.
+- **Not run:** the gates listed in section 6, the long-connection run, the `off` control, the planned runs listed in section 3.1 (among them the `run-for` cost of 1.17.0 against 1.17.1 and the mode's own cost), a `DOTNET_gcServer=0` A/B, and anything needing `DMS_REPO`.
+- **Corrections** (the verification of this report, re-checked against `$T`; scripts in `$T/fix/`):
+  - Section 1: the patch does more than three things on 1.17.1 (it also lifts the message limit and records the release and mode); item 6 is facts, not a verdict.
+  - Sections 1, 4.6 and 6, E3: only four early records move (five in park), every later pin edge is identical, and the motor nets exceed 10 mV in only 8 samples. E3's MOT_NSLEEP move now cites the measurement's reading; only E2's later shifts are left unexplained, with an inference from the lattice.
+  - Section 4.6: W1's `#pof*` moves 3.625 µs on both blanking-off builds (off and margin-off), not 3.5 µs; exactly one `#oe` per board moves; `P1.04` moves in rec as well as sag; the `#run` window and its analog differences, and the assertions, are added; in the SEVONPEND control W2 rule's assertions pass.
+  - Sections 1 and 4.5: `make held-equiv` has 121 rows, all equal across versions (114 runs and 7 refusals), not "114 run rows".
+  - Section 2.1: four gate runs, not three, ran at 2293344. Section 2.2: the SEVONPEND control sampled both binaries.
+  - Section 3.1: the design has no item 3b; four more planned runs were not made; option C's "end state" is conditional on the long-connection run.
+  - Section 5.1: 30 idle checks over 26 pairs, not 16; no 1.17.0 `run-for` adc run was timed.
+  - Section 6: the `SynchronizedTimers` dependency rests on source and the measurement, not on a trial run; the console race failed one 1.17.1 `make test` and no 1.17.0 one; the CI PR-tier and measurement gates not run are listed.
+  - Line citations: `manager.rs:938` on this branch (931 at e3d9d47); 1.17.0's `Machine.cs:119`; `nrf52840.rs` 11 pass, 1 ignored; section 7's reconnect-count coverage; section 8's file list.
 
 ## 8. Files
 
@@ -503,7 +526,8 @@ These are facts from the runs and files above, not a decision.
   - `e1/`, the E1 ok-cold runs of main's bb and the trial's bb on 1.17.0 and of the trial's on 1.17.1;
   - `commit-msg.txt`.
 - `gates/`:
-  - `bin/` (`run_gate.sh`, `steps_body.sh`, `steps_loop.sh`, `tmake`, `cargo-nff`, `sampler.sh`, `console_repeat.sh`, `console_loaded.sh`, `renode_drive_test.sh`, `first_diff.py`, `step5.sh`, `cmp_runs.py`);
+  - `bin/` (`run_gate.sh`, `steps_body.sh`, `steps_loop.sh`, `targets_seq.sh`, `tmake`, `cargo-nff`, `sampler.sh`, `console_repeat.sh`, `console_loaded.sh`, `renode_drive_test.sh`, `first_diff.py`, `step5.sh`, `cmp_runs.py`);
+  - `fix-{clippy,fmt}.log`, `fix-commit-msg.txt` and `s4-commit-msg.txt`;
   - one directory per gate run, each with `meta.txt`, `run.log` and `renode-procs.txt`:
     - `s1-*` and `s1r-*`: the 1.17.0 controls;
     - `s2-*`: 1.17.0 with the mode;
@@ -516,11 +540,15 @@ These are facts from the runs and files above, not a decision.
     - `s4g-1171-*`: the full gates;
     - `s4n-nosev-both` with `nosev/`: the SEVONPEND control, its patched images and runs;
     - `fix-renode-drive-117{0,1}`: the test fix's runs;
-  - `step-table.tsv`, `s4-goldens.diff`, `s4-goldens.stat`, and `step5/` (`summary.tsv`, `first-diffs.md`).
+  - `step-table.tsv`, `s4-goldens.diff`, `s4-goldens.stat`, and `step5/` (`summary.tsv`, `first-diffs.md`, `old-goldens/`).
 - `timing/`:
   - `A1/`, `A2/`, `B/`, `C/`: per row, the runs, `*.perf.log`, `session.log`, `renode-procs.txt`, the cache lists;
   - `A1.out`, `A2.out`, `B.out`, `C.out`, `analysis.txt`, `analysis.json`, `tables.tsv`;
-  - `bin/` (`session.sh`, `analyse.py`, `tables.py`, `sampler.py`, `rows.txt`);
-  - `smoke/`, a script check only.
+  - `bin/` (`session.sh`, `analyse.py`, `tables.py`, `sampler.py`, `rows.txt`, `rows-test.txt`);
+  - `smoke/` and `smoke-{A,B,C}.out`, a script check only;
+  - `feas/`, two 20 ms held spike runs (a feasibility pair).
+- `report/`: the report stage's `make docs-sync` logs.
+- `verify/`: the verifiers' scripts (`numbers/`, `claims/`).
+- `fix/`: this verification-fix stage's scripts (`pairs.sh`, `moved.py`, `csvwin.py`), its `make docs-sync` log and `commit-msg.txt`.
 
 The measurement's raw data is under `$R` (the measurement's section 9). The trial committed only on its branch. Outside the worktree it wrote only `$T`, its build and scratch directories (`~/.cache/bb-target-wt-r1171t`, `~/.cache/bb-wt-r1171t`) and bb's caches under `~/.cache/bb` (the stages' accounts). The Renode pin, `scripts/setup.sh`, `~/.local/bin/renode` and `~/.local/bin/bb` are unchanged.
