@@ -184,6 +184,17 @@ const T0_STACK: usize = 16 << 20;
 /// The monitor's output buffers for the session's `include`.
 const EXEC_BUF: usize = 1 << 16;
 
+/// The session's include writes its monitor text into an eater (see
+/// `run_session`); the names live in the monitor's Python scope.
+const SESSION_CAPTURE_ON: &str = "python \"from Antmicro.Renode.UserInterface import \
+     CommandInteractionEater; bb_session_prev = monitor.Interaction; bb_session_text = \
+     CommandInteractionEater(); monitor.Interaction = bb_session_text\"";
+/// Restore the monitor's interaction, then hand the session's text back:
+/// its output on stdout, its errors on stderr (the exec's two buffers).
+const SESSION_CAPTURE_OFF: &str = "python \"import sys; monitor.Interaction = bb_session_prev; \
+     sys.stdout.write(bb_session_text.GetContents()); \
+     sys.stderr.write(bb_session_text.GetError())\"";
+
 /// How long a clean shutdown waits for T0 to close the endpoint and quit.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 
@@ -1304,17 +1315,46 @@ fn run_session(lib: &Lib, shared: &'static HostShared, s: &Session) -> Result<()
         .script
         .to_str()
         .ok_or_else(|| format!("{} is not UTF-8", s.script.display()))?;
+    // The session's own monitor text. An included script's lines write to
+    // the monitor's default interaction, not to the include's writer
+    // (Monitor.TryExecuteScript parses each line with no writer; read in
+    // 1.17.1's source), and librenode leaves that interaction on a shell
+    // over a DummyIOSource (CommandLineInterface.PrepareShell, read): so a
+    // session that failed said nothing about why (gate 5, A3). The default
+    // interaction is an eater for the include's duration, and its text goes
+    // to renode.log, where the TCP console's text goes, and into the error.
+    // The include itself is unchanged.
+    let capture = exec(lib, SESSION_CAPTURE_ON);
     let (rc, out, err) = exec(lib, &format!("include @{script}"));
-    if !out.is_empty() || !err.is_empty() {
-        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&s.log) {
-            let _ = f.write_all(out.as_bytes());
-            let _ = f.write_all(err.as_bytes());
+    // The read-back's status is not checked: it is non-zero whenever the
+    // session wrote an error (its stderr is that error), and a failure of the
+    // read-back itself shows in its own error text.
+    let (cap_out, cap_err) = if capture.0 == 0 {
+        let c = exec(lib, SESSION_CAPTURE_OFF);
+        (c.1, c.2)
+    } else {
+        (
+            String::new(),
+            format!(
+                "(bb: the session's monitor text was not captured: {})\n",
+                capture.2.trim()
+            ),
+        )
+    };
+    if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&s.log) {
+        for t in [&out, &err, &cap_out, &cap_err] {
+            let _ = f.write_all(t.as_bytes());
         }
     }
     if rc != 0 {
+        let why: Vec<&str> = [&err, &cap_err, &cap_out]
+            .iter()
+            .map(|t| t.trim())
+            .filter(|t| !t.is_empty())
+            .collect();
         return Err(format!(
             "in process: the session failed (status {rc}): {}",
-            err.trim_end()
+            why.join("\n")
         ));
     }
     if std::env::current_dir().ok().as_deref() != Some(s.cwd.as_path()) {

@@ -591,6 +591,44 @@ fn child_refuses_missing_lib() {
     child_done("refuses_missing_lib");
 }
 
+/// A session that fails in process (an image Renode cannot load) says
+/// why, as the TCP console does in `renode.log`: the included script's
+/// error reaches the start error, its workdir is removed and Renode quits
+/// (gate 5, A3: before the fix the error ended in "(status 1): ").
+#[test]
+#[ignore]
+fn session_failure_names_its_cause() {
+    parent("session_failure_names_its_cause");
+}
+#[test]
+#[ignore]
+fn child_session_failure_names_its_cause() {
+    if !in_child("session_failure_names_its_cause") {
+        return;
+    }
+    let Some(mut c) = stm32("blinky") else { return };
+    let bad = std::env::temp_dir().join(format!("bb-inproc-notelf-{}.elf", std::process::id()));
+    std::fs::write(&bad, "not an ELF\n").unwrap();
+    c.firmware = bad.clone();
+    let t = Instant::now();
+    let e = RenodeEngine::start(&inproc(&c))
+        .err()
+        .expect("a start failure");
+    let e = e.to_string();
+    assert!(e.contains("the session failed (status 1)"), "{e}");
+    assert!(
+        e.contains("There was an error executing command 'sysbus LoadELF")
+            && e.contains("Could not load ELF from path"),
+        "the session's own error: {e}"
+    );
+    assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+    assert!(workdirs_of_this_process().is_empty(), "the workdir removed");
+    let e2 = RenodeEngine::start(&inproc(&c)).err().expect("no restart");
+    assert!(e2.to_string().contains("cannot be started again"), "{e2}");
+    let _ = std::fs::remove_file(&bad);
+    child_done("session_failure_names_its_cause");
+}
+
 /// The blinky one-cell on the `RUN_FOR` drive, 60 ms: the whole event
 /// stream and the `RUN_FOR` count equal to the TCP engine's.
 #[test]
