@@ -327,15 +327,19 @@ fn project_run_json_names_the_held_drive_only() {
     let rj = |n: &str| std::fs::read_to_string(t.0.join(n).join("run.json")).unwrap();
     let rf = rj("rf");
     assert!(!rf.contains("renode_drive"), "{rf}");
-    // Canonical JSON: the key sorts before renode_quantum_fs.
+    // Canonical JSON: the key sorts before renode_quantum_fs, and before
+    // renode_emulation_mode where the session got an emulation Mode line
+    // (the Renode 1.17.1 trial: by default on 1.17.1, never on 1.17.0).
     let key = "\"renode_drive\":\"held\",";
+    let next = if rf.contains("\"renode_emulation_mode\":") {
+        "\"renode_emulation_mode\""
+    } else {
+        "\"renode_quantum_fs\""
+    };
     for name in ["auto", "default"] {
         let held = rj(name);
         assert_eq!(held.matches(key).count(), 1, "{name}: {held}");
-        assert!(
-            held.contains(&format!("{key}\"renode_quantum_fs\"")),
-            "{name}"
-        );
+        assert!(held.contains(&format!("{key}{next}")), "{name}: {held}");
         assert_eq!(held.replace(key, ""), rf, "{name}");
     }
 }
