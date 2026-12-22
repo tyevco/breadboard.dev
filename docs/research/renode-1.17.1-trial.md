@@ -1,6 +1,6 @@
 # Unified engine research, Phase D item 12: bb on Renode 1.17.1, a trial
 
-This trial ran on 2026-12-20 in the worktree `~/src/bb-r1171t`, on the local branch `p2/r1171-trial`. The trial's design (section 3.1) keeps that branch out of main: its title says "never merged". The branch has not been pushed. So none of its commits named in this report can be fetched from the public repository: 39511ae (the patch), 24e59b3 (a test fix), 3afeca8 (the 1.17.1 goldens), 5251782 (a local merge of the measurement report), 2293344 (an earlier form of 3afeca8, on no branch), and 984ebfd and 092caf3 (earlier versions of this report). The patch's diff is not published either; section 2.3 is its only description here. Only e3d9d47, the trial's base, is on main.
+This trial ran on 2026-12-20 in the worktree `~/src/bb-r1171t`, on the local branch `p2/r1171-trial`. The trial's design (section 3.1) keeps that branch out of main: its title says "never merged". On 2026-12-22 it was pushed, unchanged at abe9211, as [`research/renode-1.17.1-trial`](https://github.com/tyevco/breadboard.dev/tree/research/renode-1.17.1-trial), so its commits named in this report can be fetched: 39511ae (the patch), 24e59b3 (a test fix), 3afeca8 (the 1.17.1 goldens), 5251782 (the merge of the measurement report), and 984ebfd and 092caf3 (earlier versions of this report). 2293344 (an earlier form of 3afeca8) is on no branch and cannot be fetched. Section 2.3 describes the patch. Only e3d9d47, the trial's base, is on main. CI uses the pinned Renode 1.17.0, so its run of the pushed branch ([51159702457](https://github.com/tyevco/breadboard.dev/actions/runs/51159702457)) fails by design: seven of eight jobs pass, and `test` stops at `dms-vsense-test`, whose four 1.17.1 goldens do not match (the steps after it did not run).
 
 The trial follows [the 1.17.1 measurement](renode-1.17.1.md) ("the measurement"), which found four causes of failure on Renode 1.17.1. This report refers to them by number (the measurement's section 1):
 
@@ -513,11 +513,11 @@ These are facts from the runs and files above, not a decision.
   - The gates stage gave every directory except E3 step, W1 cosim and E2 sag and rec "at most 0.61 mV". E3 project-step reaches 6.15 mV (`step5/summary.tsv`), and E2 sag and rec also differ by 15.3 mV on VLED.
   - The first differing record of `pi-glue` and `dms-e1-system` is a position-wise pair (`step5/first-diffs.md`). The records that move are `U10.#run`'s first fall and `U10.P0.06#oe` (section 4.6), as the measurement said; `U10.P1.04#oe` stays at 120 µs.
 - **Not run:** the gates listed in section 6, the long-connection run, the `off` control, the planned runs listed in section 3.1 (among them the `run-for` cost of 1.17.0 against 1.17.1 and the mode's own cost), a `DOTNET_gcServer=0` A/B, and anything needing `DMS_REPO`.
-- **Earlier versions of this report** (local commits 984ebfd and 092caf3, not published) were each checked against `$T`. This version carries both checks' corrections (scripts in `$T/fix/` and `$T/fix/recheck/`).
+- **Earlier versions of this report** (commits 984ebfd and 092caf3 on the trial branch) were each checked against `$T`. This version carries both checks' corrections (scripts in `$T/fix/` and `$T/fix/recheck/`).
 
 ## 8. Files
 
-**Committed on the local branch `p2/r1171-trial`, which is not pushed:**
+**Committed on the branch `p2/r1171-trial`, pushed as `research/renode-1.17.1-trial`:**
 - the patch (39511ae), the test fix (24e59b3) and the 1.17.1 goldens (3afeca8);
 - the merge of the measurement report (5251782);
 - this file, and one status line under item 12 of [unified-engine.md](unified-engine.md) section 8.
