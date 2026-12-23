@@ -1172,16 +1172,31 @@ mod tests {
         );
         let t0 = std::time::Instant::now();
         let n = ins.shutdown();
+        let took = t0.elapsed();
         // When shutdown returns, every thread of the server has been joined
-        // and the port is closed (bb prints its summary after this).
+        // and the port is closed (bb prints its summary after this). A
+        // joined thread can still be listed for a moment: the join returns
+        // when the kernel clears the thread's tid in its exit, before the
+        // exit finishes and the task leaves /proc/self/task (a CI failure
+        // on 5ff1755 listed the joined accept thread). So the listing is
+        // read until it is empty, for at most 200 ms. That is well under
+        // the server's 1 s grace, so a shutdown that returned before
+        // stopping its threads still fails here: the idle connection's
+        // handler waits out the grace.
+        let mut left = threads();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        while !left.is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            left = threads();
+        }
         assert_eq!(
-            threads(),
+            left,
             Vec::<String>::new(),
             "no bb-inspect thread outlives shutdown"
         );
         assert!(std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_err());
         let polled = t.join().unwrap();
-        assert!(t0.elapsed() < std::time::Duration::from_secs(2));
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
         assert!(polled.contains("\"state\":\"ended\""), "{polled}");
         assert_eq!(n, 14, "every request answered, the long-poll included");
         // The idle connection was closed without a reply.
